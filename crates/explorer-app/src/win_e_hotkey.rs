@@ -122,13 +122,87 @@ fn run_hook_until_quit() -> bool {
     true
 }
 
+/// Restores (only when minimized) and brings `hwnd` to the foreground.
+///
+/// Intercepted Explorer launches arrive while another process (`explorer.exe` or
+/// the launching app) owns the foreground, so a plain `SetForegroundWindow` is
+/// refused by the foreground lock and only flashes the taskbar button. Joining the
+/// foreground thread's input queue, and as a last resort a synthetic Alt tap,
+/// lifts that lock the same way a user keystroke would.
 pub fn activate_hwnd(hwnd: u64) {
+    use windows::Win32::{
+        System::Threading::AttachThreadInput,
+        UI::{
+            Input::KeyboardAndMouse::{
+                INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+                SetActiveWindow, SetFocus,
+            },
+            WindowsAndMessaging::{
+                BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+                IsWindow, SW_SHOW,
+            },
+        },
+    };
+
     if hwnd == 0 {
         return;
     }
     let handle = HWND(hwnd as *mut std::ffi::c_void);
-    let _ = unsafe { ShowWindow(handle, SW_RESTORE) };
+    if !unsafe { IsWindow(Some(handle)) }.as_bool() {
+        return;
+    }
+    // SW_RESTORE on a maximized window would un-maximize it, so only restore
+    // minimized windows.
+    let show = if unsafe { IsIconic(handle) }.as_bool() {
+        SW_RESTORE
+    } else {
+        SW_SHOW
+    };
+    let _ = unsafe { ShowWindow(handle, show) };
+    let is_foreground = || unsafe { GetForegroundWindow() } == handle;
+    if unsafe { SetForegroundWindow(handle) }.as_bool() && is_foreground() {
+        return;
+    }
+
+    let current = unsafe { GetCurrentThreadId() };
+    let foreground = unsafe { GetForegroundWindow() };
+    let foreground_thread = if foreground.is_invalid() {
+        0
+    } else {
+        unsafe { GetWindowThreadProcessId(foreground, None) }
+    };
+    let attached = foreground_thread != 0
+        && foreground_thread != current
+        && unsafe { AttachThreadInput(current, foreground_thread, true) }.as_bool();
+    unsafe {
+        let _ = BringWindowToTop(handle);
+        let _ = SetForegroundWindow(handle);
+        let _ = SetActiveWindow(handle);
+        let _ = SetFocus(Some(handle));
+    }
+    if attached {
+        let _ = unsafe { AttachThreadInput(current, foreground_thread, false) };
+    }
+    if is_foreground() {
+        return;
+    }
+
+    // A synthetic key event makes this process the last input receiver, which
+    // the foreground lock accepts. Alt alone opens no menu once focus moves.
+    let key = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_MENU,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let _ = unsafe { SendInput(&[key(Default::default())], size_of::<INPUT>() as i32) };
     let _ = unsafe { SetForegroundWindow(handle) };
+    let _ = unsafe { SendInput(&[key(KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32) };
+    let _ = unsafe { BringWindowToTop(handle) };
 }
 
 pub fn stop_win_e_hotkey() {

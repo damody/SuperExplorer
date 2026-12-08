@@ -68,8 +68,11 @@ fn in_process_queue() -> &'static Mutex<VecDeque<InterceptedTabRequest>> {
     IN_PROCESS_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
-/// Enqueues a new tab request inside the running `SuperExplorer` process and brings
-/// its main window to the foreground.
+/// Enqueues a new tab request inside the running `SuperExplorer` process.
+///
+/// The window that drains the request opens the tab and brings itself to the
+/// foreground (see [`drain_intercepted_tabs`]), so the activated window is
+/// always the one showing the requested folder.
 pub fn enqueue_in_process_tab(
     location: LocationDescriptor,
     selected_item: Option<LocationDescriptor>,
@@ -80,10 +83,6 @@ pub fn enqueue_in_process_tab(
             selected_item,
         });
     }
-    let hwnd = crate::explorer_handoff::main_hwnd();
-    if hwnd != 0 {
-        crate::win_e_hotkey::activate_hwnd(hwnd);
-    }
 }
 
 /// Forwards a tab request from a secondary CLI invocation to the running `SuperExplorer`
@@ -92,6 +91,13 @@ pub fn forward_tab_to_running_instance(
     location: LocationDescriptor,
     selected_item: Option<LocationDescriptor>,
 ) -> bool {
+    // This process was started by the shell for the user's own action, so it may
+    // hand its foreground right to the running instance that opens the tab.
+    let _ = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+            u32::MAX, // ASFW_ANY
+        )
+    };
     if !crate::launch_coordination::activate_existing_window() {
         return false;
     }
@@ -110,26 +116,36 @@ pub fn forward_tab_to_running_instance(
 }
 
 /// Drains both in-process and cross-process intercepted tab requests for the GPUI
-/// service pump.
-pub fn drain_intercepted_tabs() -> Vec<(LocationDescriptor, Option<LocationDescriptor>)> {
+/// service pump of the window `window_hwnd`, and brings that window to the
+/// foreground when it takes any request.
+///
+/// Every window pumps this source; only the main window drains while it is
+/// alive, so requests do not land in an arbitrary background window.
+pub fn drain_intercepted_tabs(
+    window_hwnd: u64,
+) -> Vec<(LocationDescriptor, Option<LocationDescriptor>)> {
+    let main = crate::explorer_handoff::main_hwnd();
+    if main != 0 && main != window_hwnd && is_live_window(main) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     if let Ok(mut queue) = in_process_queue().lock() {
         while let Some(request) = queue.pop_front() {
             out.push((request.location, request.selected_item));
         }
     }
-    let cross_process = drain_queued_tab_files(&intercept_queue_dir());
-    let had_cross_process = !cross_process.is_empty();
-    for request in cross_process {
+    for request in drain_queued_tab_files(&intercept_queue_dir()) {
         out.push((request.location, request.selected_item));
     }
-    if had_cross_process {
-        let hwnd = crate::explorer_handoff::main_hwnd();
-        if hwnd != 0 {
-            crate::win_e_hotkey::activate_hwnd(hwnd);
-        }
+    if !out.is_empty() {
+        crate::win_e_hotkey::activate_hwnd(window_hwnd);
     }
     out
+}
+
+fn is_live_window(hwnd: u64) -> bool {
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsWindow};
+    unsafe { IsWindow(Some(HWND(hwnd as *mut std::ffi::c_void))) }.as_bool()
 }
 
 /// Parses an `--open-in-tab` argument or `/select,<path>` target into a folder
