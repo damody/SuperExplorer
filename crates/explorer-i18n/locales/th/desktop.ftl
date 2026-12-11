@@ -380,3 +380,4 @@ desktop-repair-timeout-title = หมดเวลาเริ่มต้น
 desktop-repair-timeout-message = SuperExplorer ไม่ตอบสนองภายในห้าวินาที
 
 menu-open-file-location = Open file location
+file-row-deleting = กำลังลบ

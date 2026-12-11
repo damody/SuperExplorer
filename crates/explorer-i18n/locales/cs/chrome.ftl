@@ -244,3 +244,5 @@ chrome-auto-size-column = Přizpůsobit tento sloupec
 chrome-auto-size-all-columns = Přizpůsobit všechny sloupce
 chrome-show-proportional-bar = Zobrazit poměrný pruh
 chrome-show-comment-blank-detail = Zobrazit komentáře a prázdné řádky
+chrome-tab-strip-vscroll = Svislý posuvník řádku karet
+chrome-new-bookmark-toolbar-folder = Nová složka lišty záložek

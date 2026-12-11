@@ -1,6 +1,6 @@
 param(
     [ValidateSet('debug','release')][string]$Profile = 'debug',
-    [string]$InitialPath = 'D:\UE_5.7',
+    [string]$InitialPath = (Resolve-Path "$PSScriptRoot\..").Path,
     [Parameter(Mandatory)][string]$OutputDirectory,
     [switch]$SkipBuild
 )

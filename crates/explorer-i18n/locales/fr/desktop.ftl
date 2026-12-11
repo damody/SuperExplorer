@@ -380,3 +380,4 @@ desktop-repair-timeout-title = Délai de lancement dépassé
 desktop-repair-timeout-message = SuperExplorer n’a pas répondu dans les cinq secondes.
 
 menu-open-file-location = Open file location
+file-row-deleting = Suppression en cours

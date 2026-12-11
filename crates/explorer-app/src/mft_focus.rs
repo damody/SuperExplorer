@@ -265,6 +265,7 @@ impl Drop for FocusWindowReporterV1 {
 fn focus_reporter_worker(receiver: mpsc::Receiver<ReporterCommandV1>) {
     let mut focused = std::collections::HashSet::<u128>::new();
     let mut pipe = None::<OwnedHandle>;
+    let mut pipe_unavailable_logged = false;
     let mut sequence = 0_u64;
     loop {
         match receiver.recv_timeout(CLIENT_HEARTBEAT) {
@@ -303,9 +304,22 @@ fn focus_reporter_worker(receiver: mpsc::Receiver<ReporterCommandV1>) {
         }
         if pipe.is_none() {
             pipe = match connect_focus_pipe() {
-                Ok(handle) => Some(handle),
+                Ok(handle) => {
+                    if pipe_unavailable_logged {
+                        tracing::info!("MFT focus lease pipe is available again");
+                        pipe_unavailable_logged = false;
+                    }
+                    Some(handle)
+                }
                 Err(error) => {
-                    tracing::warn!(%error, "unable to connect MFT focus lease pipe");
+                    // Log the outage once, not on every 5 s heartbeat.
+                    if !pipe_unavailable_logged {
+                        tracing::warn!(%error, "unable to connect MFT focus lease pipe");
+                        pipe_unavailable_logged = true;
+                    }
+                    if error.contains("(2)") {
+                        crate::mft_query::restart_service_after_missing_pipe("focus");
+                    }
                     None
                 }
             };

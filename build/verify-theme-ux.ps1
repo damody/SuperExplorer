@@ -47,7 +47,7 @@ function Dump-Buttons($Root, [int]$Limit = 60) {
     }
 }
 
-$exe = [IO.Path]::GetFullPath('C:\Program Files\SuperExplorer\SuperExplorer.exe')
+$exe = [IO.Path]::GetFullPath((Join-Path $env:ProgramFiles 'SuperExplorer\SuperExplorer.exe'))
 $proc = Get-CimInstance Win32_Process -Filter "Name='SuperExplorer.exe'" |
     Where-Object { $_.ExecutablePath -and ([IO.Path]::GetFullPath($_.ExecutablePath) -ieq $exe) } |
     Select-Object -First 1

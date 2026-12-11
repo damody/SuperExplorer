@@ -114,7 +114,7 @@ try {
     Invoke-UiaControl -Element $extensions
     Wait-ControlHidden -Name $undoLabel -Type ([Windows.Automation.ControlType]::MenuItem)
 
-    $installed = Test-Path -LiteralPath 'C:\Program Files\TortoiseGit\bin\TortoiseGitProc.exe' -PathType Leaf
+    $installed = Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'TortoiseGit\bin\TortoiseGitProc.exe') -PathType Leaf
     if ($installed) {
         $command = Find-Control -Name $refreshLabel -Type ([Windows.Automation.ControlType]::MenuItem) -Description 'TortoiseGit refresh command'
         if (-not $command.Current.IsEnabled) { throw 'installed TortoiseGit command is disabled' }

@@ -15,7 +15,7 @@ if (-not $audit.tortoise_status_availability.normal -or -not $audit.tortoise_sta
     throw 'TortoiseGit normal/modified/added handlers are not all inside the active Windows overlay slots'
 }
 if (-not (Get-Command git.exe -ErrorAction SilentlyContinue)) { throw 'git.exe is required' }
-if (-not (Test-Path -LiteralPath 'C:\Program Files\TortoiseGit\bin\TortoiseGitProc.exe')) { throw 'TortoiseGit is not installed' }
+if (-not (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'TortoiseGit\bin\TortoiseGitProc.exe'))) { throw 'TortoiseGit is not installed' }
 
 $cargoLog = Join-Path $OutputDirectory 'cargo-test.log'
 $previousErrorActionPreference = $ErrorActionPreference
@@ -45,7 +45,7 @@ if ($cacheEntries -lt 1) { throw "Shell icon disk cache was not populated: $cach
 [ordered]@{
     schema_version = 1
     captured_utc = [DateTime]::UtcNow.ToString('o')
-    tortoisegit_executable = 'C:\Program Files\TortoiseGit\bin\TortoiseGitProc.exe'
+    tortoisegit_executable = (Join-Path $env:ProgramFiles 'TortoiseGit\bin\TortoiseGitProc.exe')
     active_handlers = $audit.tortoise_handlers
     shell_pixel_hashes = $hashes
     disk_cache_root = $cacheRoot

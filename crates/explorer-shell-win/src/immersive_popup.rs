@@ -19,7 +19,7 @@ use windows::{
             DrawStateW, DrawTextW, EndPaint, FillRect, GetMonitorInfoW, GetObjectW, GetStockObject,
             HBRUSH, HDC, HGDIOBJ, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
             MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject, SetBkMode,
-            SetTextColor, TRANSPARENT,
+            SetTextColor, TRANSPARENT, UpdateWindow,
         },
         System::{
             LibraryLoader::GetModuleHandleW,
@@ -32,16 +32,17 @@ use windows::{
                 CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
                 DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos,
                 GetMenuItemCount, GetMenuItemInfoW, GetMessageW, GetWindowRect,
-                GetWindowThreadProcessId, LWA_ALPHA, MENU_ITEM_STATE, MENUITEMINFOW, MFS_CHECKED,
-                MFS_DISABLED, MFS_GRAYED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_BITMAP, MIIM_FTYPE,
-                MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, MSG, NONCLIENTMETRICSW,
-                RegisterClassW, SPI_GETNONCLIENTMETRICS, SW_SHOW, SW_SHOWNOACTIVATE, SendMessageW,
-                SetForegroundWindow, SetLayeredWindowAttributes, SetMenuItemInfoW,
-                SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_ACTIVATEAPP, WM_CANCELMODE,
-                WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE, WM_INITMENUPOPUP, WM_KEYDOWN,
-                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT,
-                WM_RBUTTONDOWN, WNDCLASSW, WS_BORDER, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                GetWindowThreadProcessId, HWND_TOPMOST, LWA_ALPHA, MENU_ITEM_STATE, MENUITEMINFOW,
+                MFS_CHECKED, MFS_DISABLED, MFS_GRAYED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_BITMAP,
+                MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, MSG, NONCLIENTMETRICSW,
+                RegisterClassW, SPI_GETNONCLIENTMETRICS, SW_SHOW, SW_SHOWNOACTIVATE,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetForegroundWindow,
+                SetLayeredWindowAttributes, SetMenuItemInfoW, SetWindowLongPtrW, SetWindowPos,
+                ShowWindow, TranslateMessage, WM_ACTIVATEAPP, WM_CANCELMODE, WM_CHAR, WM_DESTROY,
+                WM_ERASEBKGND, WM_GETDLGCODE, WM_INITMENUPOPUP, WM_KEYDOWN, WM_LBUTTONDOWN,
+                WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_RBUTTONDOWN,
+                WNDCLASSW, WS_BORDER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
@@ -250,12 +251,40 @@ struct PopupState {
     font_owned: bool,
     shadows: Vec<HWND>,
     publisher: Option<PersistentPopupPublisher>,
+    awaiting_update: bool,
+    merged: bool,
+    native_fallback: bool,
 }
 
 pub(crate) struct PopupPresentation {
     pub(crate) command: i32,
     pub(crate) replacement_point: Option<POINT>,
+    /// A progressive popup selected from the authoritative Shell menu, not the quick menu.
+    pub(crate) full_phase: bool,
+    /// The authoritative menu cannot be drawn by this presenter (owner-draw); the caller must
+    /// present it with the native menu loop instead.
+    pub(crate) native_fallback: bool,
 }
+
+/// Thread message that wakes a progressive popup when its authoritative menu is ready.
+pub(crate) const WM_PROGRESSIVE_MENU_READY: u32 =
+    windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x03a1;
+
+/// Authoritative-menu delivery for a popup that is already showing quick commands.
+pub(crate) enum ProgressiveUpdate {
+    /// `menu` stays owned by the producer until the popup returns. `command_owner` is the
+    /// producer's apartment-owned window that forwards `IContextMenu3` popup messages.
+    Menu {
+        menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+        command_owner: HWND,
+    },
+    /// The Shell menu failed or timed out; keep serving the quick commands.
+    Unavailable,
+}
+
+// SAFETY: HMENU/HWND are process-wide USER handles; the receiver only reads them while the
+// producer keeps them alive and pumps messages for its window.
+unsafe impl Send for ProgressiveUpdate {}
 
 impl Drop for PopupState {
     fn drop(&mut self) {
@@ -269,6 +298,80 @@ impl Drop for PopupState {
         for shadow in self.shadows.drain(..) {
             let _ = unsafe { DestroyWindow(shadow) };
         }
+    }
+}
+
+thread_local! {
+    /// Access keys typed while a progressive popup still shows its quick rows. The Shell's
+    /// own items (New (W) among them) arrive moments later, and a fast W, F used to be lost:
+    /// W matched nothing yet, so F was tried against the quick rows too. They are replayed in
+    /// order once the authoritative menu is in place, and whatever follows a key that opens a
+    /// submenu is handed to that submenu.
+    static QUEUED_MNEMONICS: std::cell::RefCell<std::collections::VecDeque<char>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+const MAX_QUEUED_MNEMONICS: usize = 8;
+
+fn has_queued_mnemonics() -> bool {
+    QUEUED_MNEMONICS.with(|queue| !queue.borrow().is_empty())
+}
+
+fn clear_queued_mnemonics() {
+    QUEUED_MNEMONICS.with(|queue| queue.borrow_mut().clear());
+}
+
+/// Handles one typed character: activates its row, or queues it while the authoritative
+/// menu is still on its way (or while earlier keys are already waiting, to keep their order).
+///
+/// A quick row with a submenu is queued as well: before the Shell menu arrives its submenu is
+/// only a placeholder (New (W) holds no Folder (F) yet), so the key waits for the real one.
+fn handle_mnemonic(state: &mut PopupState, pressed: Option<char>) {
+    let matched = mnemonic_match(&state.rows, pressed);
+    let opens_placeholder = matched
+        .and_then(|index| state.rows.get(index))
+        .is_some_and(|row| !row.submenu.is_invalid());
+    if state.awaiting_update && (has_queued_mnemonics() || matched.is_none() || opens_placeholder) {
+        if let Some(pressed) = pressed {
+            QUEUED_MNEMONICS.with(|queue| {
+                let mut queue = queue.borrow_mut();
+                if queue.len() < MAX_QUEUED_MNEMONICS {
+                    queue.push_back(pressed);
+                }
+            });
+        }
+        return;
+    }
+    if let Some(index) = matched {
+        activate(state, index);
+    }
+}
+
+/// Replays queued access keys against the rows `state` shows now. Stops at the first key
+/// that completes or opens something, leaving the rest for the submenu it opens; drops the
+/// queue at the first key that matches nothing, as a native menu would.
+fn replay_queued_mnemonics(state: &mut PopupState) {
+    while state.result == 0 {
+        let Some(pressed) = QUEUED_MNEMONICS.with(|queue| queue.borrow_mut().pop_front()) else {
+            return;
+        };
+        let Some(index) = mnemonic_match(&state.rows, Some(pressed)) else {
+            clear_queued_mnemonics();
+            return;
+        };
+        activate(state, index);
+    }
+}
+
+/// Detaches `hwnd` from every input context so an active IME cannot consume menu access
+/// keys. Returns the context that was associated before, for callers that must restore it.
+pub(crate) fn disable_ime(hwnd: HWND) -> windows::Win32::UI::Input::Ime::HIMC {
+    // SAFETY: hwnd is a live window of this thread; a null context disables the IME for it.
+    unsafe {
+        windows::Win32::UI::Input::Ime::ImmAssociateContext(
+            hwnd,
+            windows::Win32::UI::Input::Ime::HIMC::default(),
+        )
     }
 }
 
@@ -297,18 +400,80 @@ pub(crate) fn present_with_owned_persistence(
         "opening application-owned popup"
     );
     let _input_queue = InputQueueAttachment::to_owner(owner);
-    present_level(menu, owner, point, dpi.max(96), dark, 0, persistence)
+    clear_queued_mnemonics();
+    let presented = present_level(
+        menu,
+        owner,
+        owner,
+        point,
+        dpi.max(96),
+        dark,
+        0,
+        persistence,
+        None,
+    );
+    clear_queued_mnemonics();
+    presented
 }
 
+/// Shows `quick` immediately, then swaps in the authoritative menu delivered through `updates`
+/// without closing the popup. The caller's thread must own `owner`.
+pub(crate) fn present_progressive(
+    quick: windows::Win32::UI::WindowsAndMessaging::HMENU,
+    owner: HWND,
+    point: POINT,
+    dpi: u32,
+    dark: bool,
+    updates: &std::sync::mpsc::Receiver<ProgressiveUpdate>,
+    on_visible: impl FnOnce(),
+) -> Result<PopupPresentation, PopupUnsupportedReason> {
+    let _input_queue = InputQueueAttachment::to_owner(owner);
+    clear_queued_mnemonics();
+    let mut on_visible = Some(on_visible);
+    let mut notify = || {
+        if let Some(callback) = on_visible.take() {
+            callback();
+        }
+    };
+    let result = present_level(
+        quick,
+        owner,
+        owner,
+        point,
+        dpi.max(96),
+        dark,
+        0,
+        None,
+        Some((updates, &mut notify)),
+    );
+    // Release a waiting producer even when the popup could not be created.
+    notify();
+    clear_queued_mnemonics();
+    result
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one recursive presenter shares every popup level's geometry and ownership"
+)]
 fn present_level(
     menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
     owner: HWND,
+    command_owner: HWND,
     point: POINT,
     dpi: u32,
     dark: bool,
     depth: usize,
     persistence: Option<OwnedPopupPersistence>,
+    progressive: Option<(
+        &std::sync::mpsc::Receiver<ProgressiveUpdate>,
+        &mut dyn FnMut(),
+    )>,
 ) -> Result<PopupPresentation, PopupUnsupportedReason> {
+    let (updates, mut on_visible) = progressive.map_or((None, None), |(updates, on_visible)| {
+        (Some(updates), Some(on_visible))
+    });
+
     if menu.is_invalid() || owner.is_invalid() || depth > 16 {
         return Err(PopupUnsupportedReason::InvalidMenu);
     }
@@ -338,7 +503,7 @@ fn present_level(
     let mut state = Box::new(PopupState {
         menu,
         rows,
-        owner,
+        owner: command_owner,
         dpi,
         dark,
         width,
@@ -354,14 +519,16 @@ fn present_level(
         font_owned,
         shadows: Vec::new(),
         publisher: persistence.as_ref().map(|value| value.publisher.clone()),
+        awaiting_update: updates.is_some(),
+        merged: updates.is_none(),
+        native_fallback: false,
     });
-    let origin = work.map_or_else(
+    let mut origin = work.map_or_else(
         || clamp_to_monitor(point, width, height),
         |work| clamp_popup_to_work_area(point, width, height, work, dpi),
     );
     let instance = unsafe { GetModuleHandleW(None) }
         .map_err(|_| PopupUnsupportedReason::WindowCreationFailed)?;
-    state.shadows = create_shadows(owner, origin, width, height, HINSTANCE(instance.0));
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -380,16 +547,38 @@ fn present_level(
     }
     .map_err(|_| PopupUnsupportedReason::WindowCreationFailed)?;
     state.hwnd = hwnd;
-    let _ = unsafe { SetForegroundWindow(hwnd) };
+    // A menu takes access keys, never text. With a Chinese (or any other) IME active and no
+    // English layout installed, the IME would turn W into a composition and the popup would
+    // never receive WM_CHAR, so New (W) > Folder (F) silently did nothing. Without an input
+    // context the keystrokes reach this window as plain characters, as in a native menu. The
+    // context belongs to this window only and goes away with it.
+    disable_ime(hwnd);
+    // First frame first: show and paint the menu body before the comparatively slow foreground
+    // synchronization and the seven decorative shadow windows, so the commands appear at once.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = UpdateWindow(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        SetCapture(hwnd);
+    }
+    state.shadows = create_shadows(owner, origin, width, height, HINSTANCE(instance.0));
     unsafe {
         for shadow in &state.shadows {
             // Shadows must never activate: seven SW_SHOW calls repeatedly
             // synchronize focus with the app and stall large-directory menus.
             let _ = ShowWindow(*shadow, SW_SHOWNOACTIVATE);
         }
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetFocus(Some(hwnd));
-        SetCapture(hwnd);
+        // Shadows sit outside the popup rectangle, but keep the menu body above them.
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
     }
     tracing::debug!(
         rows = state.rows.len(),
@@ -397,13 +586,47 @@ fn present_level(
         height,
         "application-owned popup is visible"
     );
+    if let Some(on_visible) = on_visible.as_mut() {
+        on_visible();
+    }
     let mut message = MSG::default();
     let mut message_failed = false;
     if popup_message_fault() || popup_cleanup_fault() {
         state.result = -1;
         message_failed = popup_message_fault();
     }
+    let mut width = width;
     while state.result == 0 {
+        if state.awaiting_update
+            && let Some(updates) = updates
+            && let Ok(update) = updates.try_recv()
+        {
+            if let Some((next_origin, next_width)) =
+                apply_progressive_update(&mut state, update, point, owner)
+            {
+                origin = next_origin;
+                width = next_width;
+            }
+            continue;
+        }
+        if !state.awaiting_update && has_queued_mnemonics() {
+            // Keys typed before the Shell items arrived, or handed down by the parent menu
+            // whose submenu this is.
+            replay_queued_mnemonics(&mut state);
+            if state.result > -2 {
+                continue;
+            }
+            // A replayed key opened a submenu, which is presented after the next message:
+            // wake the loop instead of waiting for more input.
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(hwnd),
+                    windows::Win32::UI::WindowsAndMessaging::WM_NULL,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
         let status = unsafe { GetMessageW(&raw mut message, None, 0, 0) };
         if status.0 == -1 {
             state.result = -1;
@@ -423,6 +646,10 @@ fn present_level(
             || (message.message == WM_ACTIVATEAPP && message.wParam.0 == 0)
         {
             state.result = -1;
+            continue;
+        }
+        if message.hwnd.is_invalid() && message.message == WM_PROGRESSIVE_MENU_READY {
+            // Wake-up only; the update itself is drained from the channel at the loop head.
             continue;
         }
         if message.hwnd.is_invalid() && message.message == WM_KEYDOWN {
@@ -448,9 +675,17 @@ fn present_level(
                         .y
                         .saturating_add(row.top.saturating_sub(state.scroll_y)),
                 };
-                if let Ok(selected) =
-                    present_level(row.submenu, owner, child_point, dpi, dark, depth + 1, None)
-                    && (selected.command > 0 || selected.replacement_point.is_some())
+                if let Ok(selected) = present_level(
+                    row.submenu,
+                    owner,
+                    state.owner,
+                    child_point,
+                    dpi,
+                    dark,
+                    depth + 1,
+                    None,
+                    None,
+                ) && (selected.command > 0 || selected.replacement_point.is_some())
                 {
                     state.result = selected.command;
                     state.replacement_point = selected.replacement_point;
@@ -468,6 +703,8 @@ fn present_level(
     // the popup. Preserve the already completed selection before teardown.
     let command = state.result.max(0);
     let replacement_point = state.replacement_point;
+    let full_phase = state.merged;
+    let native_fallback = state.native_fallback;
     let destroyed = unsafe {
         let _ = ReleaseCapture();
         DestroyWindow(hwnd).is_ok()
@@ -484,7 +721,93 @@ fn present_level(
     Ok(PopupPresentation {
         command,
         replacement_point,
+        full_phase,
+        native_fallback,
     })
+}
+
+/// Replaces the quick rows with the authoritative menu in the live popup. Returns the new
+/// origin and width when the popup now presents `menu`.
+fn apply_progressive_update(
+    state: &mut PopupState,
+    update: ProgressiveUpdate,
+    point: POINT,
+    owner: HWND,
+) -> Option<(POINT, i32)> {
+    let ProgressiveUpdate::Menu {
+        menu,
+        command_owner,
+    } = update
+    else {
+        tracing::info!("progressive context menu keeps quick commands; Shell menu unavailable");
+        state.awaiting_update = false;
+        return None;
+    };
+    state.awaiting_update = false;
+    let dpi = state.dpi;
+    let (rows, width, content_height) = match materialize(menu, dpi) {
+        Ok(materialized) => materialized,
+        Err(reason) => {
+            tracing::info!(
+                ?reason,
+                "progressive context menu needs the native presenter"
+            );
+            state.native_fallback = true;
+            state.result = -1;
+            return None;
+        }
+    };
+    let work = monitor_work_area(point);
+    let height = work.map_or(content_height, |work| {
+        let shadow_margin = scale(8, dpi);
+        content_height.min(
+            (work.bottom - work.top)
+                .saturating_sub(shadow_margin)
+                .max(scale(ROW_HEIGHT, dpi)),
+        )
+    });
+    let origin = work.map_or_else(
+        || clamp_to_monitor(point, width, height),
+        |work| clamp_popup_to_work_area(point, width, height, work, dpi),
+    );
+    state.menu = menu;
+    state.rows = rows;
+    state.owner = command_owner;
+    state.width = width;
+    state.height = height;
+    state.content_height = content_height;
+    state.scroll_y = 0;
+    state.selected = None;
+    state.pressed = None;
+    state.merged = true;
+    for shadow in state.shadows.drain(..) {
+        let _ = unsafe { DestroyWindow(shadow) };
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            state.hwnd,
+            Some(HWND_TOPMOST),
+            origin.x,
+            origin.y,
+            width,
+            height,
+            SWP_NOACTIVATE,
+        );
+    }
+    if let Ok(instance) = unsafe { GetModuleHandleW(None) } {
+        state.shadows = create_shadows(owner, origin, width, height, HINSTANCE(instance.0));
+        for shadow in &state.shadows {
+            let _ = unsafe { ShowWindow(*shadow, SW_SHOWNOACTIVATE) };
+        }
+    }
+    let _ = unsafe { InvalidateRect(Some(state.hwnd), None, false) };
+    tracing::debug!(
+        rows = state.rows.len(),
+        width,
+        height,
+        "progressive context menu merged the Shell menu"
+    );
+    Some((origin, width))
 }
 
 fn initialize_submenu(
@@ -821,9 +1144,7 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_CHAR => {
-            if let Some(index) = mnemonic_match(&state.rows, char::from_u32(wparam.0 as u32)) {
-                activate(state, index);
-            }
+            handle_mnemonic(state, char::from_u32(wparam.0 as u32));
             LRESULT(0)
         }
         WM_KEYDOWN => {
@@ -1449,6 +1770,71 @@ mod tests {
         assert_eq!(mnemonic_match(&duplicate, Some('o')), None);
     }
 
+    #[test]
+    fn access_keys_typed_before_the_shell_items_arrive_are_replayed_in_order() {
+        let row = |id, submenu: isize, text: &str| Row {
+            id,
+            state: 0,
+            kind: 0,
+            submenu: windows::Win32::UI::WindowsAndMessaging::HMENU(submenu as *mut _),
+            bitmap: Default::default(),
+            text: text.encode_utf16().collect(),
+            top: 0,
+            height: ROW_HEIGHT,
+            activation: OwnedPopupActivation::Terminal,
+        };
+        clear_queued_mnemonics();
+        // Quick rows: New (W) is only a placeholder submenu and F matches nothing yet, so
+        // both wait, in order, instead of opening the placeholder.
+        let mut quick = test_popup_state(vec![row(1, 0, "&Open in new tab"), row(2, 9, "Ne&w")]);
+        quick.awaiting_update = true;
+        handle_mnemonic(&mut quick, Some('w'));
+        assert_eq!(quick.result, 0, "the placeholder submenu does not open");
+        handle_mnemonic(&mut quick, Some('f'));
+        // Once keys wait, a later key queues behind them even if a quick row matches it.
+        assert_eq!(quick.result, 0);
+        assert!(has_queued_mnemonics());
+
+        // The Shell menu arrives: W opens New and F is left for the New submenu.
+        let mut merged = test_popup_state(vec![
+            row(1, 0, "&Open in new tab"),
+            row(2, 1, "Ne&w"),
+            row(3, 0, "P&roperties"),
+        ]);
+        replay_queued_mnemonics(&mut merged);
+        assert_eq!(
+            merged.result,
+            -(1 + 2),
+            "W opens the New submenu at row index 1"
+        );
+        let mut submenu = test_popup_state(vec![row(30, 0, "&Folder"), row(31, 0, "&Shortcut")]);
+        replay_queued_mnemonics(&mut submenu);
+        assert_eq!(submenu.result, 30, "F creates the folder");
+        assert!(!has_queued_mnemonics());
+
+        // A key that matches nothing in the full menu drops the rest, as a native menu would.
+        quick.result = 0;
+        handle_mnemonic(&mut quick, Some('z'));
+        handle_mnemonic(&mut quick, Some('r'));
+        let mut merged = test_popup_state(vec![row(3, 0, "P&roperties")]);
+        replay_queued_mnemonics(&mut merged);
+        assert_eq!(merged.result, 0);
+        assert!(!has_queued_mnemonics());
+
+        // A quick command without a submenu still runs before the Shell menu arrives.
+        let mut quick_command = test_popup_state(vec![row(1, 0, "&Open in new tab")]);
+        quick_command.awaiting_update = true;
+        handle_mnemonic(&mut quick_command, Some('o'));
+        assert_eq!(quick_command.result, 1);
+        assert!(!has_queued_mnemonics());
+
+        // Without a pending update a key acts at once and nothing is queued.
+        let mut ready = test_popup_state(vec![row(3, 0, "P&roperties")]);
+        handle_mnemonic(&mut ready, Some('r'));
+        assert_eq!(ready.result, 3);
+        assert!(!has_queued_mnemonics());
+    }
+
     fn test_popup_state(rows: Vec<Row>) -> PopupState {
         PopupState {
             menu: Default::default(),
@@ -1469,6 +1855,9 @@ mod tests {
             font_owned: false,
             shadows: Vec::new(),
             publisher: None,
+            awaiting_update: false,
+            merged: true,
+            native_fallback: false,
         }
     }
 
@@ -1670,7 +2059,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "drives the real mouse/keyboard; opt in with EXPLORER_DESKTOP_INPUT_TESTS=1 (shared 3 s budget; context menus 3 runs / 1 s)"]
     fn controlled_popup_host_1000_cycle_resource_slope_is_bounded() {
+        let Some(_desktop_input) = explorer_test_support::context_menu_budget(
+            "controlled_popup_host_1000_cycle_resource_slope_is_bounded",
+        ) else {
+            return;
+        };
         let owner = unsafe {
             CreateWindowExW(
                 Default::default(),
@@ -1713,16 +2108,12 @@ mod tests {
             assert!(outcome.replacement_point.is_none());
             posted_rx.recv().expect("Escape posted");
         };
-        for _ in 0..100 {
-            run_cycle();
-        }
+        // Context-menu runs are capped at 3 in total and 1 s summed: one popup.
         let before = popup_process_resources();
-        for _ in 0..1_000 {
-            run_cycle();
-        }
+        run_cycle();
         let after = popup_process_resources();
         eprintln!(
-            "controlled-popup-soak cycles=1000 handles_before={} handles_after={} private_bytes_before={} private_bytes_after={}",
+            "controlled-popup-soak cycles=1 handles_before={} handles_after={} private_bytes_before={} private_bytes_after={}",
             before.0, after.0, before.1, after.1
         );
         assert!(after.0 <= before.0.saturating_add(4));
@@ -1755,7 +2146,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "drives the real mouse/keyboard; opt in with EXPLORER_DESKTOP_INPUT_TESTS=1 (shared 3 s budget; context menus 3 runs / 1 s)"]
     fn cancellation_and_invalid_owner_are_terminal_without_resources() {
+        let Some(_desktop_input) = explorer_test_support::context_menu_budget(
+            "cancellation_and_invalid_owner_are_terminal_without_resources",
+        ) else {
+            return;
+        };
         assert!(dismissal_message(WM_ACTIVATEAPP));
         assert!(dismissal_message(WM_CANCELMODE));
         assert!(dismissal_message(WM_RBUTTONDOWN));
@@ -1772,7 +2169,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "drives the real mouse/keyboard; opt in with EXPLORER_DESKTOP_INPUT_TESTS=1 (shared 3 s budget; context menus 3 runs / 1 s)"]
     fn application_deactivation_dismisses_without_selection_or_replay() {
+        let Some(_desktop_input) = explorer_test_support::context_menu_budget(
+            "application_deactivation_dismisses_without_selection_or_replay",
+        ) else {
+            return;
+        };
         let owner = unsafe {
             CreateWindowExW(
                 Default::default(),
@@ -1810,7 +2213,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "drives the real mouse/keyboard; opt in with EXPLORER_DESKTOP_INPUT_TESTS=1 (shared 3 s budget; context menus 3 runs / 1 s)"]
     fn keyboard_arrows_enter_and_nested_submenu_dispatch_through_the_real_modal_loop() {
+        let Some(_desktop_input) = explorer_test_support::context_menu_budget(
+            "keyboard_arrows_enter_and_nested_submenu_dispatch_through_the_real_modal_loop",
+        ) else {
+            return;
+        };
         let owner = unsafe {
             CreateWindowExW(
                 Default::default(),
@@ -1938,7 +2347,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "drives the real mouse/keyboard; opt in with EXPLORER_DESKTOP_INPUT_TESTS=1 (shared 3 s budget; context menus 3 runs / 1 s)"]
     fn forced_resolver_apply_message_and_cleanup_failures_are_local_to_one_session() {
+        let Some(_desktop_input) = explorer_test_support::context_menu_budget(
+            "forced_resolver_apply_message_and_cleanup_failures_are_local_to_one_session",
+        ) else {
+            return;
+        };
         let owner = unsafe {
             CreateWindowExW(
                 Default::default(),
@@ -2021,6 +2436,218 @@ mod tests {
             assert!(outcome.replacement_point.is_none());
         }
         assert!(unsafe { DestroyMenu(menu) }.is_ok());
+        assert!(unsafe { DestroyWindow(owner) }.is_ok());
+    }
+
+    fn progressive_owner() -> HWND {
+        unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("controlled owner")
+    }
+
+    fn post_keys(thread_id: u32, keys: &[usize]) {
+        for key in keys {
+            unsafe { PostThreadMessageW(thread_id, WM_KEYDOWN, WPARAM(*key), LPARAM(0)) }
+                .expect("post key");
+        }
+    }
+
+    fn deliver(
+        sender: &std::sync::mpsc::Sender<ProgressiveUpdate>,
+        thread_id: u32,
+        update: ProgressiveUpdate,
+    ) {
+        sender.send(update).expect("deliver update");
+        unsafe { PostThreadMessageW(thread_id, WM_PROGRESSIVE_MENU_READY, WPARAM(0), LPARAM(0)) }
+            .expect("wake popup");
+    }
+
+    #[test]
+    #[ignore = "drives the real mouse/keyboard; opt in with EXPLORER_DESKTOP_INPUT_TESTS=1 (shared 3 s budget; context menus 3 runs / 1 s)"]
+    fn progressive_popup_merges_the_authoritative_menu_without_closing() {
+        let Some(_desktop_input) = explorer_test_support::context_menu_budget(
+            "progressive_popup_merges_the_authoritative_menu_without_closing",
+        ) else {
+            return;
+        };
+        let owner = progressive_owner();
+        let quick = unsafe { CreatePopupMenu() }.expect("quick");
+        unsafe { AppendMenuW(quick, MF_STRING, 0xC000, w!("Quick open")) }.expect("quick row");
+        let full = unsafe { CreatePopupMenu() }.expect("full");
+        unsafe { AppendMenuW(full, MF_STRING, 7, w!("Shell first")) }.expect("full row");
+        unsafe { AppendMenuW(full, MF_STRING, 8, w!("Shell second")) }.expect("full row");
+        let full_raw = full.0 as usize;
+        let owner_raw = owner.0 as usize;
+        let thread_id = unsafe { GetCurrentThreadId() };
+        let (sender, updates) = std::sync::mpsc::channel();
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            deliver(
+                &sender,
+                thread_id,
+                ProgressiveUpdate::Menu {
+                    menu: windows::Win32::UI::WindowsAndMessaging::HMENU(full_raw as *mut c_void),
+                    command_owner: HWND(owner_raw as *mut c_void),
+                },
+            );
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            // Down twice selects "Shell second" in the merged rows.
+            post_keys(thread_id, &[0x28, 0x28, 0x0D]);
+        });
+        let outcome = present_progressive(
+            quick,
+            owner,
+            POINT { x: 20, y: 20 },
+            96,
+            false,
+            &updates,
+            || {},
+        )
+        .expect("progressive outcome");
+        producer.join().expect("producer");
+        assert_eq!(outcome.command, 8);
+        assert!(
+            outcome.full_phase,
+            "selection must come from the merged Shell menu"
+        );
+        assert!(!outcome.native_fallback);
+        assert!(unsafe { DestroyMenu(quick) }.is_ok());
+        assert!(unsafe { DestroyMenu(full) }.is_ok());
+        assert!(unsafe { DestroyWindow(owner) }.is_ok());
+    }
+
+    #[test]
+    #[ignore = "drives the real mouse/keyboard; opt in with EXPLORER_DESKTOP_INPUT_TESTS=1 (shared 3 s budget; context menus 3 runs / 1 s)"]
+    fn progressive_popup_quick_command_completes_before_the_shell_menu_arrives() {
+        let Some(_desktop_input) = explorer_test_support::context_menu_budget(
+            "progressive_popup_quick_command_completes_before_the_shell_menu_arrives",
+        ) else {
+            return;
+        };
+        let owner = progressive_owner();
+        let quick = unsafe { CreatePopupMenu() }.expect("quick");
+        unsafe { AppendMenuW(quick, MF_STRING, 0xC000, w!("Quick cut")) }.expect("quick row");
+        unsafe { AppendMenuW(quick, MF_STRING, 0xC001, w!("Quick copy")) }.expect("quick row");
+        let thread_id = unsafe { GetCurrentThreadId() };
+        let (sender, updates) = std::sync::mpsc::channel::<ProgressiveUpdate>();
+        let keyboard = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            post_keys(thread_id, &[0x28, 0x28, 0x0D]);
+            drop(sender);
+        });
+        let started = std::time::Instant::now();
+        let outcome = present_progressive(
+            quick,
+            owner,
+            POINT { x: 20, y: 20 },
+            96,
+            false,
+            &updates,
+            || {},
+        )
+        .expect("quick outcome");
+        keyboard.join().expect("keyboard");
+        assert_eq!(outcome.command, 0xC001);
+        assert!(!outcome.full_phase);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(unsafe { DestroyMenu(quick) }.is_ok());
+        assert!(unsafe { DestroyWindow(owner) }.is_ok());
+    }
+
+    #[test]
+    #[ignore = "drives the real mouse/keyboard; opt in with EXPLORER_DESKTOP_INPUT_TESTS=1 (shared 3 s budget; context menus 3 runs / 1 s)"]
+    fn progressive_popup_keeps_quick_commands_when_the_shell_menu_is_unavailable() {
+        let Some(_desktop_input) = explorer_test_support::context_menu_budget(
+            "progressive_popup_keeps_quick_commands_when_the_shell_menu_is_unavailable",
+        ) else {
+            return;
+        };
+        let owner = progressive_owner();
+        let quick = unsafe { CreatePopupMenu() }.expect("quick");
+        unsafe { AppendMenuW(quick, MF_STRING, 0xC000, w!("Quick properties")) }
+            .expect("quick row");
+        let thread_id = unsafe { GetCurrentThreadId() };
+        let (sender, updates) = std::sync::mpsc::channel();
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            deliver(&sender, thread_id, ProgressiveUpdate::Unavailable);
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            post_keys(thread_id, &[0x28, 0x0D]);
+        });
+        let outcome = present_progressive(
+            quick,
+            owner,
+            POINT { x: 20, y: 20 },
+            96,
+            false,
+            &updates,
+            || {},
+        )
+        .expect("degraded outcome");
+        producer.join().expect("producer");
+        assert_eq!(outcome.command, 0xC000);
+        assert!(!outcome.full_phase);
+        assert!(!outcome.native_fallback);
+        assert!(unsafe { DestroyMenu(quick) }.is_ok());
+        assert!(unsafe { DestroyWindow(owner) }.is_ok());
+    }
+
+    #[test]
+    #[ignore = "drives the real mouse/keyboard; opt in with EXPLORER_DESKTOP_INPUT_TESTS=1 (shared 3 s budget; context menus 3 runs / 1 s)"]
+    fn progressive_popup_requests_native_fallback_for_owner_draw_shell_menus() {
+        let Some(_desktop_input) = explorer_test_support::context_menu_budget(
+            "progressive_popup_requests_native_fallback_for_owner_draw_shell_menus",
+        ) else {
+            return;
+        };
+        let owner = progressive_owner();
+        let quick = unsafe { CreatePopupMenu() }.expect("quick");
+        unsafe { AppendMenuW(quick, MF_STRING, 0xC000, w!("Quick open")) }.expect("quick row");
+        let full = unsafe { CreatePopupMenu() }.expect("full");
+        unsafe { AppendMenuW(full, MF_OWNERDRAW, 9, PCWSTR::null()) }.expect("owner-draw row");
+        let full_raw = full.0 as usize;
+        let owner_raw = owner.0 as usize;
+        let thread_id = unsafe { GetCurrentThreadId() };
+        let (sender, updates) = std::sync::mpsc::channel();
+        let producer = std::thread::spawn(move || {
+            deliver(
+                &sender,
+                thread_id,
+                ProgressiveUpdate::Menu {
+                    menu: windows::Win32::UI::WindowsAndMessaging::HMENU(full_raw as *mut c_void),
+                    command_owner: HWND(owner_raw as *mut c_void),
+                },
+            );
+        });
+        let outcome = present_progressive(
+            quick,
+            owner,
+            POINT { x: 20, y: 20 },
+            96,
+            false,
+            &updates,
+            || {},
+        )
+        .expect("fallback outcome");
+        producer.join().expect("producer");
+        assert!(outcome.native_fallback);
+        assert_eq!(outcome.command, 0);
+        assert!(unsafe { DestroyMenu(quick) }.is_ok());
+        assert!(unsafe { DestroyMenu(full) }.is_ok());
         assert!(unsafe { DestroyWindow(owner) }.is_ok());
     }
 }

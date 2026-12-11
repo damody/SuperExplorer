@@ -1193,8 +1193,8 @@ mod tests {
             LocationDescriptor::file_system(r"D:\SuperExplorer\crates")
         );
         assert_eq!(
-            descriptor_from_explorer_path("file:///C:/Users/Damody/My%20Documents"),
-            LocationDescriptor::file_system(r"C:\Users\Damody\My Documents")
+            descriptor_from_explorer_path("file:///C:/Users/fixture/My%20Documents"),
+            LocationDescriptor::file_system(r"C:\Users\fixture\My Documents")
         );
         assert_eq!(
             descriptor_from_explorer_path("file://localhost/D:/SuperExplorer"),
@@ -1352,12 +1352,12 @@ mod tests {
     #[test]
     fn localized_user_profile_crumbs_map_to_users() {
         assert_eq!(
-            replace_known_localized_components(r"C:\使用者\Damody\AppData\Local"),
-            r"C:\Users\Damody\AppData\Local"
+            replace_known_localized_components(r"C:\使用者\fixture\AppData\Local"),
+            r"C:\Users\fixture\AppData\Local"
         );
         assert_eq!(
-            replace_known_localized_components(r"C:\用户\Damody\Documents"),
-            r"C:\Users\Damody\Documents"
+            replace_known_localized_components(r"C:\用户\fixture\Documents"),
+            r"C:\Users\fixture\Documents"
         );
     }
 
@@ -1392,7 +1392,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "drives the real mouse/keyboard; opt in with EXPLORER_DESKTOP_INPUT_TESTS=1 (shared 3 s budget; context menus 3 runs / 1 s)"]
     fn live_snapshot_sees_folder_opened_on_d() {
+        let Some(_desktop_input) =
+            explorer_test_support::desktop_input_budget("live_snapshot_sees_folder_opened_on_d")
+        else {
+            return;
+        };
         let _lock = crate::live_explorer_lock();
         let root = PathBuf::from(format!(r"D:\se-live-{}", std::process::id()));
         let folder = root.join("alpha");

@@ -290,3 +290,4 @@ a11y-column-level = Coluna
 a11y-column-row = Item
 a11y-column-divider = Redimensionar coluna
 a11y-column-preview = Visualização integrada
+menu-theme = Tema

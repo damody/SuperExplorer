@@ -244,3 +244,5 @@ chrome-auto-size-column = Автоподбор этой колонки
 chrome-auto-size-all-columns = Автоподбор всех колонок
 chrome-show-proportional-bar = Показать пропорциональную полосу
 chrome-show-comment-blank-detail = Показать комментарии и пустые строки
+chrome-tab-strip-vscroll = Вертикальная полоса прокрутки панели вкладок
+chrome-new-bookmark-toolbar-folder = Новая папка панели закладок

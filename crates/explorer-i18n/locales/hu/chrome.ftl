@@ -244,3 +244,5 @@ chrome-auto-size-column = Oszlop automatikus méretezése
 chrome-auto-size-all-columns = Minden oszlop automatikus méretezése
 chrome-show-proportional-bar = Arányos sáv megjelenítése
 chrome-show-comment-blank-detail = Megjegyzések és üres sorok megjelenítése
+chrome-tab-strip-vscroll = Lapsáv függőleges görgetősávja
+chrome-new-bookmark-toolbar-folder = Új könyvjelzősáv-mappa

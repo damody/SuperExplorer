@@ -2,7 +2,7 @@
 from pathlib import Path
 import re
 
-root = Path(r"D:\SuperExplorer\crates\explorer-i18n\locales")
+root = Path(__file__).resolve().parents[1] / "crates" / "explorer-i18n" / "locales"
 
 menus = {
     "en": {

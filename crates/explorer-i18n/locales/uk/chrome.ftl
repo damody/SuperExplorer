@@ -244,3 +244,5 @@ chrome-auto-size-column = Автодобір цієї колонки
 chrome-auto-size-all-columns = Автодобір усіх колонок
 chrome-show-proportional-bar = Показати пропорційну смугу
 chrome-show-comment-blank-detail = Показати коментарі та порожні рядки
+chrome-tab-strip-vscroll = Вертикальна смуга прокручування панелі вкладок
+chrome-new-bookmark-toolbar-folder = Нова папка панелі закладок

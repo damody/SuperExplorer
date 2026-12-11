@@ -1,7 +1,7 @@
 param(
     [ValidateSet('debug', 'release')]
     [string]$Profile = 'debug',
-    [string]$InitialPath = 'D:\test',
+    [string]$InitialPath = (Resolve-Path "$PSScriptRoot\..").Path,
     [string]$OutputDirectory,
     [switch]$UseIconFixture,
     [switch]$SkipBuild

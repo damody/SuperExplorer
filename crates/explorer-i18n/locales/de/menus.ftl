@@ -290,3 +290,4 @@ a11y-column-level = Spalte
 a11y-column-row = Element
 a11y-column-divider = Spaltenbreite ändern
 a11y-column-preview = Integrierte Vorschau
+menu-theme = Design

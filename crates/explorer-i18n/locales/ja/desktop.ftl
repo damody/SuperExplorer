@@ -380,3 +380,4 @@ desktop-repair-timeout-title = 起動がタイムアウトしました
 desktop-repair-timeout-message = SuperExplorer は 5 秒以内に応答しませんでした。
 
 menu-open-file-location = Open file location
+file-row-deleting = 削除中

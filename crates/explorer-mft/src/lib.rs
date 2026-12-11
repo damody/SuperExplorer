@@ -2,14 +2,30 @@
 
 use std::path::{Path, PathBuf};
 
+/// The machine's `%ProgramData%` folder, resolved from the environment instead of
+/// assuming a fixed `C:` system drive. The final fallback stays rooted on the
+/// current drive (`\ProgramData`) rather than naming a drive letter.
+#[must_use]
+pub fn program_data_root() -> PathBuf {
+    for variable in ["ProgramData", "ALLUSERSPROFILE"] {
+        if let Some(value) = std::env::var_os(variable).filter(|value| !value.is_empty()) {
+            return PathBuf::from(value);
+        }
+    }
+    match std::env::var_os("SystemDrive").filter(|value| !value.is_empty()) {
+        Some(drive) => {
+            let mut root = PathBuf::from(drive);
+            root.push(std::path::MAIN_SEPARATOR_STR);
+            root.join("ProgramData")
+        }
+        None => PathBuf::from(r"\ProgramData"),
+    }
+}
+
 /// Fixed SuperExplorer MFT SQLite cache: `%ProgramData%\SuperExplorer\MftIndex`.
 #[must_use]
 pub fn mft_index_cache_root() -> PathBuf {
-    std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-        .join("SuperExplorer")
-        .join("MftIndex")
+    program_data_root().join("SuperExplorer").join("MftIndex")
 }
 
 #[must_use]

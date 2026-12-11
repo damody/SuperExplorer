@@ -27,6 +27,9 @@ const PRODUCT_REG_KEY: &str = r"Software\SuperExplorer";
 const PRODUCT_UNINSTALL_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\SuperExplorer";
 const SERVICE_NAME: &str = "SuperExplorerMft";
+/// SCM default DACL (SYSTEM, Administrators, interactive and service users), with only the
+/// start right (RP) added for interactive users (IU).
+const SERVICE_SDDL: &str = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
 // Must match the verb the app registers in explorer_intercept.rs.
 const DIRECTORY_SHELL_KEY: &str = r"Software\Classes\Directory\shell";
 const DIRECTORY_SHELL_VERB: &str = "SuperExplorerOpen";
@@ -253,11 +256,42 @@ pub(crate) fn payload_version() -> String {
     text.trim().to_owned()
 }
 
+/// `%SystemRoot%\System32`, resolved from the environment so setup never assumes
+/// Windows lives on `C:`. Absolute system binaries keep elevated setup off `PATH`.
+fn system32_dir() -> PathBuf {
+    ["SystemRoot", "windir"]
+        .into_iter()
+        .find_map(|variable| env::var_os(variable).filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("SystemDrive")
+                .filter(|value| !value.is_empty())
+                .map(|drive| {
+                    PathBuf::from(drive)
+                        .join(std::path::MAIN_SEPARATOR_STR)
+                        .join("Windows")
+                })
+        })
+        .unwrap_or_else(|| PathBuf::from(r"\Windows"))
+        .join("System32")
+}
+
 pub(crate) fn default_install_dir() -> Result<PathBuf> {
-    let program_files = env::var("ProgramW6432")
-        .or_else(|_| env::var("ProgramFiles"))
+    let program_files = env::var_os("ProgramW6432")
+        .or_else(|| env::var_os("ProgramFiles"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("SystemDrive")
+                .filter(|value| !value.is_empty())
+                .map(|drive| {
+                    PathBuf::from(drive)
+                        .join(std::path::MAIN_SEPARATOR_STR)
+                        .join("Program Files")
+                })
+        })
         .context("Program Files is unavailable")?;
-    Ok(PathBuf::from(program_files).join(PRODUCT_NAME))
+    Ok(program_files.join(PRODUCT_NAME))
 }
 
 fn install(args: &[String]) -> Result<()> {
@@ -424,7 +458,7 @@ fn run_checked(command: &mut Command, action: &str) -> Result<String> {
 }
 
 fn sc(args: &[&str]) -> Result<(i32, String)> {
-    let output = Command::new(r"C:\Windows\System32\sc.exe")
+    let output = Command::new(system32_dir().join("sc.exe"))
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -464,7 +498,7 @@ fn stop_service() -> Result<()> {
         }
         thread::sleep(Duration::from_millis(500));
     }
-    let _ = Command::new(r"C:\Windows\System32\taskkill.exe")
+    let _ = Command::new(system32_dir().join("taskkill.exe"))
         .args(["/F", "/FI", &format!("SERVICES eq {SERVICE_NAME}")])
         .output();
     for _ in 0..10 {
@@ -523,6 +557,25 @@ fn configure_service(install_dir: &Path) -> Result<()> {
         SERVICE_NAME,
         "Read-only NTFS metadata index for SuperExplorer folder snapshots",
     ]);
+    // Default service DACL plus RP (start) for interactive users, so SuperExplorer can bring a
+    // stopped service back. Users still cannot stop (WP), reconfigure, or delete it.
+    let (sd_code, sd_text) = sc(&["sdset", SERVICE_NAME, SERVICE_SDDL])?;
+    if sd_code != 0 {
+        bail!("unable to set {SERVICE_NAME} permissions: {sd_text}");
+    }
+    // Restart after a crash or an error exit instead of staying stopped until reinstall.
+    let (failure_code, failure_text) = sc(&[
+        "failure",
+        SERVICE_NAME,
+        "reset=",
+        "86400",
+        "actions=",
+        "restart/5000/restart/5000/restart/30000",
+    ])?;
+    if failure_code != 0 {
+        bail!("unable to configure {SERVICE_NAME} recovery: {failure_text}");
+    }
+    let _ = sc(&["failureflag", SERVICE_NAME, "1"]);
     let (start_code, start_text) = sc(&["start", SERVICE_NAME])?;
     if start_code != 0 && !start_text.to_ascii_uppercase().contains("RUNNING") {
         bail!("unable to start {SERVICE_NAME}: {start_text}");
@@ -843,7 +896,10 @@ fn restore_directory_shell_verb() {
         if status.is_err() || kind != REG_SZ {
             return None;
         }
-        let len = buffer.iter().position(|&ch| ch == 0).unwrap_or(buffer.len());
+        let len = buffer
+            .iter()
+            .position(|&ch| ch == 0)
+            .unwrap_or(buffer.len());
         Some(String::from_utf16_lossy(&buffer[..len]))
     };
     let verb_wide = wide(DIRECTORY_SHELL_VERB);

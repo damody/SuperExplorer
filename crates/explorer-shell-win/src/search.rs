@@ -1036,8 +1036,8 @@ mod tests {
     #[test]
     fn unc_search_uses_file_enumeration_without_local_indexes() {
         for path in [
-            r"\\damody\gdrive\動畫",
-            r"\\?\UNC\damody\gdrive\動畫",
+            r"\\fixture-host\gdrive\動畫",
+            r"\\?\UNC\fixture-host\gdrive\動畫",
             r"\\192.168.0.239\share",
         ] {
             let availability =

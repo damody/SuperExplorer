@@ -96,6 +96,7 @@ chrome-preview-pane = 预览窗格
 
 chrome-file-view-hscroll = File view horizontal scroll bar
 chrome-tab-strip-hscroll = 标签栏水平滚动条
+chrome-tab-strip-vscroll = 标签栏垂直滚动条
 
 chrome-choose-details-columns = Choose details columns
 

@@ -1,6 +1,6 @@
 param(
     [ValidateSet('debug', 'release')][string]$Profile = 'debug',
-    [string]$InitialPath = 'D:\test',
+    [string]$InitialPath = (Resolve-Path "$PSScriptRoot\..").Path,
     [string]$ExpectedPreviewFile,
     [string]$SecondaryPath,
     [string]$OutputDirectory,

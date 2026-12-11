@@ -3585,7 +3585,12 @@ mod tests {
             ExplorerAction::EndDetailsColumnResize,
             ActionSource::Mouse,
         );
-        assert!(state.details_filter_menu().is_none());
+        // The global pointer-up that follows a filter click is not a resize terminal, so it is
+        // disabled and must leave the open filter menu (and its selection) in place.
+        assert_eq!(
+            state.details_filter_menu(),
+            Some(explorer_model::ColumnId::Name)
+        );
 
         dispatch_action(
             &mut state,

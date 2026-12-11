@@ -239,6 +239,116 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+#[link(name = "advapi32")]
+#[expect(
+    unsafe_code,
+    reason = "restarting a stopped MFT Service requires the Win32 service control manager"
+)]
+// SAFETY: These declarations mirror the documented SCM ABI. Every returned handle is checked
+// for null and closed exactly once with CloseServiceHandle.
+unsafe extern "system" {
+    fn OpenSCManagerW(machine: *const u16, database: *const u16, access: u32) -> isize;
+    fn OpenServiceW(manager: isize, name: *const u16, access: u32) -> isize;
+    fn StartServiceW(service: isize, argument_count: u32, arguments: *const *const u16) -> i32;
+    fn CloseServiceHandle(handle: isize) -> i32;
+}
+
+/// Service name registered by the installer for the MFT index service.
+pub const SERVICE_NAME: &str = "SuperExplorerMft";
+
+/// Minimum spacing between automatic start requests, so a broken service is not hammered.
+const SERVICE_START_RETRY: Duration = Duration::from_secs(30);
+
+static LAST_SERVICE_START_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Outcome of one throttled request to start the MFT Service.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceStartRequestV1 {
+    /// Another request ran within the retry spacing; nothing was attempted.
+    Throttled,
+    /// The SCM accepted the start (or the service was already running).
+    Requested,
+    /// The SCM refused; the Win32 error explains why (5: no start right, 1060: not installed).
+    Failed(u32),
+}
+
+/// Asks the SCM to start the MFT Service after its pipe was missing (Win32 error 2).
+///
+/// A stopped service otherwise leaves every client retrying a pipe that can never appear. The
+/// installer grants interactive users only the right to start this service, never to stop or
+/// reconfigure it. Requests are throttled to one per 30 s per process.
+#[expect(
+    unsafe_code,
+    reason = "starting the MFT Service requires the Win32 SCM open/start/close sequence"
+)]
+// SAFETY: The service name is NUL-terminated, SCM handles are checked before use and closed
+// exactly once, and GetLastError is read immediately after each failed call.
+pub fn request_service_start() -> ServiceStartRequestV1 {
+    const SC_MANAGER_CONNECT: u32 = 0x0001;
+    const SERVICE_START: u32 = 0x0010;
+    const ERROR_SERVICE_ALREADY_RUNNING: u32 = 1056;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        });
+    let previous = LAST_SERVICE_START_MS.load(std::sync::atomic::Ordering::Acquire);
+    let retry = u64::try_from(SERVICE_START_RETRY.as_millis()).unwrap_or(u64::MAX);
+    if previous != 0 && now.saturating_sub(previous) < retry {
+        return ServiceStartRequestV1::Throttled;
+    }
+    if LAST_SERVICE_START_MS
+        .compare_exchange(
+            previous,
+            now.max(1),
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return ServiceStartRequestV1::Throttled;
+    }
+    let manager = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) };
+    if manager == 0 {
+        return ServiceStartRequestV1::Failed(unsafe { GetLastError() });
+    }
+    let name = wide(SERVICE_NAME);
+    let service = unsafe { OpenServiceW(manager, name.as_ptr(), SERVICE_START) };
+    if service == 0 {
+        let error = unsafe { GetLastError() };
+        let _ = unsafe { CloseServiceHandle(manager) };
+        return ServiceStartRequestV1::Failed(error);
+    }
+    let started = unsafe { StartServiceW(service, 0, ptr::null()) };
+    let error = if started == 0 {
+        unsafe { GetLastError() }
+    } else {
+        0
+    };
+    let _ = unsafe { CloseServiceHandle(service) };
+    let _ = unsafe { CloseServiceHandle(manager) };
+    if started != 0 || error == ERROR_SERVICE_ALREADY_RUNNING {
+        ServiceStartRequestV1::Requested
+    } else {
+        ServiceStartRequestV1::Failed(error)
+    }
+}
+
+/// Requests a service start when a client found no MFT pipe, logging only real attempts.
+pub fn restart_service_after_missing_pipe(pipe: &str) {
+    match request_service_start() {
+        ServiceStartRequestV1::Throttled => {}
+        ServiceStartRequestV1::Requested => {
+            tracing::info!(pipe, "MFT Service was not running; requested a start");
+        }
+        ServiceStartRequestV1::Failed(error) => tracing::warn!(
+            pipe,
+            error,
+            "MFT Service is not running and could not be started; reinstall SuperExplorer to restore its start permission"
+        ),
+    }
+}
+
 struct Handle(isize);
 impl Drop for Handle {
     #[expect(
@@ -890,6 +1000,10 @@ fn connect_until_with(
         }
         let error = unsafe { GetLastError() };
         if std::time::Instant::now() >= deadline {
+            #[cfg(not(test))]
+            if error == 2 {
+                restart_service_after_missing_pipe("query");
+            }
             return Err(format!(
                 "MFT query pipe unavailable ({error}: {})",
                 pipe_error_hint(error)
@@ -2032,13 +2146,8 @@ mod tests {
 
         let mut response = [0_u8; 4];
         let started = std::time::Instant::now();
-        let error = read_exact(
-            client.0,
-            &mut response,
-            || false,
-            Duration::from_millis(50),
-        )
-        .unwrap_err();
+        let error =
+            read_exact(client.0, &mut response, || false, Duration::from_millis(50)).unwrap_err();
         assert!(error.contains("timed out"), "{error}");
         assert!(started.elapsed() < CONTROL_RESPONSE_TIMEOUT);
 
@@ -2064,23 +2173,12 @@ mod tests {
             )
         };
         assert_ne!(ok, 0);
-        read_exact(
-            client.0,
-            &mut response,
-            || false,
-            CONTROL_RESPONSE_TIMEOUT,
-        )
-        .unwrap();
+        read_exact(client.0, &mut response, || false, CONTROL_RESPONSE_TIMEOUT).unwrap();
         assert_eq!(response, [1, 2, 3, 4]);
 
         drop(server);
-        let error = read_exact(
-            client.0,
-            &mut response,
-            || false,
-            CONTROL_RESPONSE_TIMEOUT,
-        )
-        .unwrap_err();
+        let error =
+            read_exact(client.0, &mut response, || false, CONTROL_RESPONSE_TIMEOUT).unwrap_err();
         assert!(error.contains("read failed"), "{error}");
     }
 
@@ -2233,8 +2331,20 @@ mod tests {
     #[test]
     #[ignore = "requires the installed LocalSystem MFT Service and real NTFS folders"]
     fn real_installed_service_batches_return_an_exact_child_per_root_within_ten_seconds() {
-        let roots = std::env::var("SUPEREXPLORER_REAL_BATCH_ROOTS")
-            .unwrap_or_else(|_| r"D:\;D:\SuperExplorer;D:\UE_5.7".to_owned());
+        let roots = std::env::var("SUPEREXPLORER_REAL_BATCH_ROOTS").unwrap_or_else(|_| {
+            // Default to the checkout and its volume root instead of fixed drive paths.
+            let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(2)
+                .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")))
+                .to_path_buf();
+            let volume = workspace
+                .ancestors()
+                .last()
+                .unwrap_or(&workspace)
+                .to_path_buf();
+            format!("{};{}", volume.display(), workspace.display())
+        });
         for root in roots.split(';').map(Path::new) {
             eprintln!(
                 "REAL_MFT_BATCH_BEFORE root={} diagnostics={:?}",

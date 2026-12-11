@@ -1,7 +1,7 @@
 from pathlib import Path
 import re
 
-root = Path(r"D:\SuperExplorer\crates\explorer-i18n\locales")
+root = Path(__file__).resolve().parents[1] / "crates" / "explorer-i18n" / "locales"
 updated = 0
 for path in sorted(root.glob("*/menus.ftl")):
     text = path.read_text(encoding="utf-8-sig")

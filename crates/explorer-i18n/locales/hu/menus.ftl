@@ -290,3 +290,4 @@ a11y-column-level = Oszlop
 a11y-column-row = Elem
 a11y-column-divider = Oszlopszélesség módosítása
 a11y-column-preview = Integrált előnézet
+menu-theme = Téma

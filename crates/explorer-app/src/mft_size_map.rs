@@ -752,11 +752,7 @@ pub fn write_service_index(path: &Path, index: &MftIndexV1) -> Result<(), String
     let parent = path
         .parent()
         .ok_or_else(|| "MFT service cache path has no parent".to_owned())?;
-    let expected = std::env::var_os("ProgramData")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"))
-        .join("SuperExplorer")
-        .join("MftIndex");
+    let expected = crate::mft_index_cache_root();
     let test_root = cfg!(test) && parent.starts_with(std::env::temp_dir());
     if (!test_root && parent != expected)
         || path.extension().and_then(|value| value.to_str()) != Some("tmp")
@@ -1611,12 +1607,7 @@ mod tests {
             return;
         };
         let letter = root.chars().next().unwrap().to_ascii_uppercase();
-        let path = std::path::PathBuf::from(
-            std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()),
-        )
-        .join("SuperExplorer")
-        .join("MftIndex")
-        .join(format!("{letter}.semftidx"));
+        let path = crate::mft_index_cache_root().join(format!("{letter}.semftidx"));
         let index = read_index(&path).unwrap();
         let aggregate = MftAggregateIndexV1::build(&index, 8).unwrap();
         let estimated_bytes = index
@@ -1644,11 +1635,7 @@ mod tests {
             return;
         };
         let letter = root.chars().next().unwrap().to_ascii_uppercase();
-        let path = std::path::PathBuf::from(
-            std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()),
-        )
-        .join("SuperExplorer/MftIndex")
-        .join(format!("{letter}.semftidx"));
+        let path = crate::mft_index_cache_root().join(format!("{letter}.semftidx"));
         let index = read_index(&path).unwrap();
         let aggregate = MftAggregateIndexV1::build(&index, 8).unwrap();
         let missing = std::fs::read_dir(&root)

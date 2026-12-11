@@ -46,6 +46,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut handshaken = false;
     let mut last_request_id = 0_u64;
     let mut prepared_worker: Option<PreparedWorker> = None;
+    // The context-menu lane keeps its spare worker warm: Shell handler DLLs are loaded before
+    // the next right-click arrives instead of on it.
+    let prewarm_context_menu =
+        std::env::var_os(explorer_extension_broker::PREWARM_CONTEXT_MENU_ENV)
+            .is_some_and(|value| value == "1");
     let mut active_preview: Option<ActivePreview> = None;
     let mut preview_quarantine =
         explorer_extension_broker::QuarantineRegistry::new(2, Duration::from_secs(60), 256);
@@ -62,7 +67,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let (response, shutdown) = match request.kind {
                 MessageKind::Hello if !handshaken && request_number == 0 => {
                     handshaken = true;
-                    prepared_worker = prepare_worker().ok();
+                    prepared_worker = prepare_worker(prewarm_context_menu).ok();
                     (
                         Frame::new(
                             MessageKind::HelloAck,
@@ -107,18 +112,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         terminal(nonce, request.request_id, "preview-quarantined")
                     } else if preview_session_start {
                         drop(active_preview.take());
-                        let worker = prepared_worker.take().or_else(|| prepare_worker().ok());
-                        let replacement = std::thread::spawn(prepare_worker);
+                        let worker = take_worker(&mut prepared_worker, prewarm_context_menu, false);
+                        let replacement = replace_worker(&prepared_worker, prewarm_context_menu);
                         let (response, session) =
                             start_preview_session(&request, nonce, &mut output, worker);
                         active_preview = session;
-                        prepared_worker = replacement.join().ok().and_then(Result::ok);
+                        restore_worker(&mut prepared_worker, replacement);
                         response
                     } else {
-                        let worker = prepared_worker.take().or_else(|| prepare_worker().ok());
-                        let replacement = std::thread::spawn(prepare_worker);
+                        let context_menu = start_payload.as_ref().is_some_and(|payload| {
+                            payload.operation
+                                == explorer_extension_protocol::OperationClass::ContextMenu
+                        });
+                        let worker =
+                            take_worker(&mut prepared_worker, prewarm_context_menu, context_menu);
+                        let replacement = replace_worker(&prepared_worker, prewarm_context_menu);
                         let response = run_worker(&request, nonce, &mut output, worker);
-                        prepared_worker = replacement.join().ok().and_then(Result::ok);
+                        restore_worker(&mut prepared_worker, replacement);
                         if let Some(digest) = preview_digest
                             && preview_terminal_is_failure(&response)
                         {
@@ -523,7 +533,41 @@ impl Drop for PreparedWorker {
     }
 }
 
-fn prepare_worker() -> Result<PreparedWorker, ()> {
+/// Takes the spare worker for this request. A prewarmed spare has loaded third-party Shell
+/// extensions, so any other operation gets a fresh, unwarmed worker instead.
+fn take_worker(
+    prepared: &mut Option<PreparedWorker>,
+    prewarm_context_menu: bool,
+    context_menu: bool,
+) -> Option<PreparedWorker> {
+    if prewarm_context_menu && !context_menu {
+        return prepare_worker(false).ok();
+    }
+    prepared
+        .take()
+        .or_else(|| prepare_worker(prewarm_context_menu).ok())
+}
+
+/// Starts a replacement spare when the current one was consumed.
+fn replace_worker(
+    prepared: &Option<PreparedWorker>,
+    prewarm_context_menu: bool,
+) -> Option<std::thread::JoinHandle<Result<PreparedWorker, ()>>> {
+    prepared
+        .is_none()
+        .then(|| std::thread::spawn(move || prepare_worker(prewarm_context_menu)))
+}
+
+fn restore_worker(
+    prepared: &mut Option<PreparedWorker>,
+    replacement: Option<std::thread::JoinHandle<Result<PreparedWorker, ()>>>,
+) {
+    if let Some(replacement) = replacement {
+        *prepared = replacement.join().ok().and_then(Result::ok);
+    }
+}
+
+fn prepare_worker(prewarm_context_menu: bool) -> Result<PreparedWorker, ()> {
     let executable = std::env::current_exe()
         .ok()
         .and_then(|path| {
@@ -532,6 +576,9 @@ fn prepare_worker() -> Result<PreparedWorker, ()> {
         })
         .ok_or(())?;
     let mut command = Command::new(executable);
+    if prewarm_context_menu {
+        command.arg("--prewarm-context-menu");
+    }
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -752,7 +799,10 @@ mod tests {
             "-ArgumentList '/d','/c','exit','0' -Wait -PassThru; ",
             "exit $child.ExitCode"
         );
-        let mut parent = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot is set on Windows");
+        let powershell = std::path::Path::new(&system_root)
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let mut parent = Command::new(powershell)
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .creation_flags(0x0800_0000)
             .spawn()

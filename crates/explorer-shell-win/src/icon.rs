@@ -1133,10 +1133,10 @@ mod tests {
     fn real_tortoise_git_clean_modified_and_added_overlays_are_distinct() {
         let _serial = REAL_SHELL_ICON_TEST_LOCK.lock().unwrap();
         let _apartment = crate::sta::ApartmentGuard::initialize().expect("STA initializes");
-        let fixture_parent = std::path::Path::new(r"D:\test\target");
+        let fixture_parent = explorer_test_support::real_fixture_root();
         let fixture = tempfile::Builder::new()
             .prefix("tortoise-overlay-fixture-")
-            .tempdir_in(fixture_parent)
+            .tempdir_in(&fixture_parent)
             .expect("dedicated overlay fixture");
         let run_git = |arguments: &[&str]| {
             let output = std::process::Command::new("git")

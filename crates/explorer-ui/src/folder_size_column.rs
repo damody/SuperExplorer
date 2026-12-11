@@ -711,8 +711,8 @@ mod tests {
     #[test]
     fn returning_to_a_directory_restores_cached_aggregates() {
         let tab = TabId::new();
-        let home = LocationDescriptor::file_system(r"C:\Users\Damody");
-        let downloads = LocationDescriptor::file_system(r"C:\Users\Damody\Downloads");
+        let home = LocationDescriptor::file_system(r"C:\Users\fixture");
+        let downloads = LocationDescriptor::file_system(r"C:\Users\fixture\Downloads");
         let mut visuals = FolderSizeColumnVisuals::new(VisualColumnConfigV1::default());
         visuals.begin_context(&context(tab, 1));
         visuals.activate_location(Some(&home));

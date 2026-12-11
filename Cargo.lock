@@ -1639,6 +1639,7 @@ dependencies = [
  "explorer-extension-protocol",
  "explorer-model",
  "explorer-shell-win",
+ "explorer-test-support",
  "serde_json",
  "tempfile",
  "thiserror 2.0.19",

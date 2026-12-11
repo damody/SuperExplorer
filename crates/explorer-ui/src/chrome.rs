@@ -70,7 +70,6 @@ use gpui::{
     prelude::*, px, relative, svg,
 };
 use gpui_elements::editable_text::{EditableTextElement, EditableTextState, text_input};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::{
     UiTokens,
@@ -798,6 +797,8 @@ pub struct ExplorerWindow {
     size_map_visuals: Option<crate::size_map_view::SizeMapVisualsV1>,
     size_map_runtime: Option<crate::size_map_view::SizeMapRuntimeHandleV1>,
     size_map_context: Option<explorer_model::RequestContext>,
+    /// Label of the loading bar shown for UI work running longer than 0.5 s.
+    busy_indicator: Option<String>,
 }
 
 impl ExplorerWindow {
@@ -831,6 +832,7 @@ impl ExplorerWindow {
             size_map_visuals: None,
             size_map_runtime: None,
             size_map_context: None,
+            busy_indicator: None,
         }
     }
 
@@ -911,6 +913,13 @@ impl ExplorerWindow {
         performance: Arc<crate::performance::FileViewPerformanceCounters>,
     ) -> Self {
         self.file_performance = Some(performance);
+        self
+    }
+
+    /// Shows the delayed loading bar with `label` (`None` hides it).
+    #[must_use]
+    pub fn with_busy_indicator(mut self, label: Option<String>) -> Self {
+        self.busy_indicator = label;
         self
     }
 
@@ -1318,6 +1327,9 @@ impl RenderOnce for ExplorerWindow {
                     ))
                 },
             )
+            .when_some(self.busy_indicator.clone(), |element, label| {
+                element.child(busy_indicator_bar(self.tokens, label))
+            })
             .child(OperationCenter::new(
                 self.tokens,
                 self.state.clone(),
@@ -1531,7 +1543,6 @@ fn bookmark_bar(
                     );
                 })
                 .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .on_mouse_up_out(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         })
         .when_some(root_drop_cb, |element, cb| {
             element.on_drop(move |drag: &BookmarkDrag, window, cx| {
@@ -1739,7 +1750,6 @@ fn bookmark_bar(
                         })
                 })
                 .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .on_mouse_up_out(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .when_some(
                     active_folder_menu
                         .as_ref()
@@ -2638,7 +2648,6 @@ pub(crate) fn bookmark_manager(
                         })
                     })
                     .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_up_out(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .when_some(select_cb, move |element, cb| {
                         element.on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cb(&select, window, cx)
@@ -4142,6 +4151,10 @@ pub(crate) struct BookmarkHistoryBackup {
 }
 
 pub(crate) fn bookmark_history_dir() -> Option<std::path::PathBuf> {
+    // Unit tests dispatch BackupBookmarksToDisk; keep them out of the real backup folder.
+    if cfg!(test) {
+        return None;
+    }
     std::env::var_os("LOCALAPPDATA")
         .map(|root| std::path::PathBuf::from(root).join("RustGpuiExplorer\\bookmarks\\v1\\history"))
 }
@@ -7569,7 +7582,7 @@ fn cache_budget_usage_text(
             "{} / {formatted_limit}",
             crate::formatting::format_file_size(bytes, catalog.locale()),
         ),
-        _ => format!("\u{2014} / {formatted_limit}"),
+        _ => format!("- / {formatted_limit}"),
     }
 }
 
@@ -12858,7 +12871,6 @@ fn favorites_tree_row(
             })
         })
         .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_mouse_up_out(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .into_any_element()
 }
 
@@ -13429,6 +13441,26 @@ fn file_view_local_pointer(
 ) -> (f32, f32) {
     let (origin_x, origin_y) = actual_origin.unwrap_or(fallback_origin);
     (pointer_x - origin_x, pointer_y - origin_y)
+}
+
+/// Whether a pointer press on a Details row lands outside its Name column, where the
+/// press belongs to the folder background rather than to the row's item.
+fn row_press_outside_details_name(
+    pointer_x: f32,
+    pointer_y: f32,
+    scroll: Option<&gpui::ScrollHandle>,
+    fallback_origin: (f32, f32),
+    leading_padding: f32,
+    name_width: f32,
+) -> bool {
+    let actual_origin = scroll.map(|handle| {
+        let bounds = handle.bounds();
+        (f32::from(bounds.left()), f32::from(bounds.top()))
+    });
+    let (local_x, _) =
+        file_view_local_pointer(pointer_x, pointer_y, actual_origin, fallback_origin);
+    let horizontal_scroll = scroll.map_or(0.0, |handle| -f32::from(handle.offset().x));
+    !details_name_column_contains(local_x, horizontal_scroll, leading_padding, name_width)
 }
 
 fn details_name_column_contains(
@@ -14548,6 +14580,27 @@ impl RenderOnce for FileViewHost {
                 let row_drop_cue = drop_target_row == Some(visible_index);
                 let activate = on_action.clone();
                 let row_pointer_scroll = row_pointer_scroll.clone();
+                // Details rows only own a pointer press inside the Name column; a press on
+                // any other column belongs to the folder background, as left-click marquee
+                // already treats it.
+                let right_press_outside_name = {
+                    let scroll = row_pointer_scroll.clone();
+                    let leading_padding = layout.control_padding_horizontal.value();
+                    let name_width = f32::from(details_name_width);
+                    move |position: gpui::Point<gpui::Pixels>| {
+                        details_mode
+                            && row_press_outside_details_name(
+                                f32::from(position.x),
+                                f32::from(position.y),
+                                scroll.as_ref(),
+                                (file_origin_x, file_origin_y),
+                                leading_padding,
+                                name_width,
+                            )
+                    }
+                };
+                let right_up_outside_name = right_press_outside_name.clone();
+                let right_out_outside_name = right_press_outside_name.clone();
                 let accessibility_activate = on_action.clone();
                 let row_region_id = format!("file-row-{visible_index}");
                 let row_visual = file_row_visual(colors, selected, selection_active);
@@ -14782,6 +14835,12 @@ impl RenderOnce for FileViewHost {
                                 }
                             })
                             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                                if right_press_outside_name(event.position) {
+                                    // Outside the Name column the press is a background press:
+                                    // let it bubble to the file-view background handler, which
+                                    // clears the selection and opens the folder menu.
+                                    return;
+                                }
                                 // The row owns the complete right-button gesture. Letting this
                                 // bubble reaches the file-view background handler, which replaces
                                 // the item target with a background target and therefore asks the
@@ -14821,6 +14880,9 @@ impl RenderOnce for FileViewHost {
                                 out_callback(&ExplorerAction::CancelFileDrag, window, cx);
                             })
                             .on_mouse_up(MouseButton::Right, move |event, window, cx| {
+                                if right_up_outside_name(event.position) {
+                                    return;
+                                }
                                 // Stop before dispatch so the parent cannot race this item request
                                 // with a second background-target ShowContextMenu request.
                                 cx.stop_propagation();
@@ -14844,6 +14906,9 @@ impl RenderOnce for FileViewHost {
                                 right_up_callback(&ExplorerAction::CancelFileDrag, window, cx);
                             })
                             .on_mouse_up_out(MouseButton::Right, move |event, window, cx| {
+                                if right_out_outside_name(event.position) {
+                                    return;
+                                }
                                 // Selecting an unselected row can replace the rendered element
                                 // between right-button down and up. GPUI then reports the release
                                 // as mouse-up-out even when the pointer never left the row. Complete
@@ -17655,12 +17720,8 @@ pub(crate) fn context_menu_coordinates(
     position: gpui::Point<gpui::Pixels>,
     window: &Window,
 ) -> (u64, i32, i32) {
-    let owner = HasWindowHandle::window_handle(window)
-        .ok()
-        .and_then(|handle| match handle.as_raw() {
-            RawWindowHandle::Win32(handle) => u64::try_from(handle.hwnd.get()).ok(),
-            _ => None,
-        })
+    let owner = crate::pointer_capture::window_handle_value(window)
+        .and_then(|hwnd| u64::try_from(hwnd).ok())
         .unwrap_or(0);
     let (x, y) = client_to_screen_point(window.bounds().origin, position);
     (owner, x, y)
@@ -18106,6 +18167,71 @@ fn operation_outcome_message(
             catalog.t_args("op-failure-detail", &args)
         }
     }
+}
+
+/// Fraction of the track the moving segment of the loading bar covers.
+const BUSY_SEGMENT_WIDTH: f32 = 0.3;
+
+/// Left edge of the moving segment for animation progress `delta` (0..1): it enters from the
+/// left edge and leaves past the right edge, so the sweep never jumps inside the track.
+fn busy_segment_left(delta: f32) -> f32 {
+    delta.clamp(0.0, 1.0) * (1.0 + BUSY_SEGMENT_WIDTH) - BUSY_SEGMENT_WIDTH
+}
+
+/// Loading bar for UI work that has run longer than 0.5 s: the label plus an indeterminate
+/// segment sweeping across the track until the work finishes.
+fn busy_indicator_bar(tokens: UiTokens, label: String) -> impl IntoElement {
+    use gpui::AnimationExt as _;
+    let colors = &tokens.theme.colors;
+    div()
+        .id("busy-indicator")
+        .role(Role::ProgressIndicator)
+        .aria_label(label.clone())
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .px(px(12.0))
+        .py(px(6.0))
+        .border_t(px(1.0))
+        .border_color(colors.divider.to_gpui())
+        .bg(colors.subtle_surface.to_gpui())
+        .child(
+            div()
+                .id("busy-indicator-label")
+                .flex_none()
+                .max_w(px(360.0))
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_color(colors.text_primary.to_gpui())
+                .child(label),
+        )
+        .child(
+            div()
+                .id("busy-indicator-track")
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h(px(4.0))
+                .rounded(px(2.0))
+                .overflow_hidden()
+                .bg(colors.control_fill.to_gpui())
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .h_full()
+                        .w(relative(BUSY_SEGMENT_WIDTH))
+                        .rounded(px(2.0))
+                        .bg(colors.accent.to_gpui())
+                        .with_animation(
+                            "busy-indicator-sweep",
+                            gpui::Animation::new(Duration::from_millis(1_200)).repeat(),
+                            |segment, delta| segment.left(relative(busy_segment_left(delta))),
+                        ),
+                ),
+        )
 }
 
 fn operation_message_opacity(terminal: bool, terminal_elapsed: Option<Duration>) -> Option<f32> {
@@ -18663,9 +18789,11 @@ fn navigation_history_button(
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 // The history popup opens on secondary-button down. Own the matching release as
                 // well, otherwise the file-view background sees it and immediately opens a native
-                // folder menu over the history entries.
+                // folder menu over the history entries. Never add a matching
+                // `on_mouse_up_out` stopper here: it runs in the capture phase for every
+                // release outside this always-visible button and would swallow the release of
+                // a file-row right-click, so the item's Shell menu never opened.
                 .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .on_mouse_up_out(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .when_some(left_callback, move |element, callback| {
                     element.on_click(move |_, window, cx| {
                         callback(&primary_action, window, cx);
@@ -20297,6 +20425,38 @@ mod tests {
             explorer_model::OperationRecord::queued(explorer_common::RequestId::new(), one, 1);
         assert!(strip_isolates(&operation_request_summary(&one, en)).contains("Copy 1 item"));
         assert!(!strip_isolates(&operation_request_summary(&one, en)).contains("Copy 1 items"));
+    }
+
+    #[test]
+    fn busy_bar_sweeps_from_outside_left_to_outside_right_and_is_a_progress_indicator() {
+        assert!(
+            (crate::chrome::busy_segment_left(0.0) + crate::chrome::BUSY_SEGMENT_WIDTH).abs()
+                < f32::EPSILON
+        );
+        assert!((crate::chrome::busy_segment_left(1.0) - 1.0).abs() < f32::EPSILON);
+        assert!(crate::chrome::busy_segment_left(0.25) < crate::chrome::busy_segment_left(0.75));
+        assert!((crate::chrome::busy_segment_left(2.0) - 1.0).abs() < f32::EPSILON);
+        let source = include_str!("chrome.rs");
+        assert!(source.contains(".id(\"busy-indicator\")"));
+        assert!(source.contains(".role(Role::ProgressIndicator)"));
+        assert!(source.contains("\"busy-indicator-sweep\""));
+        for kind in [
+            crate::busy::BusyKind::LoadingFolder,
+            crate::busy::BusyKind::Searching,
+            crate::busy::BusyKind::RunningCommand,
+            crate::busy::BusyKind::Opening,
+            crate::busy::BusyKind::Clipboard,
+            crate::busy::BusyKind::LockOwners,
+            crate::busy::BusyKind::ClearingCache,
+            crate::busy::BusyKind::SigningIn,
+            crate::busy::BusyKind::Remote,
+            crate::busy::BusyKind::Bookmarks,
+            crate::busy::BusyKind::LoadingPreview,
+        ] {
+            let label =
+                explorer_i18n::Catalog::new(explorer_i18n::AppLocale::ZhTw).t(kind.message_id());
+            assert!(!label.starts_with("busy-"), "{label}");
+        }
     }
 
     #[test]
@@ -22353,6 +22513,7 @@ mod tests {
         let expected = window_height
             - tokens.layout.title_tab_height.value()
             - tokens.layout.address_bar_height.value()
+            - super::BOOKMARK_BAR_HEIGHT
             - tokens.layout.command_bar_height.value();
         assert_eq!(
             super::explorer_file_viewport_height_for_window(window_height, tokens),
@@ -23362,6 +23523,104 @@ mod tests {
     }
 
     #[test]
+    fn always_visible_chrome_never_swallows_right_releases_in_the_capture_phase() {
+        // `on_mouse_up_out` listeners run in GPUI's capture phase for every release outside
+        // their element. A stopper on an always-visible element (navigation buttons, bookmark
+        // bar, favorites rows) ends propagation before any file row sees its own release, so
+        // right-clicking a file selected it but never opened the item's Shell menu. Only the
+        // transient bookmark overlays may keep one, and only while they are open.
+        let source = include_str!("chrome.rs");
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source precedes tests");
+        let stopper = ".on_mouse_up_out(MouseButton::Right, |_, _, cx|";
+        let section = |start: &str, end: &str| {
+            let begin = production.find(start).expect("overlay start");
+            let finish = production[begin..].find(end).expect("overlay end") + begin;
+            production[begin..finish].matches(stopper).count()
+        };
+        let overlays = section(
+            ".id(\"bookmark-folder-menu\")",
+            "enum BookmarkFolderMenuItem",
+        ) + section(
+            "fn bookmark_toolbar_context_menu(",
+            "fn bookmark_context_menu(",
+        ) + section(
+            "fn bookmark_context_menu(",
+            "fn context_menu_visual_tokens(",
+        );
+        assert!(
+            overlays >= 2,
+            "the bookmark overlays own their opening release"
+        );
+        assert_eq!(
+            production.matches(stopper).count(),
+            overlays,
+            "a right-release stopper outside the transient overlays swallows file-row menus"
+        );
+        assert!(!include_str!("column_view.rs").contains(stopper));
+    }
+
+    #[test]
+    fn details_row_right_press_outside_name_column_belongs_to_the_background() {
+        // Name column spans [0, padding + width] in content space.
+        let outside =
+            |x: f32| super::row_press_outside_details_name(x, 40.0, None, (0.0, 0.0), 8.0, 200.0);
+        assert!(!outside(10.0), "press on the name belongs to the row");
+        assert!(
+            !outside(208.0),
+            "the name column's right edge still belongs to the row"
+        );
+        assert!(
+            outside(209.0),
+            "press on another column opens the folder menu"
+        );
+        assert!(outside(900.0));
+        // The fallback origin is subtracted before the column test.
+        assert!(!super::row_press_outside_details_name(
+            300.0,
+            40.0,
+            None,
+            (100.0, 0.0),
+            8.0,
+            200.0
+        ));
+
+        let source = include_str!("chrome.rs");
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source precedes tests");
+        let ownership_marker = production
+            .find("// The row owns the complete right-button gesture.")
+            .expect("item right-button ownership contract");
+        let down_start = production[..ownership_marker]
+            .rfind(".on_mouse_down(MouseButton::Right")
+            .expect("item right-button down handler");
+        let down = &production[down_start..ownership_marker];
+        let guard = down
+            .find("right_press_outside_name(event.position)")
+            .expect("right-down checks the Name column first");
+        let early_return = down[guard..]
+            .find("return;")
+            .expect("outside press returns");
+        assert!(
+            !down[..guard + early_return].contains("cx.stop_propagation()"),
+            "a press outside the Name column must bubble to the background menu"
+        );
+        for guard in [
+            "right_up_outside_name(event.position)",
+            "right_out_outside_name(event.position)",
+        ] {
+            assert!(
+                production.contains(guard),
+                "the matching release must not request an item menu: {guard}"
+            );
+        }
+    }
+
+    #[test]
     fn app_menu_button_is_rightmost_and_history_is_an_in_panel_page() {
         let source = include_str!("chrome.rs");
         let production = source
@@ -23431,10 +23690,10 @@ mod tests {
             .next()
             .expect("production source precedes tests");
         let marker = production
-            .find("// Nested scroll/file-view hosts can both participate")
+            .find("// Row right-down handlers stop propagation first.")
             .expect("background right-button ownership contract");
         let handler_start = production[..marker]
-            .rfind(".on_mouse_up(MouseButton::Right")
+            .rfind(".on_mouse_down(MouseButton::Right")
             .expect("background right-button handler");
         let handler = &production[handler_start..production.len().min(marker + 700)];
         let stop = handler
@@ -24307,7 +24566,7 @@ fn cache_budget_usage_text_reserves_unavailable_for_confirmed_failure() {
             None,
             512 * 1024 * 1024
         )),
-        "\u{2014} / 512.0 MB"
+        "- / 512.0 MB"
     );
     assert_eq!(
         strip(cache_budget_usage_text(

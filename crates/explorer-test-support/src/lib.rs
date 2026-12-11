@@ -14,6 +14,13 @@
     reason = "fixture factories and observations are intentionally convenient in tests"
 )]
 
+#[allow(
+    clippy::expect_used,
+    reason = "a desktop-input test cannot run safely without its watchdog thread"
+)]
+pub mod desktop_input;
+pub use desktop_input::{DesktopInputGuard, context_menu_budget, desktop_input_budget};
+
 use std::{
     collections::{BTreeMap, VecDeque},
     fs, io,
@@ -32,6 +39,44 @@ use explorer_model::{
 };
 
 /// Builds a deterministic large directory model without touching the filesystem or Shell.
+/// Repository root, derived from this crate's manifest so tests never assume a
+/// fixed checkout location such as `D:\SuperExplorer`.
+pub fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .map_or_else(
+            || PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            Path::to_path_buf,
+        )
+}
+
+/// Writable real-folder fixture parent for headful/real-Shell tests.
+///
+/// `SUPEREXPLORER_REAL_FIXTURE_ROOT` overrides it; otherwise it is the
+/// workspace `target` directory (created on demand), relative to the checkout.
+pub fn real_fixture_root() -> PathBuf {
+    let root = std::env::var_os("SUPEREXPLORER_REAL_FIXTURE_ROOT")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| workspace_root().join("target"), PathBuf::from);
+    let _ = fs::create_dir_all(&root);
+    root
+}
+
+/// Locates `7z.exe`: `SUPEREXPLORER_7Z_EXE`, then the Program Files roots
+/// from the environment, then `PATH` lookup by bare name.
+pub fn seven_zip_executable() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("SUPEREXPLORER_7Z_EXE").filter(|v| !v.is_empty()) {
+        return PathBuf::from(explicit);
+    }
+    ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(|root| PathBuf::from(root).join("7-Zip").join("7z.exe"))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| PathBuf::from("7z.exe"))
+}
+
 pub fn synthetic_directory_entries(count: usize) -> Vec<FileEntry> {
     (0..count)
         .filter_map(|index| {

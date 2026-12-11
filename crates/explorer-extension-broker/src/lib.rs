@@ -204,9 +204,14 @@ pub struct BrokerClient {
     inner: Arc<BrokerClientInner>,
 }
 
+/// Environment flag a context-menu lane passes to its broker so spare workers preload Shell
+/// context-menu handlers before the next right-click.
+pub const PREWARM_CONTEXT_MENU_ENV: &str = "EXPLORER_BROKER_PREWARM_CONTEXT_MENU";
+
 struct BrokerClientInner {
     executable: PathBuf,
     policy: BrokerPolicy,
+    prewarm_context_menu: bool,
     runtime: Mutex<BrokerRuntime>,
     active_pid: AtomicU32,
     active_worker_pid: AtomicU32,
@@ -317,11 +322,26 @@ impl BrokerClient {
         Self::new(self.inner.executable.clone(), self.inner.policy)
     }
 
+    /// An independent lane that serves only context menus. Its broker keeps a spare worker
+    /// with the Shell handler DLLs already loaded, so a right-click pays only the warm cost.
+    pub fn independent_context_menu_lane(&self) -> Self {
+        Self::with_prewarm(self.inner.executable.clone(), self.inner.policy, true)
+    }
+
     pub fn new(executable: impl Into<PathBuf>, policy: BrokerPolicy) -> Self {
+        Self::with_prewarm(executable, policy, false)
+    }
+
+    fn with_prewarm(
+        executable: impl Into<PathBuf>,
+        policy: BrokerPolicy,
+        prewarm_context_menu: bool,
+    ) -> Self {
         Self {
             inner: Arc::new(BrokerClientInner {
                 executable: executable.into(),
                 policy,
+                prewarm_context_menu,
                 runtime: Mutex::new(BrokerRuntime {
                     next_request_id: 1,
                     ..BrokerRuntime::default()
@@ -809,6 +829,9 @@ impl BrokerClientInner {
         }
         let nonce = SessionNonce(*Uuid::new_v4().as_bytes());
         let mut command = Command::new(&self.executable);
+        if self.prewarm_context_menu {
+            command.env(PREWARM_CONTEXT_MENU_ENV, "1");
+        }
         command
             .env("EXPLORER_BROKER_NONCE", encode_nonce(nonce))
             .stdin(Stdio::piped())

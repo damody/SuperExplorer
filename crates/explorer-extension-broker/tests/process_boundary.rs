@@ -106,7 +106,10 @@ fn tampered_access_denied_and_startup_exit_binaries_fail_closed_without_a_sessio
     assert!(!locked_client.lifecycle_snapshot().active);
     drop(exclusive);
 
-    let startup_exit = std::path::Path::new(r"C:\Windows\System32\where.exe");
+    let startup_exit = std::env::var_os("SystemRoot")
+        .map(|root| std::path::Path::new(&root).join(r"System32\where.exe"))
+        .unwrap_or_default();
+    let startup_exit = startup_exit.as_path();
     if startup_exit.is_file() {
         let startup_client = BrokerClient::new(
             startup_exit,
@@ -1173,7 +1176,7 @@ fn brokered_7zip_extract_here_writes_archive_members() {
         .collect::<Vec<_>>();
     std::fs::write(&source, &payload).expect("payload");
     let archive = fixture.path().join("payload-archive.7z");
-    let status = std::process::Command::new(r"C:\Program Files\7-Zip\7z.exe")
+    let status = std::process::Command::new(explorer_test_support::seven_zip_executable())
         .arg("a")
         .arg("-mx1")
         .arg(&archive)
@@ -1220,7 +1223,10 @@ fn brokered_7zip_extract_here_writes_archive_members() {
         .map(|entry| entry.file_name())
         .collect::<Vec<_>>();
     eprintln!("fixture after extract: {listing:?}");
-    assert!(source.is_file(), "brokered 7-Zip extract did not write payload.txt");
+    assert!(
+        source.is_file(),
+        "brokered 7-Zip extract did not write payload.txt"
+    );
     assert_eq!(
         std::fs::read(&source).expect("extracted payload").len(),
         payload.len()
@@ -1241,7 +1247,7 @@ fn brokered_popup_7zip_extract_here_writes_archive_members() {
     let source = fixture.path().join("payload.txt");
     std::fs::write(&source, b"popup 7-Zip extract fixture").expect("payload");
     let archive = fixture.path().join("payload-archive.7z");
-    let status = std::process::Command::new(r"C:\Program Files\7-Zip\7z.exe")
+    let status = std::process::Command::new(explorer_test_support::seven_zip_executable())
         .arg("a")
         .arg(&archive)
         .arg(&source)
@@ -1321,14 +1327,17 @@ fn brokered_popup_7zip_extract_here_writes_archive_members() {
         .map(|entry| entry.file_name())
         .collect::<Vec<_>>();
     eprintln!("fixture after popup extract: {listing:?}");
-    assert!(source.is_file(), "popup 7-Zip extract did not write payload.txt");
+    assert!(
+        source.is_file(),
+        "popup 7-Zip extract did not write payload.txt"
+    );
 }
 
 /// A visible top-level window on a pumping thread, like the GPUI window that owns real menus.
 fn app_owner_window() -> u64 {
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DispatchMessageW, GetMessageW, MSG, ShowWindow, SW_SHOW,
-        TranslateMessage, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        CreateWindowExW, DispatchMessageW, GetMessageW, MSG, SW_SHOW, ShowWindow, TranslateMessage,
+        WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
     };
     use windows::core::w;
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -1361,4 +1370,264 @@ fn app_owner_window() -> u64 {
         }
     });
     receiver.recv().expect("owner handle")
+}
+
+#[cfg(windows)]
+fn query_only_context_menu_payload(path: &std::path::Path) -> Vec<u8> {
+    let mut location = vec![b'F'];
+    location.extend_from_slice(path.to_string_lossy().as_bytes());
+    let descriptor = ContextMenuPayload {
+        version: ContextMenuPayload::VERSION,
+        background: false,
+        owner_hwnd: 0,
+        point_x: 0,
+        point_y: 0,
+        keyboard_invoked: false,
+        invocation_profile: 0,
+        paste_available: false,
+        open_file_location: false,
+        close_lock_owners: false,
+        immersive_native_context_menus: true,
+        dark_theme: false,
+        item_descriptors: vec![location],
+        verb: None,
+    }
+    .encode()
+    .expect("query payload");
+    StartPayload {
+        operation: OperationClass::ContextMenu,
+        // Typed context payload plus the query-only snapshot bit: nothing is shown or invoked.
+        flags: 0xe000_0000,
+        descriptor,
+    }
+    .encode()
+    .expect("start payload")
+}
+
+/// The context-menu lane must hand a right-click to a worker whose Shell handler DLLs are
+/// already loaded; an ordinary lane pays the cold handler start-up on the click itself.
+#[cfg(windows)]
+#[test]
+#[ignore = "latency measurement probe: compares two wall-clock samples and is load-sensitive"]
+fn prewarmed_context_menu_lane_queries_faster_than_a_cold_worker() {
+    let _process_boundary = isolate_real_process_boundary();
+    let fixture = tempfile::tempdir().expect("fixture");
+    let file = fixture.path().join("prewarm-probe.txt");
+    std::fs::write(&file, b"prewarm").expect("fixture file");
+    let payload = query_only_context_menu_payload(&file);
+
+    let cold_lane = client(Duration::from_secs(30));
+    cold_lane.verify().expect("cold broker");
+    let started = std::time::Instant::now();
+    let cold = cold_lane
+        .invoke(MessageKind::Start, payload.clone())
+        .expect("cold query");
+    let cold_elapsed = started.elapsed();
+
+    let warm_lane = client(Duration::from_secs(30)).independent_context_menu_lane();
+    warm_lane.verify().expect("warm broker");
+    // Give the spare worker time to finish loading handlers, as it does while the user browses.
+    std::thread::sleep(Duration::from_secs(4));
+    let started = std::time::Instant::now();
+    let warm = warm_lane
+        .invoke(MessageKind::Start, payload)
+        .expect("warm query");
+    let warm_elapsed = started.elapsed();
+    eprintln!(
+        "context menu query cold_ms={} prewarmed_ms={}",
+        cold_elapsed.as_millis(),
+        warm_elapsed.as_millis()
+    );
+    assert!(cold.payload.starts_with(b"context-menu-snapshot:"));
+    assert!(warm.payload.starts_with(b"context-menu-snapshot:"));
+    assert!(
+        warm_elapsed < cold_elapsed,
+        "prewarmed lane ({warm_elapsed:?}) was not faster than a cold worker ({cold_elapsed:?})"
+    );
+}
+
+/// A prewarmed worker has loaded third-party Shell code with the full token, so it must refuse
+/// every operation other than a context menu.
+#[cfg(windows)]
+#[test]
+fn prewarmed_worker_refuses_non_context_menu_operations() {
+    use std::io::Write as _;
+    let _process_boundary = isolate_real_process_boundary();
+    let payload = StartPayload {
+        operation: OperationClass::Thumbnail,
+        flags: 0,
+        descriptor: Vec::new(),
+    }
+    .encode()
+    .expect("thumbnail payload");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_explorer-extension-worker"))
+        .arg("--prewarm-context-menu")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn prewarmed worker");
+    let mut input = child.stdin.take().expect("stdin");
+    input
+        .write_all(&u32::try_from(payload.len()).expect("length").to_le_bytes())
+        .expect("length");
+    input.write_all(&payload).expect("payload");
+    drop(input);
+    let output = child.wait_with_output().expect("worker exit");
+    assert_eq!(output.status.code(), Some(13));
+    assert!(output.stdout.is_empty());
+}
+
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "test locates the worker popup through documented Win32 calls"
+)]
+fn visible_worker_popup() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::{
+        Win32::{
+            Foundation::{CloseHandle, HWND, LPARAM},
+            System::Threading::{
+                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                QueryFullProcessImageNameW,
+            },
+            UI::WindowsAndMessaging::{
+                EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible,
+            },
+        },
+        core::{BOOL, PWSTR},
+    };
+    unsafe extern "system" fn visit(hwnd: HWND, found: LPARAM) -> BOOL {
+        let mut class = [0_u16; 64];
+        let length = usize::try_from(unsafe { GetClassNameW(hwnd, &mut class) }).unwrap_or(0);
+        if String::from_utf16_lossy(&class[..length]) != "SuperExplorer.ImmersivePopup.v1"
+            || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+        {
+            return BOOL(1);
+        }
+        let mut pid = 0_u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
+        let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            return BOOL(1);
+        };
+        let mut image = [0_u16; 1024];
+        let mut size = u32::try_from(image.len()).unwrap_or(0);
+        let named = unsafe {
+            QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                PWSTR(image.as_mut_ptr()),
+                &raw mut size,
+            )
+        }
+        .is_ok();
+        let _ = unsafe { CloseHandle(process) };
+        let image = String::from_utf16_lossy(&image[..usize::try_from(size).unwrap_or(0)]);
+        if named
+            && std::path::Path::new(&image)
+                == std::path::Path::new(env!("CARGO_BIN_EXE_explorer-extension-worker"))
+        {
+            unsafe { *(found.0 as *mut isize) = hwnd.0 as isize };
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut found = 0_isize;
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM((&raw mut found) as isize)) };
+    (found != 0).then(|| HWND(found as *mut std::ffi::c_void))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "test reads the popup HMENU through MN_GETHMENU")]
+fn worker_popup_rows(popup: windows::Win32::Foundation::HWND) -> i32 {
+    use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, HMENU, SendMessageW};
+    let menu = unsafe { SendMessageW(popup, 0x01E1, None, None) };
+    // A cross-process HMENU is a shared USER handle; counting rows is read-only.
+    unsafe { GetMenuItemCount(Some(HMENU(menu.0 as *mut std::ffi::c_void))) }
+}
+
+/// UI responsiveness contract across the real process boundary: after the app has started its
+/// context-menu lane, a right-click on a file shows actionable commands within 100 ms, and the
+/// full Shell menu (third-party handlers included) is merged into the same popup afterwards.
+#[cfg(windows)]
+#[test]
+#[ignore = "drives the real mouse/keyboard; opt in with EXPLORER_DESKTOP_INPUT_TESTS=1 (shared 3 s budget; context menus 3 runs / 1 s)"]
+#[allow(
+    unsafe_code,
+    reason = "test dismisses the worker popup with a posted Escape key"
+)]
+fn brokered_right_click_shows_quick_commands_within_100ms_then_merges_shell_menu() {
+    if !explorer_test_support::desktop_input::desktop_input_tests_enabled() {
+        return;
+    }
+    use windows::Win32::{
+        Foundation::{LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN},
+    };
+    let _process_boundary = isolate_real_process_boundary();
+    let fixture = tempfile::tempdir().expect("fixture");
+    let file = fixture.path().join("brokered-progressive.txt");
+    std::fs::write(&file, b"progressive").expect("fixture file");
+    let lane = client(Duration::from_secs(60)).independent_context_menu_lane();
+    lane.verify().expect("context menu broker");
+    // The app starts this lane at launch; give its spare worker time to preload handlers.
+    std::thread::sleep(Duration::from_secs(4));
+    let target = explorer_model::ShellContextMenuTarget::Items {
+        parent: explorer_model::LocationDescriptor::file_system(fixture.path()),
+        items: vec![explorer_model::ItemDescriptor {
+            id: explorer_model::ShellItemId::from_provider_bytes([1]).expect("id"),
+            location: explorer_model::LocationDescriptor::file_system(&file),
+        }],
+    };
+    let request = explorer_model::ContextMenuRequest {
+        target,
+        owner_window: 0,
+        point: explorer_model::MenuPoint { x: 300, y: 300 },
+        keyboard_invoked: true,
+        invocation_profile: explorer_model::ContextMenuInvocationProfile::Explorer,
+        color_scheme: explorer_model::ContextMenuColorScheme::Light,
+        immersive_native_context_menus: true,
+        paste_available: false,
+        open_file_location: false,
+        close_lock_owners: false,
+        requested_verb: None,
+        deadline_ms: 10_000,
+    };
+    // The warm-up above touches no input; only the popup itself spends the shared budget.
+    let Some(_desktop_input) = explorer_test_support::context_menu_budget(
+        "brokered_right_click_shows_quick_commands_within_100ms_then_merges_shell_menu",
+    ) else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    let session_lane = lane.clone();
+    let session = std::thread::spawn(move || {
+        session_lane.show_context_menu(&request, &explorer_model::CancellationToken::new())
+    });
+    let popup = loop {
+        if let Some(popup) = visible_worker_popup() {
+            break popup;
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "worker popup never appeared"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let visible_after = started.elapsed();
+    let quick_rows = worker_popup_rows(popup);
+    // Close at once: every context-menu run shares one 1 s budget.
+    unsafe { PostMessageW(Some(popup), WM_KEYDOWN, WPARAM(0x1B), LPARAM(0)) }.expect("escape");
+    let outcome = session.join().expect("session").expect("outcome");
+    eprintln!(
+        "brokered right-click visible_ms={} quick_rows={quick_rows}",
+        visible_after.as_millis()
+    );
+    assert_eq!(outcome, explorer_model::ContextMenuOutcome::Cancelled);
+    assert!(quick_rows > 0, "worker popup showed no quick commands");
+    assert!(
+        visible_after < Duration::from_millis(100),
+        "right-click menu became visible after {visible_after:?}; budget is 100 ms"
+    );
 }

@@ -1,8 +1,8 @@
 ﻿param(
     [Parameter(Mandatory)][string]$Executable,
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [string]$TargetDirectory = 'C:\portable\OpenKoikatsu',
-    [string]$ChildName = 'Content',
+    [string]$TargetDirectory = (Resolve-Path "$PSScriptRoot\..").Path,
+    [string]$ChildName = 'crates',
     [int]$Cycles = 3,
     [int]$CacheRecords = 1000
 )

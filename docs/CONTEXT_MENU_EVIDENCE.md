@@ -1,5 +1,42 @@
 # Shell context menu 實作與驗證證據
 
+## 2026-11-12 右鍵選單 100 ms 回應（漸進式選單＋預熱 worker）
+
+### 問題量測
+
+- 每次右鍵都交給新的 disposable worker process，該 process 尚未載入任何 Shell 擴充 DLL：檔案選單冷啟動 `QueryContextMenu` 約 1.6 s（`menu_preparation_cold_versus_warm_latency_probe`：item 1668/1618 ms、background 197–316 ms）；同 process 第二次起 item 約 150–280 ms、background 約 55 ms。
+- 第三方 handler（WinRAR、7-Zip、TortoiseGit…）即使已載入，item 選單仍超過 100 ms，所以只靠加速 Shell 查詢無法達標。
+- 舊 popup 建立順序先建 7 個陰影視窗（16 ms）、`SetForegroundWindow`（32 ms）、顯示陰影（40 ms）才顯示選單本體。
+
+### 設計
+
+1. **漸進式選單**（`context_menu::show_progressive`）：本機檔案系統目標且使用 application-owned popup 時，presenter 執行緒立即顯示可由主程式完成的內建命令（開啟、剪下、複製、貼上、建立捷徑、刪除、重新命名、複製路徑、開啟檔案路徑、加入書籤、關閉鎖定程序、內容；背景為貼上／新增資料夾），命令 ID 從 `0xC000` 起，與 Shell 範圍分離。第二個 STA 執行緒在 popup 可見後才開始 resolve＋`QueryContextMenu`，完成後透過 `ProgressiveUpdate::Menu` 與 `WM_PROGRESSIVE_MENU_READY` 把權威 HMENU 換進同一個 popup（重新 materialize、調整大小與陰影）；lazy submenu 的 `WM_INITMENUPOPUP` 送到 Shell 執行緒的 owner，仍在 `IContextMenu3` 所屬 apartment 處理。
+   - 合併前點選快速命令 → 直接回傳 `Delegated`，Shell 執行緒收到 `Abandon` 後自行釋放。
+   - 合併後點選 → 交回 Shell 執行緒走原本的 host command／`InvokeCommand` 流程。
+   - Shell 查詢失敗或逾時 → `Unavailable`，保留快速命令可用（不再只剩錯誤訊息）。
+   - 權威選單含 owner-draw → `NativeFallback`，改由 Shell 執行緒以 `TrackPopupMenuEx` 顯示。
+   - `requested_verb`、非檔案系統目標、停用 application-owned popup 或高對比時維持原流程；`EXPLORER_CONTEXT_MENU_PROGRESSIVE=0` 可停用。
+2. **popup 先畫本體**：`present_level` 改為 `ShowWindow`＋`UpdateWindow` 之後才 `SetForegroundWindow`／focus／capture，再建立並顯示陰影。
+3. **預熱 worker**：app 啟動時在背景執行緒 `verify()` 右鍵專用 broker lane（`BrokerClient::independent_context_menu_lane`，環境變數 `EXPLORER_BROKER_PREWARM_CONTEXT_MENU=1`）。該 broker 的備用 worker 帶 `--prewarm-context-menu`，延遲 1.5 s 後以 below-normal 執行緒查詢一個檔案、一個資料夾與資料夾背景（只 query，不顯示、不 invoke）載入 handler DLL。預熱過的 worker 只接受 ContextMenu 操作（其他操作 exit 13，broker 改用未預熱 worker），回應送出後 `TerminateProcess` 結束，避免背景 handler 執行緒拖住 DLL detach。
+
+### 量測結果（debug build，本機）
+
+| 路徑 | 修改前 | 修改後 |
+|---|---|---|
+| 同 process 右鍵到選單可見（`real_item_menu_is_visible_within_100ms_and_merges_the_shell_menu`） | 135–360 ms | 29–31 ms |
+| 經真實 broker／worker 右鍵到選單可見（`brokered_right_click_shows_quick_commands_within_100ms_then_merges_shell_menu`） | ≈ 冷啟動 Shell 查詢（1.2–2.4 s） | 21–31 ms |
+| 經 broker 完整 Shell 選單（42 項）合併完成 | — | 437–475 ms |
+
+### 自動測試
+
+```text
+cargo test -p explorer-shell-win --lib progressive
+cargo test -p explorer-shell-win --lib quick_command
+cargo test -p explorer-shell-win --lib real_item_menu_is_visible_within_100ms_and_merges_the_shell_menu
+cargo test -p explorer-extension-broker --test process_boundary prewarm -- --include-ignored
+cargo test -p explorer-extension-broker --test process_boundary brokered_right_click
+```
+
 ## 2026-07-27 Explorer reference regression
 
 依使用者提供的繁中 Explorer 背景與檔案右鍵選單重新執行 production native path。證據位於 `target/context-menu-evidence/20260727-native-reference/`：

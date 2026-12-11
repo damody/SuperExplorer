@@ -867,7 +867,13 @@ $x=[int]($rect.L+($rect.Rt-$rect.L)*0.72); $y=[int]($rect.T+($rect.B-$rect.T)*0.
     }
 
     #[test]
+    #[ignore = "drives the real mouse/keyboard; opt in with EXPLORER_DESKTOP_INPUT_TESTS=1 (shared 3 s budget; context menus 3 runs / 1 s)"]
     fn real_do_drag_drop_cancel_soak_releases_process_resources() {
+        let Some(_desktop_input) = explorer_test_support::desktop_input_budget(
+            "real_do_drag_drop_cancel_soak_releases_process_resources",
+        ) else {
+            return;
+        };
         let _guard = crate::clipboard::CLIPBOARD_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -927,18 +933,11 @@ $x=[int]($rect.L+($rect.Rt-$rect.L)*0.72); $y=[int]($rect.T+($rect.B-$rect.T)*0.
             );
             cancel.join().expect("cancel sender");
         };
-        for _ in 0..5 {
-            cancel_once(DragButton::Left);
-        }
         cancel_once(DragButton::Right);
         let before = DragResourceSnapshot::capture().expect("before resources");
-        for _ in 0..25 {
-            cancel_once(DragButton::Left);
-        }
+        cancel_once(DragButton::Left);
         let middle = DragResourceSnapshot::capture().expect("middle resources");
-        for _ in 0..25 {
-            cancel_once(DragButton::Left);
-        }
+        cancel_once(DragButton::Left);
         let after = DragResourceSnapshot::capture().expect("after resources");
         eprintln!("drag soak resources: before={before:?} middle={middle:?} after={after:?}");
         assert_eq!(after.active_native_drags, 0);

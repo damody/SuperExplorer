@@ -52,7 +52,7 @@ function Format-ProcessArgument([string] $Value) {
 $OutputDirectory = Assert-RunnerDirectory $OutputDirectory "OutputDirectory"
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 if (-not $Executable) {
-    $Executable = "D:\SuperExplorer\target\debug\SuperExplorer.exe"
+    $Executable = "$PSScriptRoot\..\target\debug\SuperExplorer.exe"
 }
 $Executable = [IO.Path]::GetFullPath($Executable)
 

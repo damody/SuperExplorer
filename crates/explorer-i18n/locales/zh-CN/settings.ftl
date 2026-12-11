@@ -39,6 +39,12 @@ settings-folder-views = 文件夹视图：将当前视图应用到此类型的�
 settings-reset-folders = 重置文件夹
 
 settings-advanced = 高级设置：
+settings-tab-min-width = 标签页最小宽度
+settings-tab-max-width = 标签页最大宽度
+settings-multi-row-tabs = 多行显示标签页
+settings-tab-max-rows = 最多标签页行数
+settings-rows = 行
+settings-px = px
 
 settings-item-checkboxes = 使用复选框选择项目
 

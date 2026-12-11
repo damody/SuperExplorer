@@ -290,3 +290,4 @@ a11y-column-level = 열
 a11y-column-row = 항목
 a11y-column-divider = 열 너비 조정
 a11y-column-preview = 통합 미리 보기
+menu-theme = 테마

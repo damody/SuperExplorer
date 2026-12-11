@@ -290,3 +290,4 @@ a11y-column-level = Sloupec
 a11y-column-row = Položka
 a11y-column-divider = Změnit šířku sloupce
 a11y-column-preview = Integrovaný náhled
+menu-theme = Motiv

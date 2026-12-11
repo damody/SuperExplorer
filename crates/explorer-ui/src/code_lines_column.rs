@@ -694,7 +694,7 @@ mod tests {
     #[test]
     fn returning_to_a_directory_restores_cached_code_lines() {
         let tab = TabId::new();
-        let home = LocationDescriptor::file_system(r"C:\Users\Damody");
+        let home = LocationDescriptor::file_system(r"C:\Users\fixture");
         let other = LocationDescriptor::file_system(r"C:\Temp");
         let item = ShellItemId::from_provider_bytes([7]).unwrap();
         let mut visuals = CodeLinesColumnVisuals {

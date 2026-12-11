@@ -290,3 +290,4 @@ a11y-column-level = คอลัมน์
 a11y-column-row = รายการ
 a11y-column-divider = ปรับความกว้างคอลัมน์
 a11y-column-preview = ตัวอย่างในตัว
+menu-theme = ธีม

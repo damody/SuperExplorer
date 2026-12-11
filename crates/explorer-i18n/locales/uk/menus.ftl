@@ -290,3 +290,4 @@ a11y-column-level = Стовпець
 a11y-column-row = Елемент
 a11y-column-divider = Змінити ширину стовпця
 a11y-column-preview = Вбудований перегляд
+menu-theme = Тема

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Executable = 'C:\Program Files\SuperExplorer\SuperExplorer.exe',
+    [string]$Executable = (Join-Path $env:ProgramFiles 'SuperExplorer\SuperExplorer.exe'),
     [int]$Seconds = 20
 )
 

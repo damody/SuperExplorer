@@ -244,3 +244,5 @@ chrome-auto-size-column = ปรับความกว้างคอลัม
 chrome-auto-size-all-columns = ปรับความกว้างทุกคอลัมน์
 chrome-show-proportional-bar = แสดงแถบสัดส่วน
 chrome-show-comment-blank-detail = แสดงรายละเอียดความเห็นและบรรทัดว่าง
+chrome-tab-strip-vscroll = แถบเลื่อนแนวตั้งของแถบแท็บ
+chrome-new-bookmark-toolbar-folder = โฟลเดอร์แถบเครื่องมือบุ๊กมาร์กใหม่

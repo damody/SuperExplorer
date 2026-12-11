@@ -23,6 +23,11 @@ fn main() {
         );
         return;
     }
+    let prewarm_context_menu = std::env::args().any(|argument| argument == PREWARM_CONTEXT_MENU);
+    #[cfg(windows)]
+    if prewarm_context_menu {
+        start_context_menu_prewarm();
+    }
     let mut input = std::io::stdin().lock();
     let mut length = [0_u8; 4];
     if input.read_exact(&mut length).is_err() {
@@ -39,6 +44,13 @@ fn main() {
     let Ok(request) = explorer_extension_protocol::StartPayload::decode(&request) else {
         std::process::exit(12);
     };
+    // A prewarmed worker has already loaded third-party Shell extensions with the full token.
+    // It may serve only the context-menu operation that needs exactly that trust level.
+    if prewarm_context_menu
+        && request.operation != explorer_extension_protocol::OperationClass::ContextMenu
+    {
+        std::process::exit(13);
+    }
     #[cfg(windows)]
     if request.operation != explorer_extension_protocol::OperationClass::ContextMenu
         && apply_restricted_thread_token(true).is_err()
@@ -82,7 +94,59 @@ fn main() {
     } else {
         execute_operation(&request)
     };
-    let _ = std::io::stdout().write_all(&response);
+    let mut output = std::io::stdout();
+    let _ = output.write_all(&response);
+    let _ = output.flush();
+    #[cfg(windows)]
+    if prewarm_context_menu {
+        // Background Shell threads (prewarm, or a query abandoned after a quick command) may still
+        // be inside third-party handler code. The broker reads this process to EOF, so end it
+        // now instead of letting DLL detach wait on those threads.
+        terminate_current_process();
+    }
+}
+
+/// Worker argument that preloads context-menu handlers while waiting for the request.
+const PREWARM_CONTEXT_MENU: &str = "--prewarm-context-menu";
+const PREWARM_DELAY_MS: u64 = 1_500;
+
+#[cfg(windows)]
+fn start_context_menu_prewarm() {
+    let _ = std::thread::Builder::new()
+        .name("context-menu-prewarm".to_owned())
+        .spawn(|| {
+            lower_current_thread_priority();
+            // A spare is spawned exactly when the previous worker starts serving a right-click.
+            // Yield the loader lock and CPU to that visible menu before loading handlers here.
+            std::thread::sleep(std::time::Duration::from_millis(PREWARM_DELAY_MS));
+            if let Ok(sample) = std::env::current_exe() {
+                let _ = explorer_shell_win::prewarm_context_menu_handlers(&sample);
+            }
+        });
+}
+
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "thread priority and process termination are audited Win32 calls"
+)]
+fn lower_current_thread_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    // SAFETY: the pseudo-handle names the calling thread for the duration of the call.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+}
+
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "thread priority and process termination are audited Win32 calls"
+)]
+fn terminate_current_process() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    // SAFETY: terminates only this disposable worker after its response was flushed.
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
 
 #[cfg(windows)]

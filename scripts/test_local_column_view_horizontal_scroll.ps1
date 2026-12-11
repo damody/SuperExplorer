@@ -15,7 +15,7 @@ $profile = Join-Path $OutputDirectory "localappdata"
 New-Item -ItemType Directory -Force -Path $profile | Out-Null
 
 if (-not $Executable) {
-    $Executable = "D:\SuperExplorer\target\debug\SuperExplorer.exe"
+    $Executable = "$PSScriptRoot\..\target\debug\SuperExplorer.exe"
 }
 
 function Write-Report([string] $Status, [string] $Reason, [System.Collections.Generic.List[string]] $Observed) {
@@ -99,7 +99,7 @@ function Drag-Pointer([int] $StartX, [int] $StartY, [int] $EndX, [int] $EndY) {
 
 $start = New-Object System.Diagnostics.ProcessStartInfo
 $start.FileName = $Executable
-$start.WorkingDirectory = "D:\SuperExplorer"
+$start.WorkingDirectory = (Resolve-Path "$PSScriptRoot\..").Path
 $start.UseShellExecute = $false
 $start.Environment["EXPLORER_INITIAL_PATH"] = $leaf
 $start.Environment["EXPLORER_LOG_DIR"] = $OutputDirectory

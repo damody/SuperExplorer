@@ -1,10 +1,11 @@
 param(
-    [string]$Executable = 'C:\Program Files\SuperExplorer\SuperExplorer.exe',
-    [string]$OutputDirectory = 'D:\SuperExplorer\build\large-directory-responsiveness',
+    [string]$Executable = (Join-Path $env:ProgramFiles 'SuperExplorer\SuperExplorer.exe'),
+    [string]$OutputDirectory = "$PSScriptRoot\..\build\large-directory-responsiveness",
     [int]$Cycles = 3,
     [string]$TargetName = '',
     [switch]$IncludeDenseChildren,
-    [switch]$SortBySize
+    [switch]$SortBySize,
+    [hashtable[]]$Targets = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,17 +20,21 @@ public static class LargeDirectoryProbe {
 }
 '@
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
-$targets = @(
-    @{ path = 'C:\portable\OpenKoikatsu'; child = 'Content'; name = 'openkoikatsu' },
-    @{ path = 'C:\portable\KoikatuSunshine\UserData\chara\female'; child = '作者'; name = 'female' },
-    @{ path = 'D:\SuperExplorer'; child = 'crates'; name = 'superexplorer' }
-)
-if ($IncludeDenseChildren) {
-    $targets += @(
-        @{ path = 'C:\portable\OpenKoikatsu\Saved\NativeImportSources\147151CE45EAE64B0668C286F24D35DB'; child = 'mods'; name = 'openkoikatsu-7283' },
-        @{ path = 'C:\portable\KoikatuSunshine\UserData\chara\female\其它'; child = '尚未分类'; name = 'female-990' },
-        @{ path = 'D:\SuperExplorer\build\fluent-svg-icons-1.1.339-audit\package'; child = 'icons'; name = 'superexplorer-20643' }
+# Default targets live inside this checkout so the probe runs on any machine.
+# Pass -Targets @(@{ path = '...'; child = '...'; name = '...' }) to probe other large folders.
+$repositoryRoot = (Resolve-Path "$PSScriptRoot\..").Path
+if ($Targets.Count -gt 0) {
+    $targets = @($Targets)
+} else {
+    $targets = @(
+        @{ path = $repositoryRoot; child = 'crates'; name = 'superexplorer' },
+        @{ path = (Join-Path $repositoryRoot 'crates'); child = 'explorer-ui'; name = 'crates' }
     )
+    if ($IncludeDenseChildren) {
+        $targets += @(
+            @{ path = (Join-Path $repositoryRoot 'build\fluent-svg-icons-1.1.339-audit\package'); child = 'icons'; name = 'superexplorer-20643' }
+        )
+    }
 }
 $reports = [Collections.Generic.List[object]]::new()
 

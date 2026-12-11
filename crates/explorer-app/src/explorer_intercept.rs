@@ -186,7 +186,14 @@ pub fn resolve_open_in_tab_request(raw: &str) -> (LocationDescriptor, Option<Loc
 fn strip_select_prefix(value: &str) -> Option<&str> {
     let prefixes = ["/select,", "-select,"];
     for prefix in prefixes {
-        if value.len() >= prefix.len() && value[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        // Compare as bytes: the argument may start with multi-byte characters
+        // (e.g. a CJK path), so slicing the str at prefix.len() can split a char.
+        if value
+            .as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+        {
+            // The matched head is pure ASCII, so prefix.len() is a char boundary.
             return Some(&value[prefix.len()..]);
         }
     }
@@ -546,6 +553,18 @@ mod tests {
                 r"D:\SuperExplorer\Cargo.toml"
             ))
         );
+    }
+
+    #[test]
+    fn strip_select_prefix_handles_multibyte_input_without_panicking() {
+        // '人' spans bytes 6..9, so slicing at the 8-byte prefix length used to panic.
+        assert_eq!(strip_select_prefix("D:\\ab人工智慧"), None);
+        assert_eq!(strip_select_prefix("人"), None);
+        assert_eq!(
+            strip_select_prefix("/SELECT,D:\\人\\a.txt"),
+            Some("D:\\人\\a.txt")
+        );
+        assert_eq!(strip_select_prefix("-select,人"), Some("人"));
     }
 
     #[test]

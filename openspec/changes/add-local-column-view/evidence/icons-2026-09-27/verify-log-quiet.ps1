@@ -1,5 +1,5 @@
 $ErrorActionPreference = "Stop"
-$out = "D:\SuperExplorer\openspec\changes\add-local-column-view\evidence\icons-2026-09-27\log-quiet"
+$out = "$PSScriptRoot\log-quiet"
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 $fixture = Join-Path $out "fixture\a"
 New-Item -ItemType Directory -Force -Path $fixture | Out-Null
@@ -9,8 +9,8 @@ $log = Join-Path $out "stdout.log"
 if (Test-Path $log) { Remove-Item $log -Force }
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
-$psi.FileName = "D:\SuperExplorer\target\debug\SuperExplorer.exe"
-$psi.WorkingDirectory = "D:\SuperExplorer"
+$psi.FileName = "$PSScriptRoot\..\..\..\..\..\target\debug\SuperExplorer.exe"
+$psi.WorkingDirectory = (Resolve-Path "$PSScriptRoot\..\..\..\..\..").Path
 $psi.UseShellExecute = $false
 $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true

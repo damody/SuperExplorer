@@ -1,0 +1,865 @@
+//! Remembered appearance of Shell context menus, keyed by what decides their contents.
+//!
+//! A queried Shell menu is bound to the exact selection (`IContextMenu` invokes against the items
+//! it was created for), so it can never be reused to run a command. Only its look is cached: the
+//! next right-click on the same kind of item shows the remembered rows at once while the real
+//! menu is queried in the background. A row picked before that query finishes is matched by its
+//! label path against the real menu and invoked there; nothing runs from cached data.
+//!
+//! Item names inside quoted label text ("Extract to "archive\"") are stored as placeholders and
+//! filled with the current selection's names, so the preview and the label match both follow the
+//! item that was actually clicked.
+#![allow(
+    unsafe_code,
+    reason = "reading and building HMENU rows requires the documented Win32 menu API"
+)]
+
+use std::{
+    fmt::Write as _,
+    path::{Path, PathBuf},
+};
+
+use explorer_model::{
+    ContextMenuInvocationProfile, ContextMenuRequest, LocationDescriptor, ShellContextMenuTarget,
+};
+use windows::{
+    Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{
+            AppendMenuW, CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemInfoW, HMENU,
+            MENU_ITEM_FLAGS, MENUITEMINFOW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+            MF_STRING, MFS_CHECKED, MFS_DISABLED, MFS_GRAYED, MFT_OWNERDRAW, MFT_SEPARATOR,
+            MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, SendMessageW,
+            WM_INITMENUPOPUP,
+        },
+    },
+    core::{PCWSTR, PWSTR},
+};
+
+/// First command id of cached preview rows. Above the quick-command range (0xC000) and the
+/// Shell range, so a preview selection is never mistaken for a real command.
+pub(crate) const PREVIEW_COMMAND_FIRST: u32 = 0xD000;
+const PREVIEW_COMMAND_LIMIT: usize = 0x1000;
+const MAXIMUM_DEPTH: usize = 4;
+const MAXIMUM_ENTRIES: usize = 512;
+const MAXIMUM_FILE_BYTES: u64 = 256 * 1024;
+const CACHE_DIRECTORY_ENV: &str = "EXPLORER_CONTEXT_MENU_CACHE_DIR";
+const CACHE_ENABLED_ENV: &str = "EXPLORER_CONTEXT_MENU_CACHE";
+const PLACEHOLDER: char = '\u{1}';
+
+/// One remembered menu row. Labels are templates (see [`MenuNames::templatize`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CachedEntry {
+    Separator,
+    Item {
+        label: String,
+        disabled: bool,
+        checked: bool,
+        submenu: Option<Vec<CachedEntry>>,
+    },
+}
+
+/// Names of the clicked selection that Shell handlers commonly quote in their labels.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct MenuNames {
+    name: Option<String>,
+    stem: Option<String>,
+    parent: Option<String>,
+}
+
+/// Cache identity plus the names used to template and fill labels for one right-click.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MenuCacheContext {
+    pub(crate) key: String,
+    pub(crate) names: MenuNames,
+}
+
+fn useful_name(value: Option<&std::ffi::OsStr>) -> Option<String> {
+    let value = value?.to_string_lossy().into_owned();
+    // Very short names would match unrelated words inside a quoted label.
+    (value.chars().count() >= 3).then_some(value)
+}
+
+impl MenuNames {
+    fn from_request(request: &ContextMenuRequest) -> Self {
+        match &request.target {
+            ShellContextMenuTarget::Items { parent, items } => {
+                let parent = match parent {
+                    LocationDescriptor::FileSystem(path) => useful_name(path.file_name()),
+                    _ => None,
+                };
+                if let [item] = items.as_slice()
+                    && let LocationDescriptor::FileSystem(path) = &item.location
+                {
+                    let name = useful_name(path.file_name());
+                    let stem =
+                        useful_name(path.file_stem()).filter(|stem| Some(stem) != name.as_ref());
+                    Self { name, stem, parent }
+                } else {
+                    Self {
+                        name: None,
+                        stem: None,
+                        parent,
+                    }
+                }
+            }
+            ShellContextMenuTarget::Background { parent } => Self {
+                name: None,
+                stem: None,
+                parent: match parent {
+                    LocationDescriptor::FileSystem(path) => useful_name(path.file_name()),
+                    _ => None,
+                },
+            },
+        }
+    }
+
+    fn substitutions(&self) -> [(char, Option<&str>); 3] {
+        // Longest first: the full name contains the stem.
+        [
+            ('N', self.name.as_deref()),
+            ('S', self.stem.as_deref()),
+            ('P', self.parent.as_deref()),
+        ]
+    }
+
+    /// Replaces the selection's names inside quoted label text with placeholders.
+    pub(crate) fn templatize(&self, label: &str) -> String {
+        let mut output = String::with_capacity(label.len());
+        let mut rest = label;
+        while let Some((inner_start, inner_end, after_close)) = next_quote(rest) {
+            output.push_str(&rest[..inner_start]);
+            let mut inner = rest[inner_start..inner_end].to_owned();
+            for (token, value) in self.substitutions() {
+                if let Some(value) = value {
+                    inner = inner.replace(value, &format!("{PLACEHOLDER}{token}"));
+                }
+            }
+            output.push_str(&inner);
+            output.push_str(&rest[inner_end..after_close]);
+            rest = &rest[after_close..];
+        }
+        output.push_str(rest);
+        output
+    }
+
+    /// Fills placeholders with this selection's names. A missing name leaves the text empty.
+    pub(crate) fn concretize(&self, template: &str) -> String {
+        let mut output = String::with_capacity(template.len());
+        let mut characters = template.chars();
+        while let Some(character) = characters.next() {
+            if character != PLACEHOLDER {
+                output.push(character);
+                continue;
+            }
+            let token = characters.next();
+            let value = self
+                .substitutions()
+                .into_iter()
+                .find(|(name, _)| Some(*name) == token)
+                .and_then(|(_, value)| value);
+            output.push_str(value.unwrap_or_default());
+        }
+        output
+    }
+}
+
+/// Finds the next quoted span as byte offsets: (text start, text end, end of closing quote).
+fn next_quote(text: &str) -> Option<(usize, usize, usize)> {
+    const PAIRS: [(char, char); 3] = [
+        ('"', '"'),
+        ('\u{201C}', '\u{201D}'),
+        ('\u{300C}', '\u{300D}'),
+    ];
+    let (open, (opening, closing)) = text.char_indices().find_map(|(index, character)| {
+        PAIRS
+            .iter()
+            .find(|(opening, _)| *opening == character)
+            .map(|pair| (index, *pair))
+    })?;
+    let inner_start = open + opening.len_utf8();
+    let inner_end = inner_start + text[inner_start..].find(closing)?;
+    Some((inner_start, inner_end, inner_end + closing.len_utf8()))
+}
+
+/// Comparable form of a menu label: mnemonic markers, accelerator tabs and padding removed.
+pub(crate) fn normalize_label(label: &str) -> String {
+    let mut output = String::with_capacity(label.len());
+    let characters = label.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        // "(&X)" mnemonic suffix used by localized Shell menus.
+        if character == '('
+            && characters.get(index + 1) == Some(&'&')
+            && characters.get(index + 3) == Some(&')')
+        {
+            index += 4;
+            continue;
+        }
+        if character == '&' {
+            if characters.get(index + 1) == Some(&'&') {
+                output.push('&');
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        output.push(if character == '\t' { ' ' } else { character });
+        index += 1;
+    }
+    output.trim().to_owned()
+}
+
+fn item_kind(path: &Path) -> String {
+    if path.parent().is_none() {
+        return "drive".to_owned();
+    }
+    let remote = path.to_string_lossy().starts_with(r"\\");
+    // Network metadata can stall; there the extension alone decides.
+    if !remote && std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+        return "dir".to_owned();
+    }
+    path.extension().map_or_else(
+        || "noext".to_owned(),
+        |extension| format!(".{}", extension.to_string_lossy().to_lowercase()),
+    )
+}
+
+/// Everything that changes which rows the menu has: target kind, extension, extended verbs, and
+/// the application rows that depend on request state.
+pub(crate) fn cache_context(request: &ContextMenuRequest) -> Option<MenuCacheContext> {
+    if std::env::var_os(CACHE_ENABLED_ENV).is_some_and(|value| value == "0")
+        || request.requested_verb.is_some()
+    {
+        return None;
+    }
+    let target = match &request.target {
+        ShellContextMenuTarget::Background {
+            parent: LocationDescriptor::FileSystem(_),
+        } => "bg".to_owned(),
+        ShellContextMenuTarget::Items { items, .. } if !items.is_empty() => {
+            let mut kinds = Vec::new();
+            for item in items {
+                let LocationDescriptor::FileSystem(path) = &item.location else {
+                    return None;
+                };
+                let kind = item_kind(path);
+                if !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+                if kinds.len() > 4 {
+                    kinds = vec!["mixed".to_owned()];
+                    break;
+                }
+            }
+            kinds.sort();
+            let count = if items.len() == 1 { "1" } else { "n" };
+            format!("{count}:{}", kinds.join(","))
+        }
+        _ => return None,
+    };
+    let flag = |enabled: bool, name: char| if enabled { name } else { '-' };
+    let key = format!(
+        "{}{}{}{}:{target}",
+        match request.invocation_profile {
+            ContextMenuInvocationProfile::Explorer => 'n',
+            ContextMenuInvocationProfile::ExplorerExtended => 'x',
+        },
+        flag(request.paste_available, 'p'),
+        flag(request.open_file_location, 'o'),
+        flag(request.close_lock_owners, 'l'),
+    );
+    Some(MenuCacheContext {
+        key,
+        names: MenuNames::from_request(request),
+    })
+}
+
+fn cache_directory() -> Option<PathBuf> {
+    if let Some(directory) = std::env::var_os(CACHE_DIRECTORY_ENV) {
+        return Some(PathBuf::from(directory));
+    }
+    std::env::var_os("LOCALAPPDATA").map(|base| {
+        PathBuf::from(base)
+            .join("RustGpuiExplorer")
+            .join("context-menu-cache")
+            .join("v1")
+    })
+}
+
+fn cache_file(directory: &Path, key: &str) -> PathBuf {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in key.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    directory.join(format!("{hash:016x}.menu"))
+}
+
+/// Serializes rows as `depth<TAB>flags<TAB>label` lines after a `key<TAB>...` header.
+pub(crate) fn encode(key: &str, entries: &[CachedEntry]) -> String {
+    fn write(entries: &[CachedEntry], depth: usize, output: &mut String) {
+        for entry in entries {
+            match entry {
+                CachedEntry::Separator => {
+                    let _ = writeln!(output, "{depth}\tS\t");
+                }
+                CachedEntry::Item {
+                    label,
+                    disabled,
+                    checked,
+                    submenu,
+                } => {
+                    let mut flags = String::new();
+                    if submenu.is_some() {
+                        flags.push('P');
+                    }
+                    if *disabled {
+                        flags.push('D');
+                    }
+                    if *checked {
+                        flags.push('C');
+                    }
+                    if flags.is_empty() {
+                        flags.push('-');
+                    }
+                    let label = label.replace(['\t', '\r', '\n'], " ");
+                    let _ = writeln!(output, "{depth}\t{flags}\t{label}");
+                    if let Some(children) = submenu {
+                        write(children, depth + 1, output);
+                    }
+                }
+            }
+        }
+    }
+    let mut output = format!("key\t{key}\n");
+    write(entries, 0, &mut output);
+    output
+}
+
+/// Parses [`encode`] output for `key`. Returns `None` for another key or any malformed line.
+#[allow(
+    clippy::items_after_statements,
+    reason = "the recursive builder is local to decoding"
+)]
+pub(crate) fn decode(key: &str, text: &str) -> Option<Vec<CachedEntry>> {
+    let mut lines = text.lines();
+    if lines.next()? != format!("key\t{key}") {
+        return None;
+    }
+    let mut rows = Vec::new();
+    for line in lines {
+        let mut fields = line.splitn(3, '\t');
+        let depth = fields.next()?.parse::<usize>().ok()?;
+        let flags = fields.next()?;
+        let label = fields.next()?.to_owned();
+        if depth > MAXIMUM_DEPTH {
+            return None;
+        }
+        rows.push((depth, flags.to_owned(), label));
+    }
+    fn build(
+        rows: &[(usize, String, String)],
+        index: &mut usize,
+        depth: usize,
+    ) -> Option<Vec<CachedEntry>> {
+        let mut entries = Vec::new();
+        while let Some((row_depth, flags, label)) = rows.get(*index) {
+            if *row_depth < depth {
+                break;
+            }
+            if *row_depth > depth {
+                return None;
+            }
+            *index += 1;
+            if flags == "S" {
+                entries.push(CachedEntry::Separator);
+                continue;
+            }
+            let submenu = if flags.contains('P') {
+                Some(build(rows, index, depth + 1)?)
+            } else {
+                None
+            };
+            entries.push(CachedEntry::Item {
+                label: label.clone(),
+                disabled: flags.contains('D'),
+                checked: flags.contains('C'),
+                submenu,
+            });
+        }
+        Some(entries)
+    }
+    let mut index = 0;
+    let entries = build(&rows, &mut index, 0)?;
+    (index == rows.len() && !entries.is_empty()).then_some(entries)
+}
+
+/// Loads the remembered rows for `key`, if any.
+pub(crate) fn load(key: &str) -> Option<Vec<CachedEntry>> {
+    let path = cache_file(&cache_directory()?, key);
+    let metadata = std::fs::metadata(&path).ok()?;
+    if metadata.len() > MAXIMUM_FILE_BYTES {
+        return None;
+    }
+    decode(key, &std::fs::read_to_string(path).ok()?)
+}
+
+/// Remembers rows for `key`. Written to a temporary file and renamed, because the worker
+/// process may be terminated at any moment after it answers.
+pub(crate) fn store(key: &str, entries: &[CachedEntry]) {
+    let Some(directory) = cache_directory() else {
+        return;
+    };
+    let path = cache_file(&directory, key);
+    let text = encode(key, entries);
+    if std::fs::read_to_string(&path).is_ok_and(|existing| existing == text) {
+        return;
+    }
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    let written = std::fs::create_dir_all(&directory)
+        .and_then(|()| std::fs::write(&temporary, text))
+        .and_then(|()| std::fs::rename(&temporary, &path));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temporary);
+        tracing::debug!(%error, "context menu appearance cache was not written");
+    }
+}
+
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "mirrors independent Win32 menu item flags"
+)]
+struct MenuRow {
+    id: u32,
+    separator: bool,
+    owner_draw: bool,
+    disabled: bool,
+    checked: bool,
+    submenu: HMENU,
+    label: String,
+}
+
+fn menu_rows(menu: HMENU) -> Option<Vec<MenuRow>> {
+    // SAFETY: GetMenuItemCount only reads the menu; an invalid handle returns -1.
+    let count = unsafe { GetMenuItemCount(Some(menu)) };
+    let count = u32::try_from(count).ok()?;
+    let mut rows = Vec::new();
+    for position in 0..count {
+        let mut info = MENUITEMINFOW {
+            cbSize: u32::try_from(size_of::<MENUITEMINFOW>()).unwrap_or(u32::MAX),
+            fMask: MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU | MIIM_STRING,
+            ..Default::default()
+        };
+        // SAFETY: info is initialized with its size; a null string pointer queries the length.
+        unsafe { GetMenuItemInfoW(menu, position, true, &raw mut info) }.ok()?;
+        let mut text = vec![0_u16; usize::try_from(info.cch).unwrap_or(0).saturating_add(2)];
+        info.dwTypeData = PWSTR(text.as_mut_ptr());
+        info.cch = u32::try_from(text.len()).unwrap_or(u32::MAX);
+        // SAFETY: dwTypeData points at `text`, whose length is passed in cch.
+        unsafe { GetMenuItemInfoW(menu, position, true, &raw mut info) }.ok()?;
+        text.truncate(usize::try_from(info.cch).unwrap_or(0));
+        rows.push(MenuRow {
+            id: info.wID,
+            separator: info.fType.0 & MFT_SEPARATOR.0 != 0,
+            owner_draw: info.fType.0 & MFT_OWNERDRAW.0 != 0,
+            disabled: info.fState.0 & (MFS_DISABLED.0 | MFS_GRAYED.0) != 0,
+            checked: info.fState.0 & MFS_CHECKED.0 != 0,
+            submenu: info.hSubMenu,
+            label: String::from_utf16_lossy(&text),
+        });
+    }
+    Some(rows)
+}
+
+/// Captures the look of a live menu. `None` when it cannot be previewed faithfully (owner-draw
+/// rows, which the application-owned popup cannot draw either) or is empty.
+pub(crate) fn snapshot(menu: HMENU, names: &MenuNames) -> Option<Vec<CachedEntry>> {
+    fn capture(
+        menu: HMENU,
+        names: &MenuNames,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Option<Vec<CachedEntry>> {
+        let mut entries = Vec::new();
+        for row in menu_rows(menu)? {
+            if *budget == 0 || row.owner_draw {
+                return None;
+            }
+            *budget -= 1;
+            if row.separator {
+                // Collapse leading and repeated separators exactly as the popup would show them.
+                if !matches!(entries.last(), None | Some(CachedEntry::Separator)) {
+                    entries.push(CachedEntry::Separator);
+                }
+                continue;
+            }
+            let submenu = if row.submenu.is_invalid() {
+                None
+            } else if depth < MAXIMUM_DEPTH {
+                // Submenus the Shell fills lazily are still empty here; remember them as such.
+                Some(capture(row.submenu, names, depth + 1, budget)?)
+            } else {
+                Some(Vec::new())
+            };
+            entries.push(CachedEntry::Item {
+                label: names.templatize(&row.label),
+                disabled: row.disabled,
+                checked: row.checked,
+                submenu,
+            });
+        }
+        while matches!(entries.last(), Some(CachedEntry::Separator)) {
+            entries.pop();
+        }
+        Some(entries)
+    }
+    let mut budget = MAXIMUM_ENTRIES;
+    capture(menu, names, 0, &mut budget).filter(|entries| !entries.is_empty())
+}
+
+/// Builds preview rows into `menu`. Top-level rows whose label equals a quick command keep that
+/// command's id (they complete without the Shell). Every other enabled leaf gets a preview id;
+/// `paths[id - PREVIEW_COMMAND_FIRST]` is its normalized label path for [`resolve`].
+pub(crate) fn append_preview(
+    menu: HMENU,
+    entries: &[CachedEntry],
+    names: &MenuNames,
+    quick: &[(String, u32)],
+    paths: &mut Vec<Vec<String>>,
+) -> bool {
+    fn append(
+        menu: HMENU,
+        entries: &[CachedEntry],
+        names: &MenuNames,
+        quick: &[(String, u32)],
+        paths: &mut Vec<Vec<String>>,
+        prefix: &mut Vec<String>,
+    ) -> bool {
+        for entry in entries {
+            let CachedEntry::Item {
+                label,
+                disabled,
+                checked,
+                submenu,
+            } = entry
+            else {
+                // SAFETY: menu is a live popup menu owned by the caller.
+                if unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) }.is_err() {
+                    return false;
+                }
+                continue;
+            };
+            let label = names.concretize(label);
+            let normalized = normalize_label(&label);
+            let wide = label.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+            let mut flags: MENU_ITEM_FLAGS = MF_STRING;
+            if *disabled {
+                flags |= MF_GRAYED;
+            }
+            if *checked {
+                flags |= MF_CHECKED;
+            }
+            if let Some(children) = submenu {
+                // SAFETY: creates a new menu owned by `menu` once appended below.
+                let Ok(child) = (unsafe { CreatePopupMenu() }) else {
+                    return false;
+                };
+                prefix.push(normalized);
+                let filled = append(child, children, names, quick, paths, prefix);
+                prefix.pop();
+                // SAFETY: appending transfers ownership of `child` to `menu`.
+                let appended = filled
+                    && unsafe {
+                        AppendMenuW(
+                            menu,
+                            flags | MF_POPUP,
+                            child.0 as usize,
+                            PCWSTR(wide.as_ptr()),
+                        )
+                    }
+                    .is_ok();
+                if !appended {
+                    // SAFETY: child was not attached, so it is still exclusively ours.
+                    let _ = unsafe { DestroyMenu(child) };
+                    return false;
+                }
+                continue;
+            }
+            let id = if *disabled {
+                0
+            } else if let Some((_, id)) = quick
+                .iter()
+                .find(|(quick, _)| prefix.is_empty() && *quick == normalized)
+            {
+                *id
+            } else if paths.len() < PREVIEW_COMMAND_LIMIT {
+                let mut path = prefix.clone();
+                path.push(normalized);
+                paths.push(path);
+                PREVIEW_COMMAND_FIRST + u32::try_from(paths.len() - 1).unwrap_or(0)
+            } else {
+                0
+            };
+            if id == 0 && !*disabled {
+                flags |= MF_GRAYED;
+            }
+            // SAFETY: menu is live and `wide` is NUL-terminated for the duration of the call.
+            if unsafe { AppendMenuW(menu, flags, id as usize, PCWSTR(wide.as_ptr())) }.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+    append(menu, entries, names, quick, paths, &mut Vec::new())
+}
+
+/// The preview row behind a selected command id, if it is one.
+pub(crate) fn preview_path(paths: &[Vec<String>], id: i32) -> Option<&[String]> {
+    let offset = u32::try_from(id).ok()?.checked_sub(PREVIEW_COMMAND_FIRST)?;
+    paths.get(usize::try_from(offset).ok()?).map(Vec::as_slice)
+}
+
+/// Finds the enabled command at `path` in the real menu, initializing each submenu on its
+/// `IContextMenu3` owner first exactly as opening it would.
+pub(crate) fn resolve(menu: HMENU, owner: HWND, path: &[String]) -> Option<u32> {
+    let (label, rest) = path.split_first()?;
+    let rows = menu_rows(menu)?;
+    let (position, row) = rows.iter().enumerate().find(|(_, row)| {
+        !row.separator && !row.disabled && normalize_label(&row.label) == *label
+    })?;
+    if rest.is_empty() {
+        return (row.submenu.is_invalid() && row.id != 0).then_some(row.id);
+    }
+    if row.submenu.is_invalid() {
+        return None;
+    }
+    if !owner.is_invalid() {
+        // SAFETY: owner is the live Shell owner window; it forwards this to IContextMenu3.
+        unsafe {
+            SendMessageW(
+                owner,
+                WM_INITMENUPOPUP,
+                Some(WPARAM(row.submenu.0 as usize)),
+                Some(LPARAM(isize::try_from(position).unwrap_or(0))),
+            );
+        }
+    }
+    resolve(row.submenu, owner, rest)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests fail loudly on fixture setup errors"
+)]
+mod tests {
+    use super::*;
+    use explorer_model::{ItemDescriptor, MenuPoint, ShellItemId};
+
+    fn request(target: ShellContextMenuTarget) -> ContextMenuRequest {
+        ContextMenuRequest {
+            target,
+            owner_window: 0,
+            point: MenuPoint { x: 0, y: 0 },
+            keyboard_invoked: false,
+            invocation_profile: ContextMenuInvocationProfile::Explorer,
+            color_scheme: explorer_model::ContextMenuColorScheme::Light,
+            immersive_native_context_menus: true,
+            paste_available: false,
+            open_file_location: false,
+            close_lock_owners: false,
+            requested_verb: None,
+            deadline_ms: 1_000,
+        }
+    }
+
+    fn item(path: &Path) -> ItemDescriptor {
+        ItemDescriptor {
+            id: ShellItemId::from_provider_bytes(vec![1]).expect("id"),
+            location: LocationDescriptor::file_system(path),
+        }
+    }
+
+    fn items(parent: &Path, paths: &[&Path]) -> ShellContextMenuTarget {
+        ShellContextMenuTarget::Items {
+            parent: LocationDescriptor::file_system(parent),
+            items: paths.iter().map(|path| item(path)).collect(),
+        }
+    }
+
+    fn leaf(label: &str) -> CachedEntry {
+        CachedEntry::Item {
+            label: label.to_owned(),
+            disabled: false,
+            checked: false,
+            submenu: None,
+        }
+    }
+
+    #[test]
+    fn same_extension_shares_a_key_and_state_that_changes_rows_splits_it() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let root = fixture.path();
+        let folder = root.join("v1.2");
+        std::fs::create_dir(&folder).expect("folder");
+        let key = |request: &ContextMenuRequest| cache_context(request).expect("context").key;
+        let first = key(&request(items(root, &[&root.join("a.ZIP")])));
+        let second = key(&request(items(root, &[&root.join("other.zip")])));
+        assert_eq!(first, second);
+        assert_ne!(first, key(&request(items(root, &[&root.join("a.txt")]))));
+        // A dotted folder name is still a folder, not a ".2" file.
+        assert!(key(&request(items(root, &[&folder]))).ends_with(":1:dir"));
+        assert!(
+            key(&request(items(
+                root,
+                &[&root.join("a.zip"), &root.join("b.zip")]
+            )))
+            .ends_with(":n:.zip")
+        );
+        let mut paste = request(items(root, &[&root.join("a.zip")]));
+        paste.paste_available = true;
+        assert_ne!(first, key(&paste));
+        let mut extended = request(items(root, &[&root.join("a.zip")]));
+        extended.invocation_profile = ContextMenuInvocationProfile::ExplorerExtended;
+        assert_ne!(first, key(&extended));
+        let background = request(ShellContextMenuTarget::Background {
+            parent: LocationDescriptor::file_system(root),
+        });
+        assert!(key(&background).ends_with(":bg"));
+        let mut verb = request(items(root, &[&root.join("a.zip")]));
+        verb.requested_verb = Some("open".to_owned());
+        assert!(cache_context(&verb).is_none());
+    }
+
+    #[test]
+    fn quoted_item_names_follow_the_clicked_item() {
+        let root = Path::new(r"C:\Users\me\Downloads");
+        let first =
+            MenuNames::from_request(&request(items(root, &[&root.join("perfetto-viewer.zip")])));
+        let template = first.templatize("解壓縮至 \"perfetto-viewer\\\"");
+        let second =
+            MenuNames::from_request(&request(items(root, &[&root.join("report-2026.zip")])));
+        assert_eq!(second.concretize(&template), "解壓縮至 \"report-2026\\\"");
+        // Unquoted text is never rewritten, even when it equals a name.
+        let copy = MenuNames::from_request(&request(items(root, &[&root.join("Copy.zip")])));
+        assert_eq!(copy.templatize("Copy"), "Copy");
+        assert_eq!(
+            second.concretize(&first.templatize("加入到 「Downloads.7z」")),
+            "加入到 「Downloads.7z」"
+        );
+    }
+
+    #[test]
+    fn labels_compare_without_mnemonics_or_accelerators() {
+        assert_eq!(normalize_label("開啟(&O)"), "開啟");
+        assert_eq!(normalize_label("&Open"), "Open");
+        assert_eq!(normalize_label("A && B"), "A & B");
+        assert_eq!(normalize_label("Copy\tCtrl+C"), "Copy Ctrl+C");
+    }
+
+    #[test]
+    fn rows_round_trip_and_reject_another_key_or_corruption() {
+        let entries = vec![
+            leaf("開啟(&O)"),
+            CachedEntry::Separator,
+            CachedEntry::Item {
+                label: "7-Zip".to_owned(),
+                disabled: false,
+                checked: true,
+                submenu: Some(vec![leaf("解壓縮至此"), leaf("x\u{1}N")]),
+            },
+            CachedEntry::Item {
+                label: "傳送到".to_owned(),
+                disabled: true,
+                checked: false,
+                submenu: Some(Vec::new()),
+            },
+        ];
+        let text = encode("n---:1:.zip", &entries);
+        assert_eq!(decode("n---:1:.zip", &text), Some(entries));
+        assert_eq!(decode("n---:1:.txt", &text), None);
+        assert_eq!(
+            decode("n---:1:.zip", "key\tn---:1:.zip\n2\t-\tskip\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn store_and_load_use_one_file_per_key() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let directory = fixture.path();
+        let entries = vec![leaf("a"), CachedEntry::Separator, leaf("b")];
+        std::fs::create_dir_all(directory).expect("dir");
+        let path = cache_file(directory, "k");
+        std::fs::write(&path, encode("k", &entries)).expect("write");
+        assert_eq!(
+            decode("k", &std::fs::read_to_string(&path).expect("read")),
+            Some(entries)
+        );
+        assert_ne!(cache_file(directory, "k"), cache_file(directory, "k2"));
+    }
+
+    struct Menu(HMENU);
+    impl Drop for Menu {
+        fn drop(&mut self) {
+            // SAFETY: the test exclusively owns this top-level menu.
+            let _ = unsafe { DestroyMenu(self.0) };
+        }
+    }
+
+    fn real_menu() -> Menu {
+        // SAFETY: plain menu construction with NUL-terminated literals; no window or input.
+        unsafe {
+            let menu = CreatePopupMenu().expect("menu");
+            let sub = CreatePopupMenu().expect("sub");
+            AppendMenuW(sub, MF_STRING, 30, windows::core::w!("解壓縮至此(&X)")).expect("x");
+            AppendMenuW(
+                sub,
+                MF_STRING,
+                31,
+                windows::core::w!("解壓縮至 \"report\\\""),
+            )
+            .expect("y");
+            AppendMenuW(menu, MF_STRING, 10, windows::core::w!("開啟(&O)")).expect("open");
+            AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()).expect("sep");
+            AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()).expect("sep");
+            AppendMenuW(menu, MF_POPUP, sub.0 as usize, windows::core::w!("7-Zip")).expect("7z");
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 11, windows::core::w!("還原")).expect("g");
+            Menu(menu)
+        }
+    }
+
+    #[test]
+    fn preview_rows_resolve_to_the_real_command_only_by_label_path() {
+        let root = Path::new(r"C:\data");
+        let names = MenuNames::from_request(&request(items(root, &[&root.join("report.zip")])));
+        let real = real_menu();
+        let entries = snapshot(real.0, &names).expect("snapshot");
+        // Repeated separators collapse; the item name became a placeholder.
+        assert_eq!(entries.len(), 4);
+        assert!(encode("k", &entries).contains("\u{1}S"));
+
+        let other = MenuNames::from_request(&request(items(root, &[&root.join("archive-01.zip")])));
+        let preview = Menu(unsafe { CreatePopupMenu() }.expect("preview"));
+        let mut paths = Vec::new();
+        let quick = vec![("開啟".to_owned(), 0xC000)];
+        assert!(append_preview(
+            preview.0, &entries, &other, &quick, &mut paths
+        ));
+        let rows = menu_rows(preview.0).expect("rows");
+        assert_eq!(rows[0].id, 0xC000, "quick rows keep their instant command");
+        assert!(rows[3].disabled && rows[3].id == 0);
+        let sub = menu_rows(rows[2].submenu).expect("sub rows");
+        assert_eq!(sub[1].label, "解壓縮至 \"archive-01\\\"");
+        let extract_here =
+            preview_path(&paths, i32::try_from(sub[0].id).expect("id")).expect("path");
+        assert_eq!(resolve(real.0, HWND::default(), extract_here), Some(30));
+        // The renamed row exists only for "archive-01", so it never resolves against "report".
+        let renamed = preview_path(&paths, i32::try_from(sub[1].id).expect("id")).expect("path");
+        assert_eq!(resolve(real.0, HWND::default(), renamed), None);
+        assert_eq!(preview_path(&paths, 0xC000), None);
+    }
+}

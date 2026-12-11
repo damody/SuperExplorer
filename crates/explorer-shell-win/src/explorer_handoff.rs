@@ -648,8 +648,8 @@ mod tests {
             &normalize_target("file:///D:/SuperExplorer")
         ));
         assert!(targets_match(
-            &normalize_target(r"C:\Users\Damody\AppData\Local"),
-            &normalize_target("file:///C:/Users/Damody/AppData/Local")
+            &normalize_target(r"C:\Users\fixture\AppData\Local"),
+            &normalize_target("file:///C:/Users/fixture/AppData/Local")
         ));
     }
 
@@ -662,7 +662,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "drives the real mouse/keyboard; opt in with EXPLORER_DESKTOP_INPUT_TESTS=1 (shared 3 s budget; context menus 3 runs / 1 s)"]
     fn live_open_creates_explorer_window_then_closes_it() {
+        let Some(_desktop_input) = explorer_test_support::desktop_input_budget(
+            "live_open_creates_explorer_window_then_closes_it",
+        ) else {
+            return;
+        };
         use crate::close_explorer_windows;
         let _lock = crate::live_explorer_lock();
         let root = std::path::PathBuf::from(format!(r"D:\se-handoff-{}", std::process::id()));
@@ -678,7 +684,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "drives the real mouse/keyboard; opt in with EXPLORER_DESKTOP_INPUT_TESTS=1 (shared 3 s budget; context menus 3 runs / 1 s)"]
     fn live_open_keeps_multiple_tabs_in_one_window() {
+        let Some(_desktop_input) = explorer_test_support::desktop_input_budget(
+            "live_open_keeps_multiple_tabs_in_one_window",
+        ) else {
+            return;
+        };
         use crate::{close_explorer_windows, snapshot_open_explorer_windows};
         let _lock = crate::live_explorer_lock();
         let root = std::path::PathBuf::from(format!(r"D:\se-handoff-tabs-{}", std::process::id()));

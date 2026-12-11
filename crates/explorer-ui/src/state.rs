@@ -5131,6 +5131,31 @@ impl AppViewState {
             explorer_model::ColumnId::Extension { .. } => catalog.t("column-extension"),
         };
         let header_width = estimated_text_width(&header) + 32.0;
+        if column == explorer_model::ColumnId::Size {
+            // Formatting a localized size label per row (a fresh Fluent catalog each time) cost
+            // ~50 ms for 10,000 rows on the UI thread. Only the widest label matters, and within
+            // one binary order-of-magnitude bucket the largest value has the most digits, so
+            // format just the per-bucket maxima.
+            let content_width = widest_file_size_label_width(
+                self.tabs
+                    .active_tab()
+                    .visible_snapshot()
+                    .into_iter()
+                    .flat_map(DirectorySnapshot::entries)
+                    .map(|entry| entry.metadata.size_bytes),
+                self.locale(),
+            )
+            .fold(header_width, f32::max);
+            self.set_details_column_width(
+                column,
+                clamped_u16(
+                    content_width.ceil(),
+                    explorer_model::OrderedColumnLayout::MINIMUM_WIDTH,
+                    explorer_model::OrderedColumnLayout::MAXIMUM_WIDTH,
+                ),
+            );
+            return;
+        }
         let content_width = self
             .tabs
             .active_tab()
@@ -10061,6 +10086,72 @@ fn external_drop_operation_request(
     }
 }
 
+/// Candidate Details "Size" cell widths: the empty-cell width when any row lacks a size, plus the
+/// label width of the largest value in each 1024-power bucket. Each bucket maps to one display
+/// unit and the largest value in it renders with the most digits, so the maximum of these widths
+/// equals the maximum over every row while formatting at most eight labels.
+fn widest_file_size_label_width(
+    sizes: impl Iterator<Item = Option<u64>>,
+    locale: AppLocale,
+) -> impl Iterator<Item = f32> {
+    let mut maxima = [None::<u64>; 8];
+    let mut missing = false;
+    for size in sizes {
+        match size {
+            None => missing = true,
+            Some(bytes) => {
+                let bucket = if bytes == 0 {
+                    0
+                } else {
+                    bytes.ilog2() as usize / 10 + 1
+                };
+                let slot = &mut maxima[bucket];
+                *slot = Some(slot.map_or(bytes, |current| current.max(bytes)));
+            }
+        }
+    }
+    missing.then_some(16.0).into_iter().chain(
+        maxima
+            .into_iter()
+            .flatten()
+            .map(move |bytes| estimated_text_width(&crate::format_file_size(bytes, locale)) + 16.0),
+    )
+}
+
+#[cfg(test)]
+mod size_label_width_tests {
+    use super::{AppLocale, estimated_text_width, widest_file_size_label_width};
+
+    #[test]
+    fn bucketed_size_label_width_matches_formatting_every_row() {
+        let mut sizes: Vec<Option<u64>> = vec![None, Some(0), Some(1), Some(1023), Some(1024)];
+        let mut value = 7_u64;
+        for _ in 0..2_000 {
+            value = value
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            sizes.push(Some(value >> (value % 61)));
+        }
+        sizes.extend([Some(1_048_575), Some(1_048_576), Some(u64::MAX)]);
+        for locale in [AppLocale::ZhTw, AppLocale::Ja, AppLocale::Ru] {
+            let brute = sizes
+                .iter()
+                .map(|size| {
+                    size.map_or(16.0, |bytes| {
+                        estimated_text_width(&crate::format_file_size(bytes, locale)) + 16.0
+                    })
+                })
+                .fold(0.0_f32, f32::max);
+            let bucketed =
+                widest_file_size_label_width(sizes.iter().copied(), locale).fold(0.0, f32::max);
+            assert!(
+                (brute - bucketed).abs() < f32::EPSILON,
+                "{locale:?}: {brute} vs {bucketed}"
+            );
+        }
+    }
+}
+
 fn estimated_text_width(text: &str) -> f32 {
     text.chars()
         .map(|character| {
@@ -10125,6 +10216,11 @@ struct PersistedVisit {
 }
 
 fn recent_visits_path() -> Option<std::path::PathBuf> {
+    // Unit tests dispatch real actions (ClearRecentHistory, Open*) and must never rewrite the
+    // developer's own history file.
+    if cfg!(test) {
+        return None;
+    }
     std::env::var_os("LOCALAPPDATA").map(|root| {
         std::path::PathBuf::from(root).join("RustGpuiExplorer\\history\\v1\\visits.json")
     })
@@ -10232,6 +10328,9 @@ pub(crate) struct RunRecord {
 }
 
 fn run_log_path() -> Option<std::path::PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
     std::env::var_os("LOCALAPPDATA")
         .map(|root| std::path::PathBuf::from(root).join("RustGpuiExplorer\\history\\v1\\runs.json"))
 }
@@ -17108,7 +17207,7 @@ mod tests {
             SearchEnginePreference::Mft,
             SearchEnginePreference::Everything,
         ] {
-            let location = LocationDescriptor::file_system(r"\\damody\gdrive\動畫");
+            let location = LocationDescriptor::file_system(r"\\fixture-host\gdrive\動畫");
             let mut state = AppViewState::with_initial_location(explorer_model::HistoryEntry::new(
                 location.clone(),
                 "動畫",
@@ -17147,7 +17246,7 @@ mod tests {
         use explorer_model::*;
         let mut targets = vec![
             LocationDescriptor::file_system(r"C:\動畫\nested\異.mp4"),
-            LocationDescriptor::file_system(r"\\damody\gdrive\動畫\nested\異.mp4"),
+            LocationDescriptor::file_system(r"\\fixture-host\gdrive\動畫\nested\異.mp4"),
         ];
         for provider in ["adb", "ftp", "sftp", "gdrive", "rust-7z:resource"] {
             targets.push(

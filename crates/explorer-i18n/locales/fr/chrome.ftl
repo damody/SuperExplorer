@@ -244,3 +244,5 @@ chrome-auto-size-column = Ajuster cette colonne
 chrome-auto-size-all-columns = Ajuster toutes les colonnes
 chrome-show-proportional-bar = Afficher la barre proportionnelle
 chrome-show-comment-blank-detail = Afficher commentaires et lignes vides
+chrome-tab-strip-vscroll = Barre de défilement verticale de la barre d’onglets
+chrome-new-bookmark-toolbar-folder = Nouveau dossier de la barre d’outils des favoris

@@ -396,7 +396,27 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     );
     run_event_driven_service();
     report(handle, SERVICE_STOP_PENDING, 0);
-    report(handle, SERVICE_STOPPED, 0);
+    if STOPPED.load(Ordering::Acquire) {
+        report(handle, SERVICE_STOPPED, 0);
+    } else {
+        // Not asked to stop: the service failed internally. A non-zero exit lets the SCM
+        // recovery actions restart it instead of leaving every client without a pipe.
+        report_failed_stop(handle);
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "publishing Windows service state requires the native SetServiceStatus API"
+)]
+// SAFETY: handle is the live value returned by SCM and status is fully initialized for the call.
+fn report_failed_stop(handle: *mut c_void) {
+    const ERROR_SERVICE_SPECIFIC_ERROR: u32 = 1066;
+    let mut status = service_status(SERVICE_STOPPED, 0);
+    status.win32_exit_code = ERROR_SERVICE_SPECIFIC_ERROR;
+    status.service_specific_exit_code = 1;
+    // SAFETY: handle came from SCM and status points to initialized storage.
+    let _ = unsafe { SetServiceStatus(handle, &raw const status) };
 }
 
 #[expect(
@@ -427,11 +447,7 @@ fn service_status(state: u32, controls: u32) -> ServiceStatus {
 }
 
 fn cache_root() -> PathBuf {
-    std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-        .join("SuperExplorer")
-        .join("MftIndex")
+    explorer_mft::mft_index_cache_root()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -5292,11 +5308,7 @@ mod tests {
             .next()
             .unwrap()
             .to_ascii_uppercase();
-        let cache = PathBuf::from(
-            std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()),
-        )
-        .join("SuperExplorer")
-        .join("MftIndex");
+        let cache = explorer_mft::mft_index_cache_root();
         let sqlite = cache.join(format!("{letter}.mft.sqlite3"));
         let journal = mft_journal::query_journal(&root).unwrap();
         let volume = mft_journal::VolumeIdentityV2 {

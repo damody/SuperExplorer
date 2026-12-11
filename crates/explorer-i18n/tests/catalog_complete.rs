@@ -145,6 +145,8 @@ fn sample_args() -> FluentArgs<'static> {
     args.set("target", "device");
     args.set("free", "1 GB");
     args.set("limit", "1 GB");
+    args.set("used", 1);
+    args.set("ext", "TXT");
     args.set("first", "a.txt");
     args.set("month", "January");
     args.set("year", 2026);

@@ -58,7 +58,8 @@ function M.resolve(dependencies)
     local inherited = dependencies.getenv("JAVA_HOME")
     if inherited and major_version(inherited, dependencies) == 11 then return inherited end
 
-    local program_files = dependencies.getenv("ProgramFiles") or [[C:\Program Files]]
+    local program_files = dependencies.getenv("ProgramW6432") or dependencies.getenv("ProgramFiles")
+        or ((dependencies.getenv("SystemDrive") or "") .. [[\Program Files]])
     local candidates = dependencies.list_directories(join(program_files, "Eclipse Adoptium"))
     table.sort(candidates, function(left, right) return left:lower() > right:lower() end)
     for _, candidate in ipairs(candidates) do

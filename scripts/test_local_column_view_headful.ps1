@@ -16,7 +16,7 @@ $profile = Join-Path $OutputDirectory "localappdata"
 New-Item -ItemType Directory -Force -Path $profile | Out-Null
 
 if (-not $Executable) {
-    $Executable = "D:\SuperExplorer\target\debug\SuperExplorer.exe"
+    $Executable = "$PSScriptRoot\..\target\debug\SuperExplorer.exe"
 }
 if (-not (Test-Path -LiteralPath $Executable)) {
     $report = [ordered]@{
@@ -80,7 +80,7 @@ function Wait-ByName([Windows.Automation.AutomationElement] $Root, [string] $Nam
 
 $start = New-Object System.Diagnostics.ProcessStartInfo
 $start.FileName = $Executable
-$start.WorkingDirectory = "D:\SuperExplorer"
+$start.WorkingDirectory = (Resolve-Path "$PSScriptRoot\..").Path
 $start.UseShellExecute = $false
 $start.Environment["EXPLORER_INITIAL_PATH"] = (Join-Path $fixture "a")
 $start.Environment["EXPLORER_LOG_DIR"] = $OutputDirectory

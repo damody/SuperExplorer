@@ -1,6 +1,6 @@
 param(
-    [string]$Executable = 'D:\SuperExplorer\target\debug\SuperExplorer.exe',
-    [string]$OutputDirectory = 'D:\SuperExplorer\build\background-new-folder'
+    [string]$Executable = "$PSScriptRoot\..\target\debug\SuperExplorer.exe",
+    [string]$OutputDirectory = "$PSScriptRoot\..\build\background-new-folder"
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,8 +25,10 @@ try {
             $element.Current.HasKeyboardFocus -and $element.Current.BoundingRectangle.Top -gt ($bounds.Top + 175)
     }
     Save-UitestScreenshot -Root $context.Root -Path (Join-Path $OutputDirectory 'rename-active.png')
-    # Typing directly must replace the selected default name, without another F2 or Ctrl+A.
-    [Windows.Forms.SendKeys]::SendWait('created-with-w-f')
+    # Entering text directly must replace the selected default name, without another F2 or
+    # Ctrl+A. Paste it: SendKeys text would be composed by an active Chinese IME.
+    Set-UitestClipboardText -Text 'created-with-w-f'
+    Send-UitestKey -Key 0x56 -Modifiers @(0x11) -DelayMilliseconds 300
     Send-UitestKey -Key 0x0D
     $created = Join-Path $fixture 'created-with-w-f'
     $deadline = [DateTime]::UtcNow.AddSeconds(10)

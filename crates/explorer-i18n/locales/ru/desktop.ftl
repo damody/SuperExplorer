@@ -380,3 +380,4 @@ desktop-repair-timeout-title = Время запуска истекло
 desktop-repair-timeout-message = SuperExplorer не ответил в течение пяти секунд.
 
 menu-open-file-location = Open file location
+file-row-deleting = Удаление

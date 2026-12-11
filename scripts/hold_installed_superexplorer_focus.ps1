@@ -66,7 +66,7 @@ function Set-SuperExplorerForeground([Diagnostics.Process]$Process) {
     }
 }
 
-$install = 'C:\Program Files\SuperExplorer'
+$install = (Join-Path $env:ProgramFiles 'SuperExplorer')
 $exe = Join-Path $install 'SuperExplorer.exe'
 $plugins = Get-ChildItem -LiteralPath (Join-Path $install 'plugins') -Filter '*.dll' -File | Sort-Object Name
 $arguments = [Collections.Generic.List[string]]::new()

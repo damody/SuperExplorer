@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [string] $OutputDirectory,
-    [string] $Executable = 'D:\SuperExplorer\target\debug\SuperExplorer.exe'
+    [string] $Executable = "$PSScriptRoot\..\target\debug\SuperExplorer.exe"
 )
 
 $ErrorActionPreference = 'Stop'
@@ -84,7 +84,7 @@ $process = $null
 try {
     if (-not (Test-Path -LiteralPath $Executable)) { throw "app executable missing: $Executable" }
     $start = [Diagnostics.ProcessStartInfo]::new($Executable)
-    $start.WorkingDirectory = 'D:\SuperExplorer'
+    $start.WorkingDirectory = (Resolve-Path "$PSScriptRoot\..").Path
     $start.UseShellExecute = $false
     $start.Environment['LOCALAPPDATA'] = $profile
     $start.Environment['EXPLORER_INITIAL_PATH'] = $fixture

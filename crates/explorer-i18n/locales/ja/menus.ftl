@@ -290,3 +290,4 @@ a11y-column-level = 列
 a11y-column-row = 項目
 a11y-column-divider = 列の幅を変更
 a11y-column-preview = 統合プレビュー
+menu-theme = テーマ

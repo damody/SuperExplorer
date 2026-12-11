@@ -4246,7 +4246,11 @@ mod tests {
         cancelled.cancellation.cancel();
         sta.submit(ExplorerCommand::ResolveAncestry {
             context: cancelled.clone(),
-            location: LocationDescriptor::file_system(r"D:\test"),
+            location: LocationDescriptor::file_system(
+                explorer_test_support::workspace_root()
+                    .display()
+                    .to_string(),
+            ),
         })
         .expect("submit cancelled ancestry");
         let failed = RequestContext::new(tab_id, Generation::new(2));
@@ -5675,11 +5679,17 @@ $ok=[Windows.Forms.Clipboard]::ContainsFileDropList() -and [Windows.Forms.Clipbo
     }
 
     #[test]
+    #[ignore = "drives the real mouse/keyboard; opt in with EXPLORER_DESKTOP_INPUT_TESTS=1 (shared 3 s budget; context menus 3 runs / 1 s)"]
     #[allow(
         clippy::too_many_lines,
         reason = "one serialized system-clipboard scenario verifies ownership across every interoperability boundary"
     )]
     fn real_ole_clipboard_copy_cut_paste_crosses_tabs_and_matches_disk() {
+        let Some(_desktop_input) = explorer_test_support::desktop_input_budget(
+            "real_ole_clipboard_copy_cut_paste_crosses_tabs_and_matches_disk",
+        ) else {
+            return;
+        };
         let _test_guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6915,15 +6925,15 @@ $ok=[Windows.Forms.Clipboard]::ContainsFileDropList() -and [Windows.Forms.Clipbo
     }
 
     #[test]
-    #[ignore = "requires the real D: volume and Windows Shell namespace providers"]
+    #[ignore = "requires a real local volume and Windows Shell namespace providers"]
     fn real_d_unicode_and_parsing_name_two_tab_state_isolation() {
         let _test_guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let fixture = tempfile::Builder::new()
             .prefix("分頁-網址列-隔離-")
-            .tempdir_in(r"D:\test\target")
-            .expect("Unicode real-folder fixture on D:");
+            .tempdir_in(explorer_test_support::real_fixture_root())
+            .expect("Unicode real-folder fixture");
         let nested = fixture.path().join("巢狀-😀").join("第二層");
         fs::create_dir_all(&nested).expect("nested Unicode path");
         fs::write(nested.join("項目.txt"), "真實資料").expect("Unicode item");
@@ -6977,7 +6987,11 @@ $ok=[Windows.Forms.Clipboard]::ContainsFileDropList() -and [Windows.Forms.Clipbo
                 .expect("first tab")
                 .history
                 .commit_navigation(HistoryEntry::new(
-                    LocationDescriptor::file_system(r"D:\test"),
+                    LocationDescriptor::file_system(
+                        explorer_test_support::workspace_root()
+                            .display()
+                            .to_string(),
+                    ),
                     "first-history-probe",
                 ));
             window

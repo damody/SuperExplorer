@@ -59,7 +59,7 @@ function Format-ProcessArgument([string] $Value) {
 $OutputDirectory = Assert-RunnerDirectory $OutputDirectory "OutputDirectory"
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 if (-not $Executable) {
-    $Executable = "D:\SuperExplorer\target\debug\SuperExplorer.exe"
+    $Executable = "$PSScriptRoot\..\target\debug\SuperExplorer.exe"
 }
 $Executable = [IO.Path]::GetFullPath($Executable)
 
@@ -520,7 +520,7 @@ function Start-ColumnApp {
     New-Item -ItemType Directory -Force -Path $profile | Out-Null
     $start = New-Object System.Diagnostics.ProcessStartInfo
     $start.FileName = $Executable
-    $start.WorkingDirectory = "D:\SuperExplorer"
+    $start.WorkingDirectory = (Resolve-Path "$PSScriptRoot\..").Path
     $start.UseShellExecute = $false
     $start.Environment["EXPLORER_INITIAL_PATH"] = $script:Fixture
     $start.Environment["EXPLORER_LOG_DIR"] = $OutputDirectory

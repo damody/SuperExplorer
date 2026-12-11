@@ -290,3 +290,4 @@ a11y-column-level = Cột
 a11y-column-row = Mục
 a11y-column-divider = Đổi độ rộng cột
 a11y-column-preview = Xem trước tích hợp
+menu-theme = Giao diện

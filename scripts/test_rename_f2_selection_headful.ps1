@@ -1,6 +1,6 @@
 param(
-    [string]$Executable = 'D:\SuperExplorer\target\debug\SuperExplorer.exe',
-    [string]$OutputDirectory = 'D:\SuperExplorer\build\rename-f2-selection'
+    [string]$Executable = "$PSScriptRoot\..\target\debug\SuperExplorer.exe",
+    [string]$OutputDirectory = "$PSScriptRoot\..\build\rename-f2-selection"
 )
 
 $ErrorActionPreference = 'Stop'

@@ -244,3 +244,5 @@ chrome-auto-size-column = 이 열 너비 자동 조정
 chrome-auto-size-all-columns = 모든 열 너비 자동 조정
 chrome-show-proportional-bar = 비율 막대 표시
 chrome-show-comment-blank-detail = 주석 및 빈 줄 세부 정보 표시
+chrome-tab-strip-vscroll = 탭 표시줄 세로 스크롤 막대
+chrome-new-bookmark-toolbar-folder = 새 책갈피 도구 모음 폴더

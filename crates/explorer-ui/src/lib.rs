@@ -22,6 +22,7 @@ pub mod bookmark_editor_window;
 pub mod bookmark_folder_delete_window;
 pub mod bookmark_folder_editor_window;
 pub mod bookmark_manager_window;
+pub mod busy;
 pub mod cache_inspector;
 pub mod chrome;
 pub mod code_lines_column;
@@ -58,6 +59,8 @@ pub mod remote_symlink_window;
 pub mod state;
 pub mod theme;
 pub mod typography;
+#[cfg(test)]
+mod ui_latency_tests;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -1289,7 +1292,6 @@ use gpui::{
     WindowOptions, div, prelude::*, px, size,
 };
 use gpui_elements::editable_text::{EditableTextState, StringStorage, TextChanged};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::{
     actions::{ActionSource, ExplorerAction, dispatch_action},
@@ -1498,6 +1500,10 @@ pub struct ExplorerRoot {
     service_qos: explorer_jobs::InteractionFirstQos,
     service_delivery: qos::UiDeliveryCounters,
     navigation_started: HashMap<explorer_model::RequestId, Instant>,
+    /// UI work still running; drives the loading bar shown after 0.5 s.
+    busy: busy::BusyTracker,
+    /// Bookmark file jobs (export, import, backup, restore) running off the UI thread.
+    bookmark_jobs: busy::BusyCounter,
     first_batch_seen: HashSet<explorer_model::RequestId>,
     shell_icons: VisibleItemIconCache,
     base_icons: BaseIconCache,
@@ -2074,8 +2080,15 @@ fn clipboard_shortcut_ignore_reason(
     if root.state.rename_editor().is_some() {
         return "inline_rename_active";
     }
-    if root.state.focused_surface() != focus::FocusSurface::FileView
+    let surface = root.state.focused_surface();
+    let paste_reaches_folder = key == "v"
+        && !matches!(
+            surface,
+            focus::FocusSurface::AddressBar | focus::FocusSurface::Search
+        );
+    if surface != focus::FocusSurface::FileView
         && matches!(key, "c" | "v" | "x")
+        && !paste_reaches_folder
     {
         return "focus_not_file_view";
     }
@@ -2128,6 +2141,32 @@ fn drag_command_label(command: &explorer_model::ExplorerCommand) -> &'static str
         },
         _ => "other",
     }
+}
+
+/// Ctrl+V pastes into the folder on screen when keyboard focus is left on a
+/// non-text surface by the gesture that switched folders (a navigation-pane
+/// click, a bookmark, a tab). The address bar and search box keep Ctrl+V for
+/// text, so they never reach this.
+fn current_folder_paste_key_action(
+    event: &gpui::KeyDownEvent,
+    surface: focus::FocusSurface,
+) -> Option<ExplorerAction> {
+    let modifiers = &event.keystroke.modifiers;
+    let paste = modifiers.control
+        && !modifiers.shift
+        && !modifiers.alt
+        && !modifiers.platform
+        && event.keystroke.key.eq_ignore_ascii_case("v");
+    let non_text_surface = matches!(
+        surface,
+        focus::FocusSurface::NavigationPane
+            | focus::FocusSurface::CommandBar
+            | focus::FocusSurface::TabStrip
+            | focus::FocusSurface::StatusBar
+            | focus::FocusSurface::PreviewPane
+            | focus::FocusSurface::WindowChrome
+    );
+    (paste && non_text_surface).then_some(ExplorerAction::Paste)
 }
 
 fn file_view_global_command_action(event: &gpui::KeyDownEvent) -> Option<ExplorerAction> {
@@ -2348,6 +2387,8 @@ impl ExplorerRoot {
             service_qos: explorer_jobs::InteractionFirstQos::default(),
             service_delivery: qos::UiDeliveryCounters::default(),
             navigation_started: HashMap::new(),
+            busy: busy::BusyTracker::default(),
+            bookmark_jobs: busy::BusyCounter::default(),
             first_batch_seen: HashSet::new(),
             shell_icons: VisibleItemIconCache::default(),
             base_icons: BaseIconCache::default(),
@@ -3313,30 +3354,42 @@ impl ExplorerRoot {
 
     fn import_bookmarks_from_path(
         &mut self,
-        path: &std::path::Path,
-        success_key: &str,
+        path: std::path::PathBuf,
+        success_key: &'static str,
         cx: &mut Context<Self>,
     ) {
-        match std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| load_bookmarks_from_text(&text))
-        {
-            Some(bookmarks) => {
-                self.state.push_bookmark_undo();
-                self.state.configure_bookmarks(bookmarks);
-                if self.notify_durable_state() {
-                    self.state
-                        .set_bookmark_notice(self.catalog().t(success_key));
-                } else {
-                    self.state
-                        .set_bookmark_notice(self.catalog().t("status-bookmark-import-invalid"));
+        // The picked file may be large or on a network volume; parse it off the UI thread.
+        let job = self.bookmark_jobs.start();
+        let loaded = cx.background_executor().spawn(async move {
+            std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| load_bookmarks_from_text(&text))
+        });
+        cx.spawn(async move |this, cx| {
+            let loaded = loaded.await;
+            drop(job);
+            let _ = this.update(cx, |this, cx| {
+                match loaded {
+                    Some(bookmarks) => {
+                        this.state.push_bookmark_undo();
+                        this.state.configure_bookmarks(bookmarks);
+                        if this.notify_durable_state() {
+                            this.state
+                                .set_bookmark_notice(this.catalog().t(success_key));
+                        } else {
+                            this.state.set_bookmark_notice(
+                                this.catalog().t("status-bookmark-import-invalid"),
+                            );
+                        }
+                    }
+                    None => this
+                        .state
+                        .set_bookmark_notice(this.catalog().t("status-bookmark-import-invalid")),
                 }
-            }
-            None => self
-                .state
-                .set_bookmark_notice(self.catalog().t("status-bookmark-import-invalid")),
-        }
-        cx.notify();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn update_bookmark_from_manager(
@@ -4419,11 +4472,23 @@ impl ExplorerRoot {
         self.apply_pending_file_row_reveal(window);
     }
 
+    /// Scrolls the draft row of an interactive New > Folder into view. The draft is drawn
+    /// after the last listed item, so in a long folder scrolled elsewhere its rename editor
+    /// would otherwise be focused but off-screen, and typing a name would look like nothing
+    /// happened.
+    fn reveal_provisional_new_folder(&mut self, window: &Window) {
+        if self.state.provisional_new_folder_entry().is_some() {
+            self.ensure_file_row_visible(self.state.visible_row_count(), window);
+        }
+    }
+
     fn apply_pending_file_row_reveal(&mut self, window: &Window) {
         let Some(row_index) = self.pending_file_row_reveal else {
             return;
         };
-        let item_count = self.state.visible_row_count();
+        // The new-folder draft is rendered as one extra row after the listing.
+        let item_count = self.state.visible_row_count()
+            + usize::from(self.state.provisional_new_folder_entry().is_some());
         if item_count == 0 {
             return;
         }
@@ -4819,6 +4884,8 @@ impl ExplorerRoot {
             service_qos: explorer_jobs::InteractionFirstQos::default(),
             service_delivery: qos::UiDeliveryCounters::default(),
             navigation_started: HashMap::new(),
+            busy: busy::BusyTracker::default(),
+            bookmark_jobs: busy::BusyCounter::default(),
             first_batch_seen: HashSet::new(),
             shell_icons: VisibleItemIconCache::default(),
             base_icons: BaseIconCache::default(),
@@ -4949,6 +5016,8 @@ impl ExplorerRoot {
             service_qos: explorer_jobs::InteractionFirstQos::default(),
             service_delivery: qos::UiDeliveryCounters::default(),
             navigation_started: HashMap::new(),
+            busy: busy::BusyTracker::default(),
+            bookmark_jobs: busy::BusyCounter::default(),
             first_batch_seen: HashSet::new(),
             shell_icons: VisibleItemIconCache::default(),
             base_icons: BaseIconCache::default(),
@@ -5366,14 +5435,67 @@ impl ExplorerRoot {
     }
 
     fn acquire_pointer_capture(&self, window: &Window) -> Option<Box<dyn PointerCaptureSession>> {
+        // Without a factory there is nothing to capture; skip the native handle query.
+        let factory = self.pointer_capture_factory.as_ref()?;
         let hwnd = pointer_capture::window_handle_value(window)?;
-        self.pointer_capture_factory.as_ref()?(hwnd)
+        factory(hwnd)
     }
 
     #[allow(
         clippy::too_many_lines,
         reason = "the pump keeps one ordered async service-event lifecycle and its cancellation points auditable"
     )]
+    /// Mirrors background work that is not a service request into the busy tracker. Returns
+    /// true when the loading bar appeared or disappeared.
+    fn sync_busy_indicator(&mut self, now: Instant) -> bool {
+        let login = |login: &Option<SftpAddressLoginState>| {
+            login
+                .as_ref()
+                .is_some_and(|login| login.active_request.is_some())
+        };
+        let tasks = [
+            (busy::BusyTask::SftpLogin, login(&self.sftp_address_login)),
+            (busy::BusyTask::FtpLogin, login(&self.ftp_address_login)),
+            (
+                busy::BusyTask::GdriveLogin,
+                login(&self.gdrive_address_login),
+            ),
+            (
+                busy::BusyTask::RemoteProperties,
+                self.remote_runtime
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.active_metadata.is_some()),
+            ),
+            (
+                busy::BusyTask::RemoteSymlink,
+                self.remote_runtime
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.active_symlink.is_some()),
+            ),
+            (busy::BusyTask::Bookmarks, self.bookmark_jobs.is_active()),
+            (
+                busy::BusyTask::PreviewContent,
+                self.preview_content.is_loading(),
+            ),
+            (
+                busy::BusyTask::PreviewHandler,
+                matches!(
+                    self.preview_coordinator.lifecycle(),
+                    explorer_model::PreviewLifecycle::Loading { .. }
+                ),
+            ),
+        ];
+        for (task, running) in tasks {
+            self.busy.set_task(task, running, now);
+        }
+        self.busy.needs_repaint(now)
+    }
+
+    /// The loading bar to draw now, if any UI work has run longer than 0.5 s.
+    pub fn busy_indicator(&self) -> Option<busy::BusyIndicator> {
+        self.busy.indicator(Instant::now())
+    }
+
     pub fn start_service_pump(&mut self, window_handle: AnyWindowHandle, cx: &mut Context<Self>) {
         let Some(service) = self.service.clone() else {
             return;
@@ -5405,7 +5527,9 @@ impl ExplorerRoot {
                         this.state.operation_notice_needs_repaint(Instant::now());
                     let paste_notice_changed = this.state.expire_paste_notice(Instant::now());
                     let apk_notice_changed = this.state.apk_notice_needs_repaint(Instant::now());
-                    if extension_changed
+                    let busy_changed = this.sync_busy_indicator(Instant::now());
+                    if busy_changed
+                        || extension_changed
                         || intercepted_tabs_changed
                         || sftp_login_changed
                         || ftp_login_changed
@@ -5710,6 +5834,7 @@ impl ExplorerRoot {
                                 &event,
                                 explorer_model::ExplorerEvent::OperationFinished { .. }
                             );
+                            this.busy.observe_event(&event);
                             let outcome = this.state.apply_service_event(event);
                             this.restore_menu_input_if_closed();
                             if let Some(row_index) = this.state.take_leave_selection_reveal() {
@@ -7510,6 +7635,11 @@ impl ExplorerRoot {
             self.navigation_started
                 .insert(context.request_id, Instant::now());
         }
+        self.busy.begin_command(&command, Instant::now());
+        if let Some(request_id) = cancel_request_id {
+            // The user stopped it; the loading bar must not wait for the service to confirm.
+            self.busy.end_request(request_id);
+        }
         if matches!(
             command,
             explorer_model::ExplorerCommand::ShowContextMenu { .. }
@@ -7517,6 +7647,9 @@ impl ExplorerRoot {
             tracing::info!("Context menu submitted to Shell STA");
         }
         if let Err(error) = service.submit(command) {
+            if let Some(context) = &context {
+                self.busy.end_request(context.request_id);
+            }
             if matches!(error, ExplorerServiceError::Overloaded) {
                 self.service_qos.observations_mut().record_overload();
                 tracing::debug!(
@@ -8426,12 +8559,8 @@ impl ExplorerRoot {
             ExplorerAction::ToggleTransferPanel | ExplorerAction::CloseTransferPanel
         ) && let Some(observer) = self.transfer_window_observer.clone()
         {
-            let owner_hwnd = HasWindowHandle::window_handle(window)
-                .ok()
-                .and_then(|handle| match handle.as_raw() {
-                    RawWindowHandle::Win32(handle) => u64::try_from(handle.hwnd.get()).ok(),
-                    _ => None,
-                })
+            let owner_hwnd = pointer_capture::window_handle_value(window)
+                .and_then(|hwnd| u64::try_from(hwnd).ok())
                 .unwrap_or_default();
             let _ = observer(
                 transfer_center_window::TransferWindowRequestV1 {
@@ -8739,13 +8868,22 @@ impl ExplorerRoot {
                 .or_else(|| std::env::var_os("USERPROFILE").map(std::path::PathBuf::from))
                 .unwrap_or_else(|| std::path::PathBuf::from("."));
             let receiver = cx.prompt_for_new_path(&dir, Some("bookmarks.html"));
+            let jobs = self.bookmark_jobs.clone();
             cx.spawn(async move |this, cx| {
                 let picked = receiver.await.ok().and_then(Result::ok).flatten();
                 let Some(path) = picked else {
                     return;
                 };
+                // Counted only after the dialog: picking a path is the user's own wait.
+                let job = jobs.start();
+                // The chosen file may be on a slow or network volume; never write on the UI thread.
+                let written = cx
+                    .background_executor()
+                    .spawn(async move { std::fs::write(&path, &html) })
+                    .await;
+                drop(job);
                 let _ = this.update(cx, |this, cx| {
-                    match std::fs::write(&path, &html) {
+                    match written {
                         Ok(()) => this
                             .state
                             .set_bookmark_notice(this.catalog().t("status-bookmark-html-exported")),
@@ -8774,59 +8912,99 @@ impl ExplorerRoot {
                     return;
                 };
                 let _ = this.update(cx, |this, cx| {
-                    this.import_bookmarks_from_path(&path, "status-bookmark-html-imported", cx);
+                    this.import_bookmarks_from_path(path, "status-bookmark-html-imported", cx);
                 });
             })
             .detach();
         }
         if action == ExplorerAction::BackupBookmarksToDisk {
-            match save_bookmark_history(self.state.bookmarks()) {
-                Ok(()) => self
-                    .state
-                    .set_bookmark_notice(self.catalog().t("status-bookmark-backup-saved")),
-                Err(error) => self.state.set_bookmark_notice({
-                    let mut args = explorer_i18n::FluentArgs::new();
-                    args.set("error", error);
-                    self.catalog()
-                        .t_args("status-bookmark-backup-failed", &args)
-                }),
-            }
-            cx.notify();
+            // Serialize and write the snapshot on the background executor; the UI thread only
+            // receives the outcome notice.
+            let bookmarks = self.state.bookmarks().clone();
+            let job = self.bookmark_jobs.start();
+            let saved = cx
+                .background_executor()
+                .spawn(async move { save_bookmark_history(&bookmarks) });
+            cx.spawn(async move |this, cx| {
+                let saved = saved.await;
+                drop(job);
+                let _ = this.update(cx, |this, cx| {
+                    match saved {
+                        Ok(()) => this
+                            .state
+                            .set_bookmark_notice(this.catalog().t("status-bookmark-backup-saved")),
+                        Err(error) => this.state.set_bookmark_notice({
+                            let mut args = explorer_i18n::FluentArgs::new();
+                            args.set("error", error);
+                            this.catalog()
+                                .t_args("status-bookmark-backup-failed", &args)
+                        }),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         if let ExplorerAction::RestoreBookmarksBackup { path } = &action {
-            match std::fs::read_to_string(path)
-                .ok()
-                .and_then(|text| load_bookmarks_from_text(&text))
-            {
-                Some(bookmarks) => {
-                    self.state.push_bookmark_undo();
-                    self.state.configure_bookmarks(bookmarks);
-                    if self.notify_durable_state() {
-                        self.state.set_bookmark_notice(
-                            self.catalog().t("status-bookmark-backup-restored"),
-                        );
+            // Read and parse the backup off the UI thread; only the parsed tree is applied here.
+            let path = path.clone();
+            let job = self.bookmark_jobs.start();
+            let loaded = cx.background_executor().spawn(async move {
+                std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|text| load_bookmarks_from_text(&text))
+            });
+            cx.spawn(async move |this, cx| {
+                let loaded = loaded.await;
+                drop(job);
+                let _ = this.update(cx, |this, cx| {
+                    match loaded {
+                        Some(bookmarks) => {
+                            this.state.push_bookmark_undo();
+                            this.state.configure_bookmarks(bookmarks);
+                            if this.notify_durable_state() {
+                                this.state.set_bookmark_notice(
+                                    this.catalog().t("status-bookmark-backup-restored"),
+                                );
+                            }
+                        }
+                        None => this.state.set_bookmark_notice(
+                            this.catalog().t("status-bookmark-import-invalid"),
+                        ),
                     }
-                }
-                None => self
-                    .state
-                    .set_bookmark_notice(self.catalog().t("status-bookmark-import-invalid")),
-            }
-            cx.notify();
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         if action == ExplorerAction::ImportBookmarksFromBrowsers {
-            let imported = import_bookmarks_from_installed_browsers();
-            if let Some(bookmarks) = imported {
-                self.state.push_bookmark_undo();
-                self.state.configure_bookmarks(bookmarks);
-                if self.notify_durable_state() {
-                    self.state
-                        .set_bookmark_notice(self.catalog().t("status-bookmark-browser-imported"));
-                }
-            } else {
-                self.state
-                    .set_bookmark_notice(self.catalog().t("status-bookmark-import-invalid"));
-            }
-            cx.notify();
+            // Browser bookmark stores are often megabytes of JSON (measured ~400 ms on the UI
+            // thread); read and parse them on the background executor.
+            let job = self.bookmark_jobs.start();
+            let imported = cx
+                .background_executor()
+                .spawn(async { import_bookmarks_from_installed_browsers() });
+            cx.spawn(async move |this, cx| {
+                let imported = imported.await;
+                drop(job);
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(bookmarks) = imported {
+                        this.state.push_bookmark_undo();
+                        this.state.configure_bookmarks(bookmarks);
+                        if this.notify_durable_state() {
+                            this.state.set_bookmark_notice(
+                                this.catalog().t("status-bookmark-browser-imported"),
+                            );
+                        }
+                    } else {
+                        this.state.set_bookmark_notice(
+                            this.catalog().t("status-bookmark-import-invalid"),
+                        );
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         if action == ExplorerAction::BackupBookmarksToClipboard {
             match serde_json::to_string_pretty(self.state.bookmarks()) {
@@ -8857,7 +9035,7 @@ impl ExplorerRoot {
                     return;
                 };
                 let _ = this.update(cx, |this, cx| {
-                    this.import_bookmarks_from_path(&path, "status-bookmark-imported", cx);
+                    this.import_bookmarks_from_path(path, "status-bookmark-imported", cx);
                 });
             })
             .detach();
@@ -9974,6 +10152,7 @@ impl ExplorerRoot {
                         input.read(cx).focus_handle(cx).focus(window, cx);
                     });
                 }
+                self.reveal_provisional_new_folder(window);
             }
         }
         if action == ExplorerAction::CreateRemoteSymlink {
@@ -10004,6 +10183,7 @@ impl ExplorerRoot {
                             input.read(cx).focus_handle(cx).focus(window, cx);
                         });
                     }
+                    self.reveal_provisional_new_folder(window);
                 }
             } else {
                 self.execute_file_operation(request);
@@ -11766,6 +11946,10 @@ impl Render for ExplorerRoot {
             )
             .with_breadcrumb_menu_focus(self.breadcrumb_menu_focus.clone())
             .with_command_menu_focus(self.command_menu_focus.clone())
+            .with_busy_indicator(
+                self.busy_indicator()
+                    .map(|indicator| self.catalog().t(indicator.kind.message_id())),
+            )
             .with_preview_thumbnail(self.preview_texture.clone(), self.preview_thumbnail_failed)
             .with_column_preview_content(self.preview_content.content())
             .with_column_handler_phase(column_view::column_handler_phase(
@@ -12014,6 +12198,14 @@ impl Render for ExplorerRoot {
                         .or_else(|| this.command_more_key_action(event))
                         .or_else(|| this.navigation_tree_key_action(event))
                         .or_else(|| this.file_view_key_action(event, window))
+                        .or_else(|| {
+                            (this.state.rename_editor().is_none()
+                                && this.state.bookmark_editor().is_none())
+                            .then(|| {
+                                current_folder_paste_key_action(event, this.state.focused_surface())
+                            })
+                            .flatten()
+                        })
                 }) {
                     shortcut.note(action.name());
                     cx.stop_propagation();
@@ -14182,14 +14374,16 @@ mod tests {
         };
         settings.icon_size = 512;
 
+        // The Shell texture budget is the per-item icon budget plus the shared base-icon budget.
+        let base = settings.cache_budgets.base_icon_memory_mb;
         assert_eq!(super::icon_prime_cap(&settings, 192), 4);
-        settings.icon_cache_memory_mb = 64;
+        settings.cache_budgets.icon_memory_mb = 64 - base;
         assert_eq!(super::icon_prime_cap(&settings, 192), 8);
-        settings.icon_cache_memory_mb = 1_024;
+        settings.cache_budgets.icon_memory_mb = 1_024 - base;
         assert_eq!(super::icon_prime_cap(&settings, 192), 16);
 
-        settings.icon_cache_memory_mb = 128;
-        settings.thumbnail_cache_memory_mb = 256;
+        settings.cache_budgets.icon_memory_mb = 128 - base;
+        settings.cache_budgets.thumbnail_memory_mb = 256;
         let budget = super::shell_texture_cache_byte_budget(&settings);
         assert_eq!(budget, 128 * 1024 * 1024);
         assert_eq!(
@@ -14705,6 +14899,9 @@ mod tests {
             ),
             root.icon_epochs.association(),
         );
+        // Presentation keys carry the live overlay epoch, exactly as submit_file_icon_loads does.
+        let mut presentation = presentation;
+        presentation.overlay_generation = root.icon_epochs.overlay();
         let key = explorer_model::ThumbnailRequestKey {
             item_id: entry.id.clone(),
             physical_size: 108,
@@ -15406,6 +15603,44 @@ mod tests {
         assert!(super::column_cursor_key_action("space", true, true).is_none());
         assert!(super::column_cursor_key_action("enter", false, false).is_none());
         assert!(super::column_cursor_key_action("a", false, true).is_none());
+    }
+
+    #[test]
+    fn ctrl_v_after_switching_folders_pastes_without_clicking_the_file_list() {
+        use super::{current_folder_paste_key_action, focus::FocusSurface};
+        let ctrl_v = key_event("v", true, false, false);
+        for surface in [
+            FocusSurface::NavigationPane,
+            FocusSurface::CommandBar,
+            FocusSurface::TabStrip,
+            FocusSurface::StatusBar,
+            FocusSurface::PreviewPane,
+            FocusSurface::WindowChrome,
+        ] {
+            assert_eq!(
+                current_folder_paste_key_action(&ctrl_v, surface),
+                Some(ExplorerAction::Paste),
+                "{surface:?}"
+            );
+        }
+        for text_surface in [FocusSurface::AddressBar, FocusSurface::Search] {
+            assert_eq!(
+                current_folder_paste_key_action(&ctrl_v, text_surface),
+                None,
+                "{text_surface:?} keeps Ctrl+V for text"
+            );
+        }
+        for other in [
+            key_event("v", false, false, false),
+            key_event("v", true, false, true),
+            key_event("v", true, true, false),
+            key_event("c", true, false, false),
+        ] {
+            assert_eq!(
+                current_folder_paste_key_action(&other, FocusSurface::NavigationPane),
+                None
+            );
+        }
     }
 
     #[test]
@@ -17125,14 +17360,10 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(icon_commands.len(), 64);
-        assert!(icon_commands.iter().all(|key| key.item_id.is_some()));
-        assert!(icon_commands.iter().enumerate().all(|(index, key)| {
-            key.location
-                == explorer_model::LocationDescriptor::file_system(format!(
-                    r"C:\fixture\{index}.txt"
-                ))
-        }));
+        // Plain same-extension rows have no per-item artwork or overlay, so the whole folder
+        // shares one item-less base type-icon extraction, and the repeated pass is deduplicated.
+        assert_eq!(icon_commands.len(), 1);
+        assert!(icon_commands[0].item_id.is_none());
     }
 
     #[test]

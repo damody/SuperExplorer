@@ -25,6 +25,7 @@ embed-resource.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+explorer-test-support = { path = "../explorer-test-support" }
 
 [[bin]]
 name = "explorer-extension-broker"

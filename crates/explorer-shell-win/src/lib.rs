@@ -24,6 +24,7 @@ pub use clipboard::{
     read_native_file_clipboard_with_token,
 };
 mod context_menu;
+mod context_menu_cache;
 mod directory_indexer;
 mod drag_drop;
 mod everything;
@@ -65,7 +66,8 @@ pub use context_menu::{
     ContextMenuQuerySnapshot, ContextMenuResourceSnapshot, OwnedPopupActivation,
     OwnedPopupMenuEntry, OwnedPopupMenuItem, PersistentPopupEvent, PersistentPopupPublisher,
     execute_in_worker as execute_context_menu_in_worker, owned_popup_command_policies,
-    persistent_popup_session, query_in_worker as query_context_menu_in_worker,
+    persistent_popup_session, prewarm_context_menu_handlers,
+    query_in_worker as query_context_menu_in_worker,
     query_in_worker_with_profile as query_context_menu_in_worker_with_profile,
     query_snapshot_in_worker_with_profile as query_context_menu_snapshot_in_worker_with_profile,
     show_owned_popup_menu, show_owned_popup_menu_with_persistence,

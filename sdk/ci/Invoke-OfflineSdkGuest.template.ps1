@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$RepositoryRoot,[Parameter(Mandatory)][string]$AttestationPath)
 $ErrorActionPreference='Stop'; $guest='SuperExplorerSdkOffline-'+[guid]::NewGuid().ToString('N'); $vhd=Join-Path ([IO.Path]::GetTempPath()) "$guest.vhdx"
-$config=Import-PowerShellDataFile 'C:\ProgramData\SuperExplorerCI\config.psd1'; $BundleRoot=Join-Path $RepositoryRoot 'sdk'; $BaseVhdx=$config.BaseVhdx; $GuestCredential=Import-Clixml $config.CredentialPath; $nonce=[guid]::NewGuid().ToString('N'); $session=$null; $errors=@()
+$config=Import-PowerShellDataFile (Join-Path $env:ProgramData 'SuperExplorerCI\config.psd1'); $BundleRoot=Join-Path $RepositoryRoot 'sdk'; $BaseVhdx=$config.BaseVhdx; $GuestCredential=Import-Clixml $config.CredentialPath; $nonce=[guid]::NewGuid().ToString('N'); $session=$null; $errors=@()
 try {
     if (-not (Get-Command New-VHD -ErrorAction SilentlyContinue)) { throw 'Hyper-V is required.' }
     $baseHash=(Get-FileHash (Resolve-Path $BaseVhdx).Path -Algorithm SHA256).Hash.ToLower()

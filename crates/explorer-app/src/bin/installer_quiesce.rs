@@ -34,6 +34,16 @@ use windows::{
 
 const TARGET_FILE_NAME: &str = "SuperExplorer.exe";
 
+/// Disposable helpers that keep their installed images open. They normally exit with
+/// SuperExplorer, but a helper orphaned by a hung session (a deadlocked context-menu worker, or
+/// the broker that owns it) otherwise keeps `explorer-extension-broker.exe` locked and the
+/// install fails with a sharing violation. The MFT Service is stopped separately through the SCM.
+const HELPER_FILE_NAMES: [&str; 3] = [
+    "explorer-extension-broker.exe",
+    "explorer-extension-worker.exe",
+    "superexplorer-mft-helper.exe",
+];
+
 fn main() {
     match run(env::args_os().skip(1).collect()) {
         Ok(message) => {
@@ -95,8 +105,24 @@ fn run(args: Vec<std::ffi::OsString>) -> Result<String, String> {
             target.display()
         ));
     }
+    // Helpers get no graceful window: SuperExplorer is already gone, so anything left is
+    // orphaned. Only images inside this install directory are touched.
+    let mut helpers = 0;
+    for name in HELPER_FILE_NAMES {
+        let helper = normalize_path(&install_directory.join(name))?;
+        for process_id in matching_process_ids(&helper)? {
+            terminate_process(process_id)?;
+            helpers += 1;
+        }
+        if !wait_until_absent(&helper, force)? {
+            return Err(format!(
+                "orphaned SuperExplorer helper remained after force termination: {}",
+                helper.display()
+            ));
+        }
+    }
     Ok(format!(
-        "SuperExplorer quiescence verified: target={} initial={}",
+        "SuperExplorer quiescence verified: target={} initial={} helpers={helpers}",
         target.display(),
         initial.len()
     ))
@@ -163,10 +189,14 @@ fn matching_process_ids(target: &Path) -> Result<Vec<u32>, String> {
         Process32FirstW(snapshot.0, &mut entry)
             .map_err(|error| format!("Process32FirstW failed: {error}"))?;
     }
+    let file_name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let mut matches = Vec::new();
     loop {
         let name = string_from_utf16_nul(&entry.szExeFile);
-        if name.eq_ignore_ascii_case(TARGET_FILE_NAME)
+        if name.eq_ignore_ascii_case(&file_name)
             && let Some(image) = process_image_path(entry.th32ProcessID)
             && paths_equal(&image, target)
         {
@@ -339,6 +369,57 @@ mod tests {
             let _ = outside.wait();
         }
         assert!(target_exited);
+        assert!(outside_alive);
+    }
+
+    #[test]
+    fn quiesce_terminates_orphaned_helpers_only_inside_the_install_directory() {
+        // Regression: a broker and worker left by a hung context menu kept
+        // explorer-extension-broker.exe locked, so the install failed with os error 32.
+        let fixture = tempfile::tempdir().expect("fixture");
+        let target_root = fixture.path().join("installed");
+        let outside_root = fixture.path().join("outside");
+        fs::create_dir_all(&target_root).expect("target root");
+        fs::create_dir_all(&outside_root).expect("outside root");
+        let cmd =
+            PathBuf::from(env::var("SystemRoot").expect("SystemRoot")).join("System32/cmd.exe");
+        let start = |exe: &Path| {
+            Command::new(exe)
+                .args(["/d", "/c", "ping.exe -t 127.0.0.1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("start helper")
+        };
+        let mut inside = Vec::new();
+        for name in HELPER_FILE_NAMES {
+            let exe = target_root.join(name);
+            fs::copy(&cmd, &exe).expect("copy helper");
+            inside.push(start(&exe));
+        }
+        let outside_exe = outside_root.join(HELPER_FILE_NAMES[0]);
+        fs::copy(&cmd, &outside_exe).expect("copy outside helper");
+        let mut outside = start(&outside_exe);
+        thread::sleep(Duration::from_millis(400));
+        let message = run(vec![
+            "--install-directory".into(),
+            target_root.into(),
+            "--graceful-ms".into(),
+            "0".into(),
+            "--force-ms".into(),
+            "2000".into(),
+        ])
+        .expect("helper quiesce");
+        let outside_alive = outside.try_wait().expect("poll outside").is_none();
+        if outside_alive {
+            let _ = outside.kill();
+            let _ = outside.wait();
+        }
+        for mut helper in inside {
+            assert!(helper.wait().expect("wait helper").code().is_some());
+        }
+        assert!(message.contains("helpers=3"), "{message}");
         assert!(outside_alive);
     }
 }

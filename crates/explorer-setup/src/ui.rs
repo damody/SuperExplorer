@@ -341,8 +341,7 @@ unsafe fn create_children(hwnd: HWND) -> Result<()> {
         font,
         font_title,
         header_brush,
-        install_dir: default_install_dir()
-            .unwrap_or_else(|_| PathBuf::from(r"C:\Program Files\SuperExplorer")),
+        install_dir: default_install_dir().unwrap_or_default(),
         version: payload_version(),
         error: String::new(),
         working: false,

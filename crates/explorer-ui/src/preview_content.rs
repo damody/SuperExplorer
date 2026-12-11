@@ -266,6 +266,11 @@ impl PreviewContentController {
         self.content.clone()
     }
 
+    /// Whether a preview is still being read, without cloning its content.
+    pub(crate) fn is_loading(&self) -> bool {
+        matches!(self.content, Some(PreviewContent::Loading))
+    }
+
     pub(crate) fn synchronize(&mut self, entry: Option<&FileEntry>, epoch: &str) {
         let desired = entry.filter(|entry| {
             !entry.is_container

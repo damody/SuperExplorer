@@ -380,3 +380,4 @@ desktop-repair-timeout-title = 시작 시간 초과
 desktop-repair-timeout-message = SuperExplorer가 5초 안에 응답하지 않았습니다.
 
 menu-open-file-location = Open file location
+file-row-deleting = 삭제 중

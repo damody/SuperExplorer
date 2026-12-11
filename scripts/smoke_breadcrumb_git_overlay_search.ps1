@@ -72,7 +72,7 @@ try {
     if (-not ($audit.tortoise_status_availability.normal -and $audit.tortoise_status_availability.modified)) {
         throw 'TortoiseGit normal and modified handlers must both occupy active Windows overlay slots'
     }
-    if (-not (Test-Path -LiteralPath 'C:\Program Files\TortoiseGit\bin\TortoiseGitProc.exe' -PathType Leaf)) {
+    if (-not (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'TortoiseGit\bin\TortoiseGitProc.exe') -PathType Leaf)) {
         throw 'TortoiseGit is not installed'
     }
 

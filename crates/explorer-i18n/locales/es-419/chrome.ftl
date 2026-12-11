@@ -244,3 +244,5 @@ chrome-auto-size-column = Ajustar esta columna
 chrome-auto-size-all-columns = Ajustar todas las columnas
 chrome-show-proportional-bar = Mostrar barra proporcional
 chrome-show-comment-blank-detail = Mostrar comentarios y líneas en blanco
+chrome-tab-strip-vscroll = Barra de desplazamiento vertical de la barra de pestañas
+chrome-new-bookmark-toolbar-folder = Nueva carpeta de la barra de marcadores

@@ -2,7 +2,7 @@ param(
     [Parameter(Mandatory)][string]$ParentPath,
     [Parameter(Mandatory)][string]$ChildName,
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [string]$Executable = 'D:\SuperExplorer\target\debug\SuperExplorer.exe',
+    [string]$Executable = "$PSScriptRoot\..\target\debug\SuperExplorer.exe",
     [ValidateSet('DoubleClick','Enter')][string]$OpenMethod = 'DoubleClick'
 )
 

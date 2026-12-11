@@ -2,9 +2,10 @@
 setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
 
-set "WORKSPACE=D:\test"
-set "LUA_EXE=D:\test\build\tools\lua\lua.exe"
-set "REPORT_SCRIPT=D:\test\scripts\utit_report.lua"
+rem Resolve everything from this script's folder so any checkout location works.
+set "WORKSPACE=%~dp0."
+set "LUA_EXE=%~dp0build\tools\lua\lua.exe"
+set "REPORT_SCRIPT=%~dp0scripts\utit_report.lua"
 
 if not exist "%LUA_EXE%" (
     echo [UTIT] Lua executable not found: %LUA_EXE%

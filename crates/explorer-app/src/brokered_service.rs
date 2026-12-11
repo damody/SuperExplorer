@@ -542,8 +542,18 @@ impl BrokeredExplorerService {
         let active_context_menus = Arc::new(Mutex::new(Vec::with_capacity(2)));
         let context_active = Arc::clone(&active_context_menus);
         let context_events = sender.clone();
-        let context_broker = broker.independent_lane();
+        let context_broker = broker.independent_context_menu_lane();
         let context_worker_broker = context_broker.clone();
+        // Start the context-menu broker and its prewarmed spare worker now, off the UI thread,
+        // so the first right-click does not pay process start-up plus cold handler loading.
+        let warm_broker = context_broker.clone();
+        let _ = std::thread::Builder::new()
+            .name("context-menu-broker-warmup".to_owned())
+            .spawn(move || {
+                if let Err(error) = warm_broker.verify() {
+                    tracing::debug!(?error, "context menu broker warm-up skipped");
+                }
+            });
         std::thread::spawn(move || {
             while let Ok((context, request)) = context_menu_receiver.recv() {
                 let mut outcome = if context.cancellation.is_cancelled() {
