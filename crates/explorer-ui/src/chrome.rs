@@ -1342,6 +1342,13 @@ impl RenderOnce for ExplorerWindow {
                 self.on_action.clone(),
             ))
             .when_some(self.state.paste_notice(), |element, (message, failed)| {
+                let glyph = if failed {
+                    "⚠"
+                } else if self.state.paste_in_progress() {
+                    "⏳"
+                } else {
+                    "✓"
+                };
                 element.child(
                     div()
                         .id("clipboard-paste-notice")
@@ -1354,7 +1361,7 @@ impl RenderOnce for ExplorerWindow {
                         .border_color(self.tokens.theme.colors.divider.to_gpui())
                         .bg(self.tokens.theme.colors.subtle_surface.to_gpui())
                         .text_color(self.tokens.theme.colors.text_primary.to_gpui())
-                        .child(format!("{} {}", if failed { "⚠" } else { "✓" }, message)),
+                        .child(format!("{glyph} {message}")),
                 )
             })
             .when_some(self.state.bookmark_context_menu(), |element, menu| {

@@ -10272,7 +10272,16 @@ impl ExplorerRoot {
                     || "unknown".to_owned(),
                     |entry| location_kind(&entry.location),
                 );
-            if let Some(command) = self
+            if self.state.paste_would_duplicate() {
+                // The previous Ctrl+V into this folder is still reading the clipboard or copying,
+                // or finished a moment ago; a second request would duplicate every file.
+                interaction_log::record_ui_interaction(
+                    "clipboard_paste",
+                    &format!(
+                        "result=ignored reason=paste_in_progress writable={writable} clipboard={clipboard} destination={destination}"
+                    ),
+                );
+            } else if let Some(command) = self
                 .state
                 .begin_paste_request(explorer_model::ConflictDecision::Prompt)
             {

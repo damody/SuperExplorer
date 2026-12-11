@@ -265,7 +265,8 @@ status-bookmark-nothing-to-undo = Nothing to undo.
 status-bookmark-nothing-to-redo = Nothing to redo.
 status-rename-f2-hint = F2：切换全选／只选文件名（不含扩展名）
 
-status-paste-started = 开始复制文件
+status-paste-started = 粘贴中…
+status-paste-finished = 粘贴完成
 status-paste-failed = 粘贴失败
 status-paste-partial = 部分文件粘贴失败，完整原因请查看 console。
 status-paste-cancelled = 已取消粘贴文件

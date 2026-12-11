@@ -1376,7 +1376,8 @@ fn declared_action_names() -> BTreeSet<String> {
     let start = source
         .find("pub fn name(&self) -> &'static str {")
         .expect("ExplorerAction::name exists");
-    let body = &source[start..];
+    // Windows checkouts convert line endings to CRLF.
+    let body = source[start..].replace("\r\n", "\n");
     let end = body
         .find("\n    }\n}")
         .expect("end of ExplorerAction::name");

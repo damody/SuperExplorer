@@ -1047,6 +1047,10 @@ struct PendingColumnPress {
     activate_on_release: bool,
 }
 
+/// A second Ctrl+V into the same folder this soon after the previous paste started or finished
+/// is a repeated keystroke (or key auto-repeat), so it does not paste another copy.
+pub(crate) const PASTE_REPEAT_GUARD: Duration = Duration::from_millis(1_000);
+
 #[derive(Clone, Debug)]
 #[allow(
     clippy::struct_excessive_bools,
@@ -1072,7 +1076,11 @@ pub struct AppViewState {
     operation_center: OperationCenterState,
     operation_terminal_notice: Option<(explorer_common::RequestId, Instant)>,
     paste_notice: Option<(String, bool, Instant)>,
-    paste_requests: HashSet<explorer_common::RequestId>,
+    /// In-flight paste requests and the folder each one pastes into.
+    paste_requests: HashMap<explorer_common::RequestId, LocationDescriptor>,
+    /// Folder of the most recent paste and when it last started or finished. Ctrl+V into the
+    /// same folder within [`PASTE_REPEAT_GUARD`] is a repeated keystroke, not a new paste.
+    last_paste: Option<(LocationDescriptor, Instant)>,
     executable_drop_requests: HashSet<explorer_common::RequestId>,
     apk_install_notices: VecDeque<ApkInstallNotice>,
     cancelling_operations: HashSet<explorer_common::RequestId>,
@@ -1701,7 +1709,8 @@ impl AppViewState {
             operation_center: OperationCenterState::default(),
             operation_terminal_notice: None,
             paste_notice: None,
-            paste_requests: HashSet::new(),
+            paste_requests: HashMap::new(),
+            last_paste: None,
             executable_drop_requests: HashSet::new(),
             apk_install_notices: VecDeque::with_capacity(APK_INSTALL_NOTICE_CAPACITY),
             cancelling_operations: HashSet::new(),
@@ -2962,18 +2971,65 @@ impl AppViewState {
     }
 
     pub(crate) fn paste_notice(&self) -> Option<(&str, bool)> {
+        let in_progress = self.paste_in_progress();
         self.paste_notice
             .as_ref()
             .and_then(|(message, failed, until)| {
-                (until.elapsed() < Duration::from_secs(12)).then_some((message.as_str(), *failed))
+                (in_progress || until.elapsed() < Duration::from_secs(12))
+                    .then_some((message.as_str(), *failed))
             })
     }
 
-    pub(crate) fn expire_paste_notice(&mut self, now: Instant) -> bool {
-        if self
-            .paste_notice
+    /// True while a paste the user started has not reached its terminal event. The paste notice
+    /// then reads as a busy indicator and never expires.
+    pub(crate) fn paste_in_progress(&self) -> bool {
+        self.paste_requests
+            .keys()
+            .any(|request_id| self.paste_request_pending(*request_id))
+    }
+
+    fn paste_request_pending(&self, request_id: explorer_common::RequestId) -> bool {
+        self.operation_center
+            .get(request_id)
+            .is_some_and(|record| !record.phase.is_terminal())
+    }
+
+    /// Whether a paste into `destination` is still being processed, or started or finished less
+    /// than [`PASTE_REPEAT_GUARD`] ago, so another Ctrl+V for the same folder would only create
+    /// a duplicate copy.
+    pub(crate) fn paste_pending_for(&self, destination: &LocationDescriptor) -> bool {
+        let repeated_keystroke = self
+            .last_paste
             .as_ref()
-            .is_some_and(|(_, _, at)| now.saturating_duration_since(*at) >= Duration::from_secs(12))
+            .is_some_and(|(folder, at)| folder == destination && at.elapsed() < PASTE_REPEAT_GUARD);
+        repeated_keystroke
+            || self.paste_requests.iter().any(|(request_id, pending)| {
+                pending == destination && self.paste_request_pending(*request_id)
+            })
+    }
+
+    /// The folder the next paste would write into.
+    pub(crate) fn paste_destination(&self) -> Option<LocationDescriptor> {
+        self.column_paste_destination().or_else(|| {
+            self.tabs
+                .active_tab()
+                .history
+                .current()
+                .map(|entry| entry.location.clone())
+        })
+    }
+
+    /// Whether Ctrl+V right now would repeat the paste that is running or just finished.
+    pub(crate) fn paste_would_duplicate(&self) -> bool {
+        self.paste_destination()
+            .is_some_and(|destination| self.paste_pending_for(&destination))
+    }
+
+    pub(crate) fn expire_paste_notice(&mut self, now: Instant) -> bool {
+        if !self.paste_in_progress()
+            && self.paste_notice.as_ref().is_some_and(|(_, _, at)| {
+                now.saturating_duration_since(*at) >= Duration::from_secs(12)
+            })
         {
             self.paste_notice = None;
             return true;
@@ -7201,8 +7257,9 @@ impl AppViewState {
                 );
             }
             if let ExplorerEvent::OperationFinished { context, outcome } = &event
-                && self.paste_requests.remove(&context.request_id)
+                && let Some(destination) = self.paste_requests.remove(&context.request_id)
             {
+                self.last_paste = Some((destination, Instant::now()));
                 match outcome {
                     OperationTerminal::Failed(error) => {
                         self.set_paste_notice(
@@ -7244,7 +7301,11 @@ impl AppViewState {
                     OperationTerminal::Cancelled => {
                         self.set_paste_notice(self.catalog().t("status-paste-cancelled"), false);
                     }
-                    OperationTerminal::Finished => {}
+                    OperationTerminal::Finished => {
+                        if !self.paste_in_progress() {
+                            self.set_paste_notice(self.catalog().t("status-paste-finished"), false);
+                        }
+                    }
                 }
             }
             if operation_applied
@@ -9331,17 +9392,15 @@ impl AppViewState {
             self.reject_paste("status-paste-read-only");
             return None;
         }
-        let destination = self.column_paste_destination().or_else(|| {
-            self.tabs
-                .active_tab()
-                .history
-                .current()
-                .map(|entry| entry.location.clone())
-        });
-        let Some(destination) = destination else {
+        let Some(destination) = self.paste_destination() else {
             self.reject_paste("status-paste-no-destination");
             return None;
         };
+        if self.paste_pending_for(&destination) {
+            // A repeated Ctrl+V while the previous paste into this folder is still reading the
+            // clipboard or copying would create a second copy of every file.
+            return None;
+        }
         let (items, total_items, mode) = match &self.clipboard {
             explorer_model::ClipboardState::Owned { items, mode, .. } => {
                 (items.clone(), items.len(), *mode)
@@ -9385,7 +9444,9 @@ impl AppViewState {
         debug_assert!(started, "new paste record starts exactly once");
         let _ = self.operation_center.insert(record);
         self.operation_terminal_notice = None;
-        self.paste_requests.insert(context.request_id);
+        self.paste_requests
+            .insert(context.request_id, destination.clone());
+        self.last_paste = Some((destination.clone(), Instant::now()));
         self.set_paste_notice(self.catalog().t("status-paste-started"), false);
         Some(ExplorerCommand::DataTransfer {
             context,
@@ -18752,6 +18813,95 @@ mod tests {
             state.paste_notice(),
             Some((state.catalog().t("status-paste-read-only").as_str(), true))
         );
+    }
+
+    fn state_with_external_clipboard() -> AppViewState {
+        let mut state = state_with_rows();
+        state.apply_service_event(explorer_model::ExplorerEvent::ClipboardChanged {
+            state: explorer_model::ClipboardState::External {
+                effects: explorer_model::TransferEffects::COPY,
+                item_count: Some(1),
+                generation: 1,
+            },
+        });
+        state
+    }
+
+    #[test]
+    fn repeated_paste_while_the_first_is_processing_is_ignored() {
+        let mut state = state_with_external_clipboard();
+        assert!(!state.paste_would_duplicate());
+        let first = state
+            .begin_paste_request(explorer_model::ConflictDecision::Prompt)
+            .expect("first paste is submitted");
+        for _ in 0..5 {
+            assert!(state.paste_would_duplicate());
+            assert!(
+                state
+                    .begin_paste_request(explorer_model::ConflictDecision::Prompt)
+                    .is_none(),
+                "a second Ctrl+V while the first paste runs must not submit another copy"
+            );
+        }
+        assert_eq!(state.paste_requests.len(), 1);
+        assert_eq!(
+            state.paste_notice(),
+            Some((state.catalog().t("status-paste-started").as_str(), false)),
+            "ignored repeats keep the in-progress notice instead of reporting an error"
+        );
+
+        state.apply_service_event(explorer_model::ExplorerEvent::OperationFinished {
+            context: first.context().unwrap().clone(),
+            outcome: explorer_model::OperationTerminal::Finished,
+        });
+        assert!(
+            state.paste_would_duplicate(),
+            "a fast paste that already finished still absorbs the rest of a rapid Ctrl+V burst"
+        );
+        assert!(
+            state
+                .begin_paste_request(explorer_model::ConflictDecision::Prompt)
+                .is_none()
+        );
+        let (folder, _) = state.last_paste.clone().unwrap();
+        state.last_paste = Some((folder, Instant::now() - super::PASTE_REPEAT_GUARD));
+        assert!(!state.paste_would_duplicate());
+        assert!(
+            state
+                .begin_paste_request(explorer_model::ConflictDecision::Prompt)
+                .is_some(),
+            "a deliberate Ctrl+V after the paste finished pastes again"
+        );
+    }
+
+    #[test]
+    fn paste_notice_shows_while_processing_and_clears_after_completion() {
+        let mut state = state_with_external_clipboard();
+        assert!(state.paste_notice().is_none());
+        assert!(!state.paste_in_progress());
+        let command = state
+            .begin_paste_request(explorer_model::ConflictDecision::Prompt)
+            .unwrap();
+        assert!(state.paste_in_progress());
+        assert_eq!(
+            state.paste_notice(),
+            Some((state.catalog().t("status-paste-started").as_str(), false))
+        );
+        // A slow paste keeps its notice past the usual expiry.
+        assert!(!state.expire_paste_notice(Instant::now() + Duration::from_secs(60)));
+        assert!(state.paste_notice().is_some());
+
+        state.apply_service_event(explorer_model::ExplorerEvent::OperationFinished {
+            context: command.context().unwrap().clone(),
+            outcome: explorer_model::OperationTerminal::Finished,
+        });
+        assert!(!state.paste_in_progress());
+        assert_eq!(
+            state.paste_notice(),
+            Some((state.catalog().t("status-paste-finished").as_str(), false))
+        );
+        assert!(state.expire_paste_notice(Instant::now() + Duration::from_secs(13)));
+        assert!(state.paste_notice().is_none());
     }
 
     #[test]

@@ -208,7 +208,8 @@ status-lua-bookmark-timed-out = Lua bookmark timed out.
 status-lua-bookmark-failed = Lua bookmark failed: { $error }
 status-rename-f2-hint = F2: Toggle select all / filename only (without extension)
 
-status-paste-started = Starting file copy
+status-paste-started = Pasting…
+status-paste-finished = Paste complete
 status-paste-failed = Paste failed
 status-paste-partial = Some files could not be pasted.
 status-paste-cancelled = File paste cancelled
