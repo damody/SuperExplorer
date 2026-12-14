@@ -63,7 +63,7 @@ A Windows 11 file explorer written in Rust with [GPUI-CE](https://github.com/gpu
 
 ## Requirements
 
-- Windows 11 x64.
+- Windows 11 x64 (for Ubuntu, see [Linux (Ubuntu)](#linux-ubuntu)).
 - [Git](https://git-scm.com/) with submodule support.
 - Rust `1.85.0` or newer using the `x86_64-pc-windows-msvc` toolchain.
 - Visual Studio 2022 Build Tools or Visual Studio with the **Desktop development with C++** workload.
@@ -153,6 +153,59 @@ Headful Windows and visual checks require an interactive desktop session. Useful
 See [Explorer UITest](docs/UITEST.md), [Manual Tests](docs/MANUAL_TESTS.md), and
 [Visual Testing](docs/VISUAL_TESTING.md) for the complete workflows.
 
+## Linux (Ubuntu)
+
+SuperExplorer also builds and runs on Ubuntu 24.04+ (x86_64, X11 and Wayland) with the same
+GPUI interface; platform features use freedesktop equivalents. The port is tracked in
+[docs/UBUNTU_SUPPORT_PLAN.md](docs/UBUNTU_SUPPORT_PLAN.md) and [docs/linux/](docs/linux/).
+
+### Build prerequisites
+
+```bash
+sudo apt install build-essential pkg-config libssl-dev libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libvulkan-dev libzstd-dev mesa-vulkan-drivers
+```
+
+The Rust toolchain comes from `rust-toolchain.toml` through `rustup`. Optional runtime tools:
+`adb` (Android folders), `7zip` or `p7zip-full` (archive browsing; `libarchive-tools` works too),
+and a Secret Service keyring such as GNOME Keyring or KWallet for remembered SFTP/FTP/Google
+Drive credentials (without one they go to an owner-only encrypted file under
+`~/.local/share/superexplorer`).
+
+### Build and run
+
+```bash
+git clone --recurse-submodules https://github.com/damody/SuperExplorer.git
+cd SuperExplorer
+cargo run -p explorer-app --bin SuperExplorer
+```
+
+`scripts/linux/check.sh` runs format check, `cargo check`, Clippy and tests (`-p <crate>` for a
+single crate). `scripts/linux/build-plugins.sh` builds the official plugins as `.so` packages.
+
+### Packages and installation
+
+```bash
+scripts/linux/package.sh
+```
+
+This writes to `target/linux-package/`:
+
+- `superexplorer_<version>-1_amd64.deb` (needs `cargo install cargo-deb`), installed with
+  `sudo apt install ./superexplorer_*.deb`: `/usr/bin/superexplorer`, the desktop entry, hicolor
+  icons, and the official plugins in `/usr/lib/superexplorer/plugins`.
+- `superexplorer-<version>-linux-x86_64.tar.gz` with `install.sh` (per user into `~/.local`, or
+  `--system` into `/usr/local`; `--uninstall` removes it).
+
+The desktop entry registers for folders (`inode/directory`) without becoming the default file
+manager. To make it the default: `xdg-mime default superexplorer.desktop inode/directory`.
+
+### Extensions on Linux
+
+Native plugins are `.so` libraries; a package's `sdk.target` in its manifest names the platform
+it was built for, so Windows `.sepack` files are not loaded on Linux and vice versa. Lua packages
+work the same as on Windows. Windows-only features (MFT, Everything, Preview Handlers, Shell
+context-menu extensions, NSIS, UIA) are hidden or explained in the UI.
+
 ## Workspace Layout
 
 | Path | Responsibility |
@@ -186,7 +239,7 @@ See [Explorer UITest](docs/UITEST.md), [Manual Tests](docs/MANUAL_TESTS.md), and
 
 ## Known Limitations
 
-- The application currently targets Windows only.
+- Linux support is in progress; see [Linux (Ubuntu)](#linux-ubuntu) and [docs/linux/](docs/linux/) for the current state.
 - Preview Handler rendering, cloud availability, Network discovery, and third-party namespace/handler behavior depend on the installed Windows environment.
 - Some OLE drag-and-drop, mixed-DPI, Narrator, and Explorer-to-app scenarios still need manual validation on a real interactive Windows desktop.
 - Search uses the engine selected in Folder Options. Everything needs the packaged SDK and IPC; MFT needs a local NTFS volume with a SuperExplorer MFT index; file enumeration needs a local folder. Remote locations cannot use these engines.
