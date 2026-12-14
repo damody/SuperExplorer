@@ -228,8 +228,19 @@ pub(crate) struct PluginCallGuardStoreV1 {
     root: PathBuf,
     launch: PathBuf,
     _application_state_lease: DirectoryLeaseV1,
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "lease is held, not read, off Windows")
+    )]
     marker_root_lease: DirectoryLeaseV1,
     launch_directory_lease: DirectoryLeaseV1,
+    #[cfg_attr(
+        not(windows),
+        allow(
+            dead_code,
+            reason = "holds the launch owner flock for the store's lifetime"
+        )
+    )]
     launch_lease: LaunchLeaseV1,
     overlay: Mutex<OverlayV1>,
     io: Mutex<()>,
@@ -367,6 +378,7 @@ impl PluginCallGuardStoreV1 {
             drop(overlay);
             return self.confirm_global_locked();
         }
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut marker = match &mut *overlay {
             OverlayV1::Incidents(incidents) => incidents
                 .remove(&incident_id.0)
@@ -400,6 +412,7 @@ impl PluginCallGuardStoreV1 {
         Ok(())
     }
 
+    #[cfg(windows)]
     fn restore_scoped_incident(
         &self,
         incident_id: NativeSafeModeIncidentIdV1,
@@ -1048,11 +1061,6 @@ fn acquire_directory_lease(_: &Path) -> Result<DirectoryLeaseV1, NativeLifecycle
 }
 
 #[cfg(not(windows))]
-fn acquire_removable_directory_lease(_: &Path) -> Result<DirectoryLeaseV1, NativeLifecycleErrorV1> {
-    Ok(DirectoryLeaseV1 {})
-}
-
-#[cfg(not(windows))]
 fn reopen_dead_namespace(_: &Path, _: &mut DirectoryLeaseV1) -> Result<DirectoryLeaseV1, ()> {
     Ok(DirectoryLeaseV1 {})
 }
@@ -1251,6 +1259,7 @@ fn scan_dead_namespace(namespace: &Path, deadline: Instant) -> Result<Vec<Scanne
         if recovered.len() == MAX_MARKER_ENTRIES_V1 {
             return Err(());
         }
+        #[cfg_attr(not(windows), allow(unused_variables))]
         let (recovered_file, bytes) = open_recovered_marker(&path)?;
         if bytes.len() > MAX_MARKER_BYTES_V1 {
             return Err(());
@@ -1429,7 +1438,13 @@ fn cleanup_dead_namespace(
 
 #[cfg(not(windows))]
 fn cleanup_dead_namespace(_: (), _: DirectoryLeaseV1, namespace: &Path) -> io::Result<()> {
-    fs::remove_dir(namespace)
+    // Unlike the Windows owner handle, a dead owner's lease file outlives its process.
+    fs::remove_file(namespace.join("owner.lease"))?;
+    fs::remove_dir(namespace)?;
+    namespace
+        .parent()
+        .ok_or_else(|| io::Error::other("namespace has no parent"))
+        .and_then(|parent| File::open(parent)?.sync_all())
 }
 
 #[cfg(windows)]
@@ -1910,7 +1925,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn startup_removes_a_dead_empty_namespace() {
         let root = tempfile::tempdir().expect("root");
@@ -1922,7 +1936,6 @@ mod tests {
         assert!(recovered.incidents().is_empty());
     }
 
-    #[cfg(windows)]
     #[test]
     fn overflow_quarantines_the_current_namespace_then_recovers_scoped_incidents() {
         let root = tempfile::tempdir().expect("root");
@@ -1952,7 +1965,6 @@ mod tests {
         assert!(next.incidents().is_empty());
     }
 
-    #[cfg(windows)]
     #[test]
     fn deadline_quarantines_a_concrete_namespace_and_never_false_succeeds() {
         let root = tempfile::tempdir().expect("root");
