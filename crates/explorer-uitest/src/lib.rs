@@ -759,7 +759,7 @@ fn execute_case(
         fixtures,
         evidence: &evidence,
     };
-    let program = expand_template(&case.program, &templates);
+    let program = host_program(&expand_template(&case.program, &templates));
     let arguments = case
         .arguments
         .iter()
@@ -772,7 +772,9 @@ fn execute_case(
         quote_argument(manifest_display),
         case.id
     );
-    if let Some(reason) = missing_prerequisite(case, &templates) {
+    if let Some(reason) = missing_prerequisite(case, &templates)
+        .or_else(|| platform_skip_reason(&program, &arguments))
+    {
         return Ok(CaseResult {
             id: case.id.clone(),
             description: case.description.clone(),
@@ -794,7 +796,12 @@ fn execute_case(
     let before = process_census();
     let stdout_file = File::create(&stdout)?;
     let stderr_file = File::create(&stderr)?;
-    let mut child = Command::new(&program)
+    let mut process = Command::new(&program);
+    // Unix reparents orphans away from the case process, so residual detection follows its
+    // process group instead of the parent chain.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut process, 0);
+    let mut child = process
         .args(&arguments)
         .current_dir(workspace)
         .env("EXPLORER_UITEST_RUN_ROOT", output)
@@ -852,7 +859,7 @@ fn execute_case(
     artifacts.dedup();
     let mut after = process_census();
     let detected_residual_pids =
-        launched_pid.map_or_else(Vec::new, |pid| descendants_of(pid, &after));
+        launched_pid.map_or_else(Vec::new, |pid| residual_processes(pid, &after));
     let cleanup_attempted = !detected_residual_pids.is_empty();
     for pid in &detected_residual_pids {
         terminate_process_tree(*pid);
@@ -861,7 +868,7 @@ fn execute_case(
         thread::sleep(Duration::from_millis(100));
         after = process_census();
     }
-    let residual_pids = launched_pid.map_or_else(Vec::new, |pid| descendants_of(pid, &after));
+    let residual_pids = launched_pid.map_or_else(Vec::new, |pid| residual_processes(pid, &after));
     Ok(CaseResult {
         id: case.id.clone(),
         description: case.description.clone(),
@@ -910,33 +917,82 @@ fn collect_artifacts(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     Ok(matched_paths)
 }
 
+/// Windows: pid -> parent pid. Linux: pid -> process group of every live (non-zombie) process.
 fn process_census() -> BTreeMap<u32, u32> {
-    #[cfg(windows)]
+    #[cfg(target_os = "linux")]
     {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct ProcessRow {
-            process_id: u32,
-            parent_process_id: u32,
+        let mut census = BTreeMap::new();
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Some(pid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse().ok())
+                else {
+                    continue;
+                };
+                if let Some(group) = fs::read_to_string(entry.path().join("stat"))
+                    .ok()
+                    .and_then(|stat| live_process_group(&stat))
+                {
+                    census.insert(pid, group);
+                }
+            }
         }
-        let output = Command::new("powershell.exe")
+        census
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        #[cfg(windows)]
+        {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "PascalCase")]
+            struct ProcessRow {
+                process_id: u32,
+                parent_process_id: u32,
+            }
+            let output = Command::new("powershell.exe")
             .args([
                 "-NoProfile",
                 "-Command",
                 "@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId) | ConvertTo-Json -Compress",
             ])
             .output();
-        if let Ok(output) = output
-            && output.status.success()
-            && let Ok(rows) = serde_json::from_slice::<Vec<ProcessRow>>(&output.stdout)
-        {
-            return rows
-                .into_iter()
-                .map(|row| (row.process_id, row.parent_process_id))
-                .collect();
+            if let Ok(output) = output
+                && output.status.success()
+                && let Ok(rows) = serde_json::from_slice::<Vec<ProcessRow>>(&output.stdout)
+            {
+                return rows
+                    .into_iter()
+                    .map(|row| (row.process_id, row.parent_process_id))
+                    .collect();
+            }
         }
+        BTreeMap::new()
     }
-    BTreeMap::new()
+}
+
+/// `/proc/<pid>/stat` -> process group, or `None` for zombies and unparsable lines.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn live_process_group(stat: &str) -> Option<u32> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?;
+    let _parent = fields.next()?;
+    let group = fields.next()?.parse().ok()?;
+    (state != "Z" && state != "X").then_some(group)
+}
+
+fn residual_processes(root: u32, census: &BTreeMap<u32, u32>) -> Vec<u32> {
+    if cfg!(target_os = "linux") {
+        census
+            .iter()
+            .filter(|(pid, group)| **group == root && **pid != root)
+            .map(|(pid, _)| *pid)
+            .collect()
+    } else {
+        descendants_of(root, census)
+    }
 }
 
 fn descendants_of(root: u32, census: &BTreeMap<u32, u32>) -> Vec<u32> {
@@ -1001,12 +1057,17 @@ fn missing_prerequisite(case: &TestCase, templates: &Templates<'_>) -> Option<St
     for prerequisite in &case.prerequisites {
         let missing = match prerequisite {
             Prerequisite::Windows => (!cfg!(windows)).then(|| "requires Windows".to_owned()),
-            Prerequisite::InteractiveDesktop => {
+            Prerequisite::InteractiveDesktop if cfg!(windows) => {
                 let session = env::var("SESSIONNAME").unwrap_or_default();
                 session
                     .eq_ignore_ascii_case("services")
                     .then(|| "requires an interactive desktop session".to_owned())
             }
+            Prerequisite::InteractiveDesktop => (env::var_os("DISPLAY").is_none()
+                && env::var_os("WAYLAND_DISPLAY").is_none())
+            .then(|| {
+                "requires an interactive desktop session (DISPLAY/WAYLAND_DISPLAY)".to_owned()
+            }),
             Prerequisite::Command { name } => {
                 (!command_exists(name)).then(|| format!("missing command {name}"))
             }
@@ -1053,7 +1114,7 @@ fn monitor_count() -> Option<usize> {
 }
 
 fn python_module_exists(name: &str) -> bool {
-    Command::new("python.exe")
+    Command::new(host_program("python.exe"))
         .args(["-c", &format!("import {name}")])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1061,6 +1122,7 @@ fn python_module_exists(name: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+#[cfg(windows)]
 fn command_exists(name: &str) -> bool {
     Command::new("where.exe")
         .arg(name)
@@ -1068,6 +1130,83 @@ fn command_exists(name: &str) -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+#[cfg(not(windows))]
+fn command_exists(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    let name = host_program(name);
+    let executable = |path: &Path| {
+        fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    };
+    if name.contains('/') {
+        return executable(Path::new(&name));
+    }
+    env::var_os("PATH").is_some_and(|search| {
+        env::split_paths(&search).any(|directory| executable(&directory.join(&name)))
+    })
+}
+
+/// Manifest programs are written for Windows (`cargo.exe`, `powershell.exe`). Other hosts run
+/// the native equivalent: the `.exe` suffix is dropped, PowerShell maps to `pwsh` and Python to
+/// `python3`. Paths and Windows names are left unchanged on Windows.
+fn host_program(program: &str) -> String {
+    if cfg!(windows) || program.contains(['/', '\\']) {
+        return program.to_owned();
+    }
+    let base = program
+        .strip_suffix(".exe")
+        .or_else(|| program.strip_suffix(".EXE"))
+        .unwrap_or(program);
+    match base.to_ascii_lowercase().as_str() {
+        "powershell" => "pwsh".to_owned(),
+        "python" => "python3".to_owned(),
+        _ => base.to_owned(),
+    }
+}
+
+/// Crates that only build on Windows; manifest cases targeting them SKIP elsewhere.
+const WINDOWS_ONLY_CRATES: [&str; 5] = [
+    "explorer-shell-win",
+    "explorer-automation-win",
+    "explorer-mft",
+    "explorer-setup",
+    "explorer-extension-broker",
+];
+
+/// Truthful SKIP reasons for cases that cannot run on this host: Windows-only programs or
+/// scripts, Windows-only crates, and programs missing from `PATH`. Always `None` on Windows.
+fn platform_skip_reason(program: &str, arguments: &[String]) -> Option<String> {
+    if cfg!(windows) {
+        return None;
+    }
+    let lower = program.to_ascii_lowercase();
+    if ["taskkill", "where", "cmd"].contains(&lower.as_str())
+        || Path::new(program).extension().is_some_and(|extension| {
+            ["exe", "cmd", "bat"]
+                .contains(&extension.to_string_lossy().to_ascii_lowercase().as_str())
+        })
+    {
+        return Some(format!("Windows-only program {program}"));
+    }
+    if let Some(script) = arguments
+        .iter()
+        .find(|argument| argument.to_ascii_lowercase().ends_with(".ps1"))
+        && lower == "pwsh"
+        && !command_exists("pwsh")
+    {
+        return Some(format!("requires PowerShell (pwsh) for {script}"));
+    }
+    if let Some(krate) = arguments
+        .windows(2)
+        .find(|pair| matches!(pair[0].as_str(), "-p" | "--package"))
+        .map(|pair| pair[1].as_str())
+        .filter(|krate| WINDOWS_ONLY_CRATES.contains(krate))
+    {
+        return Some(format!("Windows-only crate {krate}"));
+    }
+    (!command_exists(program)).then(|| format!("missing command {program}"))
 }
 
 enum WaitOutcome {
@@ -1100,7 +1239,16 @@ fn terminate_process_tree(pid: u32) {
             .status();
     }
     #[cfg(not(windows))]
-    let _ = pid;
+    {
+        // `kill -KILL -- -<pid>` reaches the case's whole process group; a residual that is not
+        // a group leader is killed by pid.
+        let pid = pid.to_string();
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}"), &pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 fn write_reports(
@@ -1893,5 +2041,92 @@ mod tests {
         assert!(timed_out.terminal_reason.unwrap().contains("timeout"));
         assert!(timed_out.process.launched_pid.is_some());
         fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn host_program_maps_windows_names_only_off_windows() {
+        if cfg!(windows) {
+            assert_eq!(host_program("cargo.exe"), "cargo.exe");
+            assert_eq!(platform_skip_reason("powershell.exe", &[]), None);
+            return;
+        }
+        assert_eq!(host_program("cargo.exe"), "cargo");
+        assert_eq!(host_program("powershell.exe"), "pwsh");
+        assert_eq!(host_program("python.exe"), "python3");
+        assert_eq!(
+            host_program("{workspace_root}/x.exe"),
+            "{workspace_root}/x.exe"
+        );
+        assert_eq!(host_program("rustc"), "rustc");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn platform_skip_reasons_are_specific() {
+        let args = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            platform_skip_reason(
+                "cargo",
+                &args(&["test", "-p", "explorer-shell-win", "--lib"])
+            ),
+            Some("Windows-only crate explorer-shell-win".to_owned())
+        );
+        assert_eq!(
+            platform_skip_reason("C:/tools/app.exe", &[]),
+            Some("Windows-only program C:/tools/app.exe".to_owned())
+        );
+        assert_eq!(
+            platform_skip_reason("definitely-missing-uitest-program", &[]),
+            Some("missing command definitely-missing-uitest-program".to_owned())
+        );
+        assert_eq!(platform_skip_reason("sh", &args(&["-c", "true"])), None);
+        assert_eq!(
+            platform_skip_reason("cargo", &args(&["test", "-p", "explorer-model"])),
+            None
+        );
+    }
+
+    #[test]
+    fn proc_stat_parsing_skips_zombies_and_odd_names() {
+        assert_eq!(
+            live_process_group("42 (a) b (c)) S 1 4242 4242 0 -1"),
+            Some(4242)
+        );
+        assert_eq!(live_process_group("42 (dead) Z 1 4242 4242"), None);
+        assert_eq!(live_process_group("garbage"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_residual_detection_follows_the_case_process_group() {
+        use std::os::unix::process::CommandExt as _;
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "sleep 30 >/dev/null 2>&1 & echo $!"])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let leader = child.id();
+        let mut text = String::new();
+        std::io::Read::read_to_string(child.stdout.as_mut().unwrap(), &mut text).unwrap();
+        child.wait().unwrap();
+        let orphan: u32 = text.trim().parse().unwrap();
+        let residual = residual_processes(leader, &process_census());
+        assert_eq!(
+            residual,
+            vec![orphan],
+            "the orphan was reparented but stays in the group"
+        );
+        terminate_process_tree(leader);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !residual_processes(leader, &process_census()).is_empty() {
+            assert!(Instant::now() < deadline, "orphan survived group kill");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
