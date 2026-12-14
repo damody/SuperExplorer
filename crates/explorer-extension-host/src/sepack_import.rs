@@ -8,7 +8,7 @@
 //! space and callers must still use [`PackageValidatorV1`].
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fmt, fs,
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -16,6 +16,9 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
+
+#[cfg(windows)]
+use std::collections::BTreeMap;
 
 use ring::rand::{SecureRandom as _, SystemRandom};
 use sha2::{Digest as _, Sha256};
