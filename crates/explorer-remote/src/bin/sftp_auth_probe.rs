@@ -19,16 +19,24 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or(22);
     let password = rpassword::read_password()?;
     let identity = new_remote_container_identity();
-    let mut profile = SftpProfile::new(host, port, username, identity)?;
+    let mut profile = SftpProfile::new(host.clone(), port, username, identity)?;
     profile.host_key_fingerprint = Some(fingerprint);
     let provider = SftpProvider::new()?;
     provider.register_profile(profile, password)?;
-    let location =
-        explorer_model::LocationDescriptor::try_virtual("sftp", identity, 1, None, Vec::new())?;
-    let explorer_model::LocationDescriptor::Virtual(location) = location else {
-        unreachable!();
+    // The provider rejects a location without the host as its public authority.
+    let location = explorer_model::VirtualLocationDescriptor {
+        provider_id: "sftp".to_owned(),
+        public_authority: Some(host),
+        container_identity: identity,
+        container_generation: 1,
+        entry_id: None,
+        provider_entry_key: None,
+        components: Vec::new(),
     };
     let entries = provider.list(&location, &CancellationToken::new())?;
     println!("authenticated=true entries={}", entries.len());
+    for entry in &entries {
+        println!("{}", entry.name);
+    }
     Ok(())
 }
