@@ -33,6 +33,10 @@ pub trait DesktopTransfer: Send + Sync {
     fn clipboard_types(&self) -> Vec<String>;
     /// Starts an outbound file drag for the pointer button that is held right now.
     fn start_drag(&self, paths: Vec<(PathBuf, bool)>) -> bool;
+    /// Counter that changes whenever the clipboard contents change (0 when unknown).
+    fn sequence(&self) -> u32 {
+        0
+    }
 }
 
 /// Resolves a dropped or pasted path to the provider identity the service uses for listings.

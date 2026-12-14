@@ -37,7 +37,7 @@ assets = [
     ["../../packaging/linux/icons/hicolor/512x512/apps/superexplorer.png", "usr/share/icons/hicolor/512x512/apps/", "644"],
     ["../../README.md", "usr/share/doc/superexplorer/README.md", "644"],
     # Official plugins packed by scripts/linux/build-plugins.sh (local-developer .sepack).
-    ["target/linux-plugins/*.sepack", "usr/lib/superexplorer/plugins/", "644"],
+    ["../../target/linux-plugins/*.sepack", "usr/lib/superexplorer/plugins/", "644"],
 ]
 
 [[bin]]
@@ -107,6 +107,7 @@ gpui_windows.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 explorer-shell-linux = { path = "../explorer-shell-linux" }
+explorer-linux-fileops = { path = "../explorer-linux-fileops" }
 explorer-linux-system = { path = "../explorer-linux-system" }
 gpui_linux = { workspace = true, features = ["x11", "wayland"] }
 

@@ -19,6 +19,7 @@ crossbeam-channel.workspace = true
 libc = "0.2"
 notify.workspace = true
 tracing.workspace = true
+explorer-linux-fileops = { path = "../explorer-linux-fileops" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tempfile.workspace = true

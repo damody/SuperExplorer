@@ -75,7 +75,7 @@ pub(crate) fn navigate_namespace(
             &LocationDescriptor::file_system(path),
         )),
         Some(LinuxPlace::ThisPc) => Some(navigate_this_pc(service, context, location, &dirs)),
-        Some(LinuxPlace::Trash) => Some(Err(unsupported(OPERATION, "L1 (trash namespace)"))),
+        Some(LinuxPlace::Trash) => Some(crate::trash::navigate(service, context, location)),
         Some(LinuxPlace::Unsupported) => Some(Err(input_error(
             OPERATION,
             "這個位置在 Linux 上不提供。",

@@ -22,6 +22,9 @@ use explorer_model::{
 };
 use explorer_shell_linux::LinuxShellService;
 
+#[path = "desktop_transfer.rs"]
+pub mod desktop_transfer;
+
 fn unsupported(operation: &str, phase: &str) -> ExplorerError {
     ExplorerError::new(
         ExplorerErrorKind::Availability,
@@ -56,7 +59,10 @@ impl ShellStaHandle {
     /// Returns [`ShellStaError::Spawn`] when the dispatcher thread cannot start.
     pub fn start() -> Result<Self, ShellStaError> {
         Ok(Self {
-            service: Arc::new(LinuxShellService::start().map_err(ShellStaError::Spawn)?),
+            service: Arc::new(
+                LinuxShellService::start_with_desktop(desktop_transfer::desktop())
+                    .map_err(ShellStaError::Spawn)?,
+            ),
         })
     }
 
@@ -155,33 +161,90 @@ pub fn launch_command_prompt(working_directory: Option<&Path>) -> std::io::Resul
 }
 
 // ---------------------------------------------------------------------------------------------
-// Clipboard and drag & drop. TODO(L1): `text/uri-list` / `x-special/gnome-copied-files`.
+// Clipboard and drag & drop: `x-special/gnome-copied-files` / `text/uri-list` through the GPUI
+// clipboard bridge (`desktop_transfer`).
 
-pub const fn native_clipboard_sequence() -> u32 {
-    0
+/// Private target carrying the ownership token of a clipboard this app published.
+const TOKEN_MIME: &str = "application/x-superexplorer-clipboard-token";
+
+/// Changes whenever the clipboard contents change; never blocks (safe on the UI thread).
+pub fn native_clipboard_sequence() -> u32 {
+    use explorer_linux_fileops::transfer::DesktopTransfer as _;
+    desktop_transfer::desktop().sequence()
 }
 
+/// Reads local files from the clipboard (GNOME, KDE and uri-list targets).
+///
 /// # Errors
 ///
-/// Never: there is no Linux file clipboard yet (L1), so it always reads as empty.
+/// Never; an empty or non-file clipboard reads as `None`.
 #[expect(clippy::type_complexity, reason = "same signature as explorer_shell_win")]
 pub fn read_native_file_clipboard_with_token()
 -> Result<Option<(Vec<ItemDescriptor>, ClipboardMode, Option<[u8; 32]>)>, ExplorerError> {
-    Ok(None)
+    use explorer_linux_fileops::transfer::DesktopTransfer as _;
+    let desktop = desktop_transfer::desktop();
+    let Some(files) =
+        explorer_linux_fileops::clipboard::ClipboardFiles::decode(|mime| desktop.read_clipboard(mime))
+    else {
+        return Ok(None);
+    };
+    let items = files
+        .paths
+        .iter()
+        .map(|path| ItemDescriptor {
+            id: explorer_shell_linux::filesystem_item_id(path),
+            location: LocationDescriptor::file_system(path),
+        })
+        .collect();
+    let token = desktop
+        .read_clipboard(TOKEN_MIME)
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok());
+    Ok(Some((items, files.mode, token)))
 }
 
+/// Publishes local files on the clipboard for every file manager, with an optional private
+/// ownership token.
+///
 /// # Errors
 ///
-/// Always: the Linux file clipboard is not implemented yet (L1).
+/// Fails for non-local items or when the desktop refuses clipboard ownership.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "same signature as explorer_shell_win"
+)]
 pub fn publish_native_file_clipboard_with_token(
-    _items: Vec<ItemDescriptor>,
-    _mode: ClipboardMode,
-    _token: Option<[u8; 32]>,
+    items: Vec<ItemDescriptor>,
+    mode: ClipboardMode,
+    token: Option<[u8; 32]>,
 ) -> Result<(), ExplorerError> {
-    Err(unsupported("publish file clipboard", "L1"))
+    use explorer_linux_fileops::{clipboard, transfer::DesktopTransfer as _};
+    let paths = items
+        .iter()
+        .map(|item| item.location.path().map(Path::to_path_buf))
+        .collect::<Option<Vec<PathBuf>>>()
+        .ok_or_else(|| unsupported("publish virtual items to the clipboard", "L1"))?;
+    let files = clipboard::ClipboardFiles { mode, paths };
+    let mut formats: Vec<(String, Vec<u8>)> = clipboard::OFFERED_TARGETS
+        .iter()
+        .filter_map(|mime| files.encode(mime).map(|bytes| ((*mime).to_owned(), bytes)))
+        .collect();
+    if let Some(token) = token {
+        formats.push((TOKEN_MIME.to_owned(), token.to_vec()));
+    }
+    if desktop_transfer::desktop().write_clipboard(formats) {
+        Ok(())
+    } else {
+        Err(ExplorerError::new(
+            ExplorerErrorKind::Availability,
+            "publish file clipboard",
+            true,
+            "無法寫入剪貼簿，請先點一下視窗再試一次。",
+            "desktop refused clipboard ownership",
+        ))
+    }
 }
 
-/// Shift selects move, like Explorer. TODO(L1): read modifier state from the drag source.
+/// Cross-filesystem drags copy, as in Explorer and Nautilus; the drop target applies Shift itself.
 pub const fn requested_cross_filesystem_drag_effect() -> DragEffect {
     DragEffect::Copy
 }

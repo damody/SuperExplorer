@@ -7,7 +7,8 @@ pub struct AddressParseError {
     pub message: String,
 }
 
-/// Parses only explicit Windows locations; it never falls through to search semantics.
+/// Parses only explicit locations (Windows drive/UNC paths; on Linux absolute, `~` and `file://`
+/// paths); it never falls through to search semantics.
 ///
 /// # Errors
 ///
@@ -16,6 +17,10 @@ pub fn parse_address(input: &str) -> Result<LocationDescriptor, AddressParseErro
     let value = input.trim();
     if value.starts_with("shell:") {
         return Ok(LocationDescriptor::ParsingName(value.to_owned()));
+    }
+    #[cfg(not(windows))]
+    if let Some(path) = unix_path(value)? {
+        return Ok(LocationDescriptor::FileSystem(path));
     }
     if let Some((provider, remainder)) = value.split_once("://") {
         if explorer_model::is_remote_provider_id(&provider.to_ascii_lowercase()) {
@@ -82,9 +87,74 @@ pub fn parse_address(input: &str) -> Result<LocationDescriptor, AddressParseErro
         Ok(LocationDescriptor::FileSystem(PathBuf::from(value)))
     } else {
         Err(AddressParseError {
-            message: "地址必須是磁碟機絕對路徑、UNC 路徑或 shell: parsing name".to_owned(),
+            message: if cfg!(windows) {
+                "地址必須是磁碟機絕對路徑、UNC 路徑或 shell: parsing name"
+            } else {
+                "地址必須是絕對路徑（/…、~/…）、file:// URI 或 shell: parsing name"
+            }
+            .to_owned(),
         })
     }
+}
+
+/// Linux addresses: `/absolute`, `~` / `~/relative-to-home` and `file://` URIs (what file managers
+/// and terminals paste). `Ok(None)` leaves the text to the remaining parsers.
+#[cfg(not(windows))]
+fn unix_path(value: &str) -> Result<Option<PathBuf>, AddressParseError> {
+    if let Some(uri) = value.strip_prefix("file://") {
+        // Only local URIs: `file:///path` or `file://localhost/path`.
+        let path = uri.strip_prefix("localhost").unwrap_or(uri);
+        if !path.starts_with('/') {
+            return Err(AddressParseError {
+                message: "只支援本機的 file:// 路徑".to_owned(),
+            });
+        }
+        return percent_decode(path).map(|path| Some(PathBuf::from(path)));
+    }
+    if value.starts_with('/') {
+        return Ok(Some(PathBuf::from(value)));
+    }
+    let home_relative = if value == "~" {
+        Some("")
+    } else {
+        value.strip_prefix("~/")
+    };
+    let Some(relative) = home_relative else {
+        return Ok(None);
+    };
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .ok_or_else(|| AddressParseError {
+            message: "找不到家目錄（HOME）".to_owned(),
+        })?;
+    Ok(Some(if relative.is_empty() {
+        home
+    } else {
+        home.join(relative)
+    }))
+}
+
+#[cfg(not(windows))]
+fn percent_decode(text: &str) -> Result<String, AddressParseError> {
+    let invalid = || AddressParseError {
+        message: "file:// 路徑的編碼不正確".to_owned(),
+    };
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = bytes.get(index + 1..index + 3).ok_or_else(invalid)?;
+            let hex = std::str::from_utf8(hex).map_err(|_| invalid())?;
+            decoded.push(u8::from_str_radix(hex, 16).map_err(|_| invalid())?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| invalid())
 }
 
 fn is_unc_path(value: &str) -> bool {
@@ -156,5 +226,32 @@ mod tests {
 
         assert!(parse(r"C:\Users\fixture").is_err());
         assert!(parse("name:report type:pdf").is_ok());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_addresses_accept_absolute_home_and_file_uri_paths() {
+        let file = |path: &str| LocationDescriptor::FileSystem(PathBuf::from(path));
+        assert_eq!(parse_address("/usr/share").unwrap(), file("/usr/share"));
+        assert_eq!(parse_address("  /  ").unwrap(), file("/"));
+        assert_eq!(
+            parse_address("file:///tmp/a%20b/%E6%96%87%E4%BB%B6").unwrap(),
+            file("/tmp/a b/文件")
+        );
+        assert_eq!(parse_address("file://localhost/srv").unwrap(), file("/srv"));
+        assert!(parse_address("file://server/share").is_err());
+        assert!(parse_address("file:///bad%zz").is_err());
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set for tests"));
+        assert_eq!(
+            parse_address("~").unwrap(),
+            LocationDescriptor::FileSystem(home.clone())
+        );
+        assert_eq!(
+            parse_address("~/Documents").unwrap(),
+            LocationDescriptor::FileSystem(home.join("Documents"))
+        );
+        assert!(parse_address("~other/Documents").is_err());
+        assert!(parse_address("relative/folder").is_err());
+        assert!(parse_address("sftp://production/root").is_ok());
     }
 }
