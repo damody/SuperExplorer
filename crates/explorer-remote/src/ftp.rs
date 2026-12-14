@@ -719,6 +719,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn ftp_upload_into_account_root_targets_child_path() {
         let destination = VirtualLocationDescriptor {
             provider_id: "ftp".to_owned(),

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use anyhow::Error;
-use explorer_shell_win::{ShellStaError, ShellStaHandle};
+use crate::shell::{ShellStaError, ShellStaHandle};
 use thiserror::Error as ThisError;
 
 const SHELL_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -232,7 +232,7 @@ mod tests {
         REQUIRED_ORDER, ShellStaStage, StartupCoordinator, StartupStage, StartupStageKind,
     };
     use anyhow::Error;
-    use explorer_shell_win::ShellStaError;
+    use crate::shell::ShellStaError;
     use std::sync::{Arc, Mutex};
 
     type Events = Arc<Mutex<Vec<String>>>;
@@ -349,6 +349,8 @@ mod tests {
         }
     }
 
+    // COM initialization is the Windows Shell STA failure mode.
+    #[cfg(windows)]
     #[test]
     fn shell_initialization_error_crosses_composition_boundary_and_unwinds() {
         let events = Events::default();

@@ -4,7 +4,7 @@
 )]
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use crate::{
+use super::{
     PRODUCT_NAME, PRODUCT_PUBLISHER, default_install_dir, install_to, payload_version, uninstall,
 };
 use anyhow::Result;
@@ -111,12 +111,12 @@ thread_local! {
 }
 
 pub(crate) fn run_install() -> Result<()> {
-    crate::ensure_administrator_for_ui()?;
+    super::ensure_administrator_for_ui()?;
     unsafe { show_wizard(false) }
 }
 
 pub(crate) fn run_uninstall() -> Result<()> {
-    crate::ensure_administrator_for_ui()?;
+    super::ensure_administrator_for_ui()?;
     if !confirm_uninstall()? {
         return Ok(());
     }
@@ -869,8 +869,8 @@ fn launch_if_checked() {
         if let Some(wizard) = slot.borrow().as_ref() {
             let checked = unsafe { SendMessageW(wizard.launch, BM_GETCHECK, None, None).0 } != 0;
             if checked {
-                if let Err(error) = crate::launch_after_install(&wizard.install_dir) {
-                    crate::message_box("SuperExplorer 啟動失敗", &format!(
+                if let Err(error) = super::launch_after_install(&wizard.install_dir) {
+                    super::message_box("SuperExplorer 啟動失敗", &format!(
                         "安裝已完成，但無法開啟 SuperExplorer。\n\n{error:#}\n\n請執行安裝目錄中的 Collect-StartupDiagnostics.cmd 收集記錄。"
                     ));
                 }

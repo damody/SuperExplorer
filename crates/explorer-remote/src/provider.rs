@@ -40,6 +40,8 @@ pub const MAX_TRANSFER_NODES: usize = 100_000;
 pub const MAX_TRANSFER_FILE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 pub const MAX_OPERATION_STAGING_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 pub const MAX_PROCESS_STAGING_BYTES: u64 = 128 * 1024 * 1024 * 1024;
+// Only the Windows free-space probe in transfer.rs reads this today.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const MINIMUM_FREE_SPACE_RESERVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 pub(crate) const fn transfer_tree_within_limits(depth: usize, nodes: usize) -> bool {

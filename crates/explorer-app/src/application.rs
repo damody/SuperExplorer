@@ -19,7 +19,7 @@ use std::{
 use anyhow::{Context as _, Error};
 use explorer_common::{DiagnosticsSession, ErrorSeverity, RoadmapLimits};
 use explorer_model::SessionStore as _;
-use explorer_shell_win::ShellStaHandle;
+use crate::shell::ShellStaHandle;
 use explorer_ui::{
     ExplorerRoot, UiTokens, initial_window_options, window_options_with_placement,
     window_options_with_size,
@@ -917,7 +917,7 @@ pub(crate) fn host_extension_persistent_cache_limit_v1() -> u64 {
 }
 
 pub(crate) fn host_extension_persistent_cache_telemetry_v1() -> (u64, u64) {
-    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+    let Some(local_app_data) = explorer_common::paths::local_app_data() else {
         return (0, 0);
     };
     let root = PathBuf::from(local_app_data)
@@ -1082,7 +1082,7 @@ impl<T: HostExtensionColumnCacheValueV1> HostExtensionColumnCacheV1<T> {
         let Some(namespace) = self.persistent_namespace else {
             return;
         };
-        let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+        let Some(local_app_data) = explorer_common::paths::local_app_data() else {
             return;
         };
         let directory = PathBuf::from(local_app_data)
@@ -1169,7 +1169,7 @@ impl<T: HostExtensionColumnCacheValueV1> HostExtensionColumnCacheV1<T> {
         let namespace = self.persistent_namespace?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         key.hash(&mut hasher);
-        let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+        let root = explorer_common::paths::local_app_data().map(PathBuf::from)?;
         Some(
             root.join("SuperExplorer")
                 .join("data-column-cache")
@@ -1231,7 +1231,7 @@ fn configure_host_extension_cache_budgets(memory_mb: u32, disk_mb: u32) {
         .store(u64::from(memory_mb) * 1024 * 1024, Ordering::Release);
     let disk_limit = u64::from(disk_mb) * 1024 * 1024;
     HOST_EXTENSION_DISK_LIMIT_BYTES_V1.store(disk_limit, Ordering::Release);
-    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+    let Some(local_app_data) = explorer_common::paths::local_app_data() else {
         return;
     };
     let root = PathBuf::from(local_app_data)
@@ -1958,11 +1958,11 @@ impl explorer_ui::folder_size_column::VisualColumnRuntimePortV1
             budgets.extension_memory_mb,
             budgets.extension_disk_mb,
         );
-        explorer_shell_win::set_shell_disk_cache_limits(
+        crate::shell::set_shell_disk_cache_limits(
             u64::from(budgets.icon_disk_mb) * 1024 * 1024,
             u64::from(budgets.thumbnail_disk_mb) * 1024 * 1024,
         );
-        explorer_shell_win::set_shell_bc7_runtime_gates(
+        crate::shell::set_shell_bc7_runtime_gates(
             budgets.icon_bc7_enabled,
             budgets.thumbnail_bc7_enabled,
         );
@@ -2904,14 +2904,14 @@ fn lock_owner_query_service(
             }
         }
 
-        let current_batch = explorer_shell_win::discover_current_directory_owners_read_only(
+        let current_batch = crate::shell::discover_current_directory_owners_read_only(
             &miss_paths,
             &|| control.is_cancelled(),
             control.deadline(),
         );
         if matches!(
             current_batch,
-            explorer_shell_win::CurrentDirectoryOwnerBatchTerminal::Cancelled
+            crate::shell::CurrentDirectoryOwnerBatchTerminal::Cancelled
         ) || control.is_cancelled()
         {
             return (
@@ -2921,7 +2921,7 @@ fn lock_owner_query_service(
         }
         if matches!(
             current_batch,
-            explorer_shell_win::CurrentDirectoryOwnerBatchTerminal::DeadlineElapsed
+            crate::shell::CurrentDirectoryOwnerBatchTerminal::DeadlineElapsed
         ) || control.deadline_elapsed()
         {
             return (
@@ -2952,7 +2952,7 @@ fn lock_owner_query_service(
                         resources[resource_index].path.clone(),
                     )],
                 };
-                explorer_shell_win::discover_lock_owners_read_only(
+                crate::shell::discover_lock_owners_read_only(
                     &request,
                     &explorer_model::CancellationToken::new(),
                 )
@@ -2977,11 +2977,11 @@ fn lock_owner_query_service(
 }
 
 fn current_directory_item_terminal(
-    batch: &explorer_shell_win::CurrentDirectoryOwnerBatchTerminal,
+    batch: &crate::shell::CurrentDirectoryOwnerBatchTerminal,
     resource_index: usize,
 ) -> explorer_model::LockOwnerDiscoveryTerminal {
     match batch {
-        explorer_shell_win::CurrentDirectoryOwnerBatchTerminal::Complete(items) => items
+        crate::shell::CurrentDirectoryOwnerBatchTerminal::Complete(items) => items
             .iter()
             .find(|item| item.resource_index == resource_index)
             .map_or(explorer_model::LockOwnerDiscoveryTerminal::Empty, |item| {
@@ -2991,13 +2991,13 @@ fn current_directory_item_terminal(
                     explorer_model::LockOwnerDiscoveryTerminal::Ready(item.owners.clone())
                 }
             }),
-        explorer_shell_win::CurrentDirectoryOwnerBatchTerminal::Cancelled => {
+        crate::shell::CurrentDirectoryOwnerBatchTerminal::Cancelled => {
             explorer_model::LockOwnerDiscoveryTerminal::Cancelled
         }
-        explorer_shell_win::CurrentDirectoryOwnerBatchTerminal::DeadlineElapsed => {
+        crate::shell::CurrentDirectoryOwnerBatchTerminal::DeadlineElapsed => {
             explorer_model::LockOwnerDiscoveryTerminal::DeadlineElapsed
         }
-        explorer_shell_win::CurrentDirectoryOwnerBatchTerminal::Unavailable(error) => {
+        crate::shell::CurrentDirectoryOwnerBatchTerminal::Unavailable(error) => {
             explorer_model::LockOwnerDiscoveryTerminal::Unavailable(error.clone())
         }
     }
@@ -4929,9 +4929,15 @@ impl ApplicationLifecycle {
                 .map_err(|error| error.to_string())
             });
 
-        let platform = gpui_windows::WindowsPlatform::new(false)
-            .context("failed to initialize GPUI-CE Windows platform")?;
-        gpui::Application::with_platform(Rc::new(platform))
+        #[cfg(windows)]
+        let platform: Rc<dyn gpui::Platform> = Rc::new(
+            gpui_windows::WindowsPlatform::new(false)
+                .context("failed to initialize GPUI-CE Windows platform")?,
+        );
+        // Picks Wayland or X11 from the session environment (WAYLAND_DISPLAY / DISPLAY).
+        #[cfg(target_os = "linux")]
+        let platform = gpui_linux::current_platform(false);
+        gpui::Application::with_platform(platform)
             .with_assets(crate::branding::AppAssets)
             .run(move |cx| {
                 if visual_fixture.is_some() {
@@ -5224,35 +5230,35 @@ impl ApplicationLifecycle {
                                             checked,
                                             enabled,
                                             activation,
-                                        } => explorer_shell_win::OwnedPopupMenuEntry::Item(
-                                            explorer_shell_win::OwnedPopupMenuItem {
+                                        } => crate::shell::OwnedPopupMenuEntry::Item(
+                                            crate::shell::OwnedPopupMenuItem {
                                                 label,
                                                 checked,
                                                 enabled,
                                                 activation: match activation {
                                                     explorer_ui::DetailsColumnPopupActivation::Terminal => {
-                                                        explorer_shell_win::OwnedPopupActivation::Terminal
+                                                        crate::shell::OwnedPopupActivation::Terminal
                                                     }
                                                     explorer_ui::DetailsColumnPopupActivation::PersistentToggle => {
-                                                        explorer_shell_win::OwnedPopupActivation::PersistentToggle
+                                                        crate::shell::OwnedPopupActivation::PersistentToggle
                                                     }
                                                 },
                                             },
                                         ),
                                         explorer_ui::DetailsColumnMenuPopupEntry::Separator => {
-                                            explorer_shell_win::OwnedPopupMenuEntry::Separator
+                                            crate::shell::OwnedPopupMenuEntry::Separator
                                         }
                                     })
                                     .collect::<Vec<_>>();
                                 let owner = details_popup_owner;
                                 let session_id = request.session_id;
                                 let (publisher, event_rx) =
-                                    explorer_shell_win::persistent_popup_session(session_id);
+                                    crate::shell::persistent_popup_session(session_id);
                                 cx.spawn(async move |_this, cx| {
                                     let (done_tx, done_rx) = mpsc::sync_channel(1);
                                     cx.background_executor()
                                         .spawn(async move {
-                                            let selected = explorer_shell_win::show_owned_popup_menu_with_persistence(
+                                            let selected = crate::shell::show_owned_popup_menu_with_persistence(
                                                 request.owner_window,
                                                 request.screen_x,
                                                 request.screen_y,
@@ -5570,7 +5576,7 @@ impl ApplicationLifecycle {
                             },
                         ));
                         root.attach_search_engine_probe(Rc::new(|location| {
-                            explorer_shell_win::probe_search_engine_availability(location)
+                            crate::shell::probe_search_engine_availability(location)
                         }));
                         root.attach_folder_options_window_observer(Rc::new(move |create, snapshot, cx| {
                             let existing = controller.borrow().window;
@@ -6247,13 +6253,13 @@ fn create_explorer_root(
     root.configure_extension_desired_states(&extension_desired_states);
     root.configure_broker_health(broker_health, broker_retry);
     root.attach_command_prompt_launcher(Arc::new(|working_directory| {
-        explorer_shell_win::launch_command_prompt(working_directory.as_deref())
+        crate::shell::launch_command_prompt(working_directory.as_deref())
             .map_err(|error| format!("Unable to open Command Prompt: {error}"))
     }));
     root.attach_bookmark_file_launcher(Arc::new(|location| {
         // Do not ShellExecute on the GPUI thread. A .sln association can throw
         // from an in-process handler and abort while GPUI drops jump-list paths.
-        explorer_shell_win::open_default_detached(location).map_err(|error| error.to_string())
+        crate::shell::open_default_detached(location).map_err(|error| error.to_string())
     }));
     root.attach_live_window_publisher(Arc::new(|tabs, active| {
         crate::explorer_handoff::publish_live_window(tabs, active);
@@ -6467,7 +6473,7 @@ fn configured_broker_ui_health(
 }
 
 fn system_drag_threshold(window: &gpui::Window) -> (f32, f32) {
-    explorer_shell_win::SystemDragThreshold::current().logical_at_scale(window.scale_factor())
+    crate::shell::SystemDragThreshold::current().logical_at_scale(window.scale_factor())
 }
 
 fn configured_initial_location(
@@ -6519,8 +6525,8 @@ fn explorer_root(
             }
         }
     };
-    root.configure_tortoise_git_available(explorer_shell_win::tortoise_git_is_installed());
-    root.configure_new_items(explorer_shell_win::registered_shell_new_items_in_worker());
+    root.configure_tortoise_git_available(crate::shell::tortoise_git_is_installed());
+    root.configure_new_items(crate::shell::registered_shell_new_items_in_worker());
     root
 }
 
@@ -6887,7 +6893,7 @@ fn create_session_persistence(
         .as_ref()
         .map(|envelope| envelope.payload.quick_access.clone());
     let imported_pins = if stored_quick_access.is_none() {
-        match explorer_shell_win::snapshot_windows_explorer_pinned_folders() {
+        match crate::shell::snapshot_windows_explorer_pinned_folders() {
             Ok(pins) => {
                 if !pins.is_empty() {
                     tracing::info!(

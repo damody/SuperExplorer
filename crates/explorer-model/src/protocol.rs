@@ -1421,6 +1421,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn base_icon_classifier_shares_normal_classes_and_preserves_special_identity() {
         let jpg_upper = icon_entry(1, r"C:\fixture\one.JPG", false);
         let jpg_lower = icon_entry(2, r"C:\fixture\two.jpg", false);

@@ -4162,7 +4162,7 @@ pub(crate) fn bookmark_history_dir() -> Option<std::path::PathBuf> {
     if cfg!(test) {
         return None;
     }
-    std::env::var_os("LOCALAPPDATA")
+    explorer_common::paths::local_app_data()
         .map(|root| std::path::PathBuf::from(root).join("RustGpuiExplorer\\bookmarks\\v1\\history"))
 }
 

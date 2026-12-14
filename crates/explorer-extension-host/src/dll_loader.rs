@@ -2321,6 +2321,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn direct_render_marker_clears_after_callback() {
         let directory = tempfile::tempdir().expect("marker directory");
         let root = directory.path().join("markers");

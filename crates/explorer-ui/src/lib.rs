@@ -34,6 +34,10 @@ pub mod file_view;
 mod fluent_assets;
 pub mod folder_options_window;
 pub mod folder_size_column;
+#[cfg(windows)]
+mod menu_input;
+#[cfg(not(windows))]
+#[path = "menu_input_stub.rs"]
 mod menu_input;
 mod preview_content;
 pub mod size_map_view;

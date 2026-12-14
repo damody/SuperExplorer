@@ -1,3 +1,5 @@
+// Windows-only crate: empty on other targets.
+#![cfg(windows)]
 #![cfg_attr(
     not(test),
     deny(

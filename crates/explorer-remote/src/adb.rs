@@ -2106,6 +2106,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn system_runner_captures_background_console_output() {
         let output = SystemAdbCommandRunner
             .run(
@@ -2120,6 +2121,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn system_runner_preserves_timeout() {
         let error = SystemAdbCommandRunner
             .run(
@@ -2137,6 +2139,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn system_runner_preserves_cancellation() {
         let cancellation = CancellationToken::new();
         cancellation.cancel();

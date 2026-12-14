@@ -1072,6 +1072,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn file_api_uses_each_invocations_captured_task_directory() {
         let files = Arc::new(FakeFileHost::default());
         let mut vm = LuaVm::new().expect("restricted VM");
@@ -1103,6 +1104,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn lua_can_call_deepseek_contract_and_write_atomic_txt() {
         let ai = Arc::new(FakeAiClient::default());
         ai.push_response(Ok(AiResponse {

@@ -1,3 +1,6 @@
+// Windows-only crate: on other targets it compiles to an empty library so
+// `cargo check --workspace` works everywhere (Linux uses explorer-shell-linux).
+#![cfg(windows)]
 #![cfg_attr(
     not(test),
     deny(
@@ -13,9 +16,6 @@
     clippy::must_use_candidate,
     reason = "Shell value factories and observations do not require universal consumption annotations"
 )]
-
-#[cfg(not(windows))]
-compile_error!("explorer-shell-win supports Windows targets only");
 
 mod clipboard;
 pub use clipboard::{

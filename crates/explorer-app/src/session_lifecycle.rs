@@ -419,6 +419,13 @@ fn intersection_area(left: PersistedRect, right: PersistedRect) -> i64 {
     i64::from(width.max(0)) * i64::from(height.max(0))
 }
 
+/// Linux: work areas come from the compositor; placement falls back to saved bounds.
+/// TODO(L3): derive from GPUI displays when restoring sessions across monitors.
+#[cfg(not(windows))]
+pub const fn primary_monitor_work_area() -> Option<MonitorWorkArea> {
+    None
+}
+
 /// Reads the current primary monitor work area, excluding the taskbar.
 #[cfg(windows)]
 #[allow(

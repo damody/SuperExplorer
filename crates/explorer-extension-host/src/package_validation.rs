@@ -2403,6 +2403,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn validates_source_manifest_with_real_ed25519_and_seals_immutable_generation() {
         let package = TestPackage::new();
         let key_pair = key_pair();
@@ -2583,6 +2584,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn rejects_unsafe_case_colliding_reparse_and_unlisted_content() {
         let key_pair = key_pair();
         for path in [
@@ -2728,6 +2730,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn activation_guard_rejects_prior_mutation_and_prevents_replacement_while_held() {
         let package = TestPackage::new();
         let key_pair = key_pair();
@@ -3000,6 +3003,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn debug_output_redacts_sealed_store_and_generation_paths() {
         let package = TestPackage::new();
         let key_pair = key_pair();

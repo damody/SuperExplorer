@@ -35,7 +35,7 @@ impl WindowsSessionStore {
     ///
     /// Returns unavailable when the Windows per-user application-data root is absent.
     pub fn from_environment(limits: RoadmapLimits) -> Result<Self, SessionStoreError> {
-        let local = std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
+        let local = explorer_common::paths::local_app_data().ok_or_else(|| {
             SessionStoreError::Unavailable("LOCALAPPDATA is not available".to_owned())
         })?;
         Ok(Self::at_root(

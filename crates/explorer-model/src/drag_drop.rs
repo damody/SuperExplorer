@@ -405,6 +405,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn left_drag_filesystem_default_matches_explorer_same_and_cross_volume_semantics() {
         let allowed = TransferEffects {
             copy: true,
@@ -477,6 +478,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn left_drag_rejects_self_descendant_and_same_parent_move_but_allows_copy() {
         let folder = std::path::PathBuf::from(r"C:\source\folder");
         assert!(!filesystem_drop_destination_is_valid(

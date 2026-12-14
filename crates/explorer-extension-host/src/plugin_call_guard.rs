@@ -1590,6 +1590,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn marker_is_present_before_callback_and_cleared_after_return() {
         let directory = tempfile::tempdir().expect("directory");
         let store = store(directory.path());
@@ -1644,6 +1645,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn abnormal_load_attempt_is_resuppressed_on_the_next_start() {
         const CHILD: &str = "SUPEREXPLORER_ABORT_DURING_LOAD_ATTEMPT";
         const ROOT: &str = "SUPEREXPLORER_LOAD_ATTEMPT_ROOT";
@@ -1696,6 +1698,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn typed_error_and_translated_panic_terminals_clear_markers() {
         let directory = tempfile::tempdir().expect("directory");
         let store = store(directory.path());
@@ -1713,6 +1716,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn create_or_clear_failure_fails_closed() {
         let directory = tempfile::tempdir().expect("directory");
         let primary = store(directory.path());
@@ -1734,6 +1738,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn recovered_incident_denies_matching_call_until_confirmed() {
         let directory = tempfile::tempdir().expect("directory");
         let original = store(directory.path());
@@ -1834,6 +1839,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn normal_open_drop_cleans_empty_launch_namespaces() {
         let root = tempfile::tempdir().expect("root");
         for _ in 0..4 {
@@ -2004,6 +2010,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn global_confirmation_quarantines_evidence_and_next_startup_is_clean() {
         let state = tempfile::tempdir().expect("state");
         let root = state.path().join("markers");

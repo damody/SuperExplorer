@@ -75,6 +75,11 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+/// Normalizes an archive member name to `/`-separated relative form.
+///
+/// # Errors
+///
+/// Returns `InvalidData` for absolute, traversing, control-character or oversized names.
 pub fn normalize_member(raw: &str) -> io::Result<String> {
     let raw = raw.replace('\\', "/");
     let raw = raw.strip_prefix("./").unwrap_or(&raw).trim_end_matches('/');
@@ -101,6 +106,13 @@ enum Backend {
     Tar(PathBuf),
 }
 
+#[cfg_attr(
+    not(windows),
+    allow(
+        clippy::unnecessary_wraps,
+        reason = "non-Windows always falls back to bsdtar; Windows can find no reader"
+    )
+)]
 fn backend() -> io::Result<Backend> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
@@ -300,7 +312,7 @@ fn parse_tar(text: &str) -> io::Result<Vec<ArchiveEntry>> {
         }
         let raw_member = rest.trim_start();
         // bsdtar escapes special names in its listing. Do not treat escapes as real paths.
-        if raw_member.contains("\\") {
+        if raw_member.contains('\\') {
             return Err(invalid("Unrepresentable archive member name"));
         }
         let member = normalize_member(raw_member)?;
@@ -326,6 +338,10 @@ fn decode_tar_output(bytes: Vec<u8>) -> io::Result<String> {
 }
 
 /// Decode legacy plain text using the same Windows system code page as native tools.
+///
+/// # Errors
+///
+/// Returns `InvalidData` when the bytes cannot be decoded.
 pub fn decode_legacy_text(bytes: &[u8]) -> io::Result<String> {
     decode_system_text(bytes)
 }
@@ -370,6 +386,11 @@ fn decode_system_text(_: &[u8]) -> io::Result<String> {
     Err(invalid("Archive listing is not UTF-8"))
 }
 
+/// Lists every member of an archive through 7-Zip or `tar`.
+///
+/// # Errors
+///
+/// Returns the reader, cancellation or listing-format error.
 pub fn list_archive(path: &Path, cancelled: &dyn Fn() -> bool) -> io::Result<Vec<ArchiveEntry>> {
     list_with_backend(path, backend()?, cancelled)
 }
@@ -411,6 +432,11 @@ fn list_with_backend(
     Ok(entries)
 }
 
+/// Direct children of `parent` within a listed archive.
+///
+/// # Errors
+///
+/// Returns `InvalidData` when `parent` is not a valid member name.
 pub fn children(entries: &[ArchiveEntry], parent: &str) -> io::Result<Vec<ArchiveEntry>> {
     let prefix = if parent.is_empty() {
         String::new()
@@ -457,6 +483,10 @@ pub fn children(entries: &[ArchiveEntry], parent: &str) -> io::Result<Vec<Archiv
 }
 
 /// Preview a member prefix or read a complete member with a strict byte quota.
+///
+/// # Errors
+///
+/// Returns the reader, quota, cancellation or member-name error.
 pub fn read_member(
     path: &ArchivePath,
     cap: usize,

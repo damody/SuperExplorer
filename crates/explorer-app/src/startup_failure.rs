@@ -1,6 +1,7 @@
 //! Report failures even when setup launched the application without a console.
 use explorer_common::{DiagnosticsConfig, ErrorSeverity, record_process_error_message};
 use std::path::Path;
+#[cfg(windows)]
 use windows::{
     Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
     core::PCWSTR,
@@ -30,6 +31,15 @@ pub(super) fn report(stage: &str, reason: &str, log: Option<&Path>) {
         .into_iter()
         .find(|path| path.is_file());
     let text = message(stage, reason, log.or(fallback.as_deref()));
+    #[cfg(windows)]
+    show_message_box(&text);
+    // Linux: the reason is already on stderr and in the diagnostics log.
+    #[cfg(not(windows))]
+    drop(text);
+}
+
+#[cfg(windows)]
+fn show_message_box(text: &str) {
     let text: Vec<u16> = text
         .replace('\0', " ")
         .encode_utf16()

@@ -10282,7 +10282,7 @@ fn recent_visits_path() -> Option<std::path::PathBuf> {
     if cfg!(test) {
         return None;
     }
-    std::env::var_os("LOCALAPPDATA").map(|root| {
+    explorer_common::paths::local_app_data().map(|root| {
         std::path::PathBuf::from(root).join("RustGpuiExplorer\\history\\v1\\visits.json")
     })
 }
@@ -10392,7 +10392,7 @@ fn run_log_path() -> Option<std::path::PathBuf> {
     if cfg!(test) {
         return None;
     }
-    std::env::var_os("LOCALAPPDATA")
+    explorer_common::paths::local_app_data()
         .map(|root| std::path::PathBuf::from(root).join("RustGpuiExplorer\\history\\v1\\runs.json"))
 }
 

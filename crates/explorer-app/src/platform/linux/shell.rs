@@ -1,0 +1,421 @@
+//! Linux implementation of the `explorer_shell_win` surface the application composes.
+//!
+//! On Windows `crate::shell` is a plain re-export of `explorer_shell_win`; on Linux it is this
+//! module. Items keep the Windows names so the composition root stays platform-neutral; each
+//! stub names the porting phase (see docs/UBUNTU_SUPPORT_PLAN.md) that replaces it.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        mpsc::{Receiver, SyncSender},
+    },
+    time::{Duration, Instant},
+};
+
+use explorer_common::{ExplorerError, ExplorerErrorKind};
+use explorer_model::{
+    CancellationToken, ClipboardMode, DragEffect, ExplorerCommand, ExplorerEvent, ExplorerService,
+    ExplorerServiceError, ItemDescriptor, LocationDescriptor, LockOwner,
+    LockOwnerDiscoveryRequest, LockOwnerDiscoveryTerminal, PersistedQuickAccessPin,
+    SearchEngineAvailability, SearchEngineFacts, ShellNewItemDescriptor,
+};
+use explorer_shell_linux::LinuxShellService;
+
+fn unsupported(operation: &str, phase: &str) -> ExplorerError {
+    ExplorerError::new(
+        ExplorerErrorKind::Availability,
+        operation,
+        false,
+        "此平台尚未支援這項功能。",
+        format!(
+            "{}: {operation} (planned for {phase})",
+            explorer_shell_linux::UNSUPPORTED_ON_LINUX_OPERATION_PREFIX
+        ),
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Service handle (Windows: the Shell STA).
+
+/// Startup/shutdown failure of the platform shell service.
+#[derive(Debug, thiserror::Error)]
+pub enum ShellStaError {
+    #[error("failed to start the Linux shell service: {0}")]
+    Spawn(#[source] std::io::Error),
+}
+
+/// Owns the [`LinuxShellService`]; mirrors `ShellStaHandle`'s lifecycle API.
+pub struct ShellStaHandle {
+    service: Arc<LinuxShellService>,
+}
+
+impl ShellStaHandle {
+    /// # Errors
+    ///
+    /// Returns [`ShellStaError::Spawn`] when the dispatcher thread cannot start.
+    pub fn start() -> Result<Self, ShellStaError> {
+        Ok(Self {
+            service: Arc::new(LinuxShellService::start().map_err(ShellStaError::Spawn)?),
+        })
+    }
+
+    /// Workers are detached per request and exit with the process.
+    ///
+    /// # Errors
+    ///
+    /// Never fails on Linux.
+    pub const fn shutdown_and_join(&self, _timeout: Duration) -> Result<(), ShellStaError> {
+        Ok(())
+    }
+}
+
+impl ExplorerService for ShellStaHandle {
+    fn submit(&self, command: ExplorerCommand) -> Result<(), ExplorerServiceError> {
+        self.service.submit(command)
+    }
+
+    fn try_recv(&self) -> Result<Option<ExplorerEvent>, ExplorerServiceError> {
+        self.service.try_recv()
+    }
+}
+
+/// Windows installs a vectored exception logger; Rust panics are already logged on Linux.
+pub const fn install_native_crash_log() {}
+
+/// Describes the platform boundary without exposing native types to consumers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShellPlatform {
+    pub requires_sta: bool,
+}
+
+impl ShellPlatform {
+    pub const fn linux() -> Self {
+        Self {
+            requires_sta: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Opening items and terminals.
+
+/// Opens a location with its default application without blocking the caller.
+///
+/// # Errors
+///
+/// Returns an error for non-filesystem locations or when no launcher can be spawned.
+pub fn open_default_detached(descriptor: LocationDescriptor) -> Result<(), ExplorerError> {
+    let Some(path) = descriptor.path() else {
+        return Err(unsupported("open item", "L3"));
+    };
+    explorer_shell_linux::open_default_detached(path).map_err(|error| {
+        ExplorerError::new(
+            ExplorerErrorKind::Availability,
+            "open item",
+            true,
+            "找不到可開啟這個檔案的應用程式。",
+            error.to_string(),
+        )
+    })
+}
+
+/// Opens a terminal emulator in `working_directory`. TODO(L2): honour the desktop's default
+/// terminal (gsettings / `$TERMINAL`); `x-terminal-emulator` is the Debian alternative.
+///
+/// # Errors
+///
+/// Returns the spawn error when no terminal emulator can be started.
+pub fn launch_command_prompt(working_directory: Option<&Path>) -> std::io::Result<()> {
+    let mut last_error = std::io::Error::new(std::io::ErrorKind::NotFound, "no terminal found");
+    for program in ["x-terminal-emulator", "gnome-terminal", "konsole", "xterm"] {
+        let mut command = std::process::Command::new(program);
+        if let Some(directory) = working_directory {
+            command.current_dir(directory);
+        }
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        match command.spawn() {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(());
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Clipboard and drag & drop. TODO(L1): `text/uri-list` / `x-special/gnome-copied-files`.
+
+pub const fn native_clipboard_sequence() -> u32 {
+    0
+}
+
+/// # Errors
+///
+/// Always: the Linux file clipboard is not implemented yet (L1).
+pub fn read_native_file_clipboard_with_token()
+-> Result<Option<(Vec<ItemDescriptor>, ClipboardMode, Option<[u8; 32]>)>, ExplorerError> {
+    Ok(None)
+}
+
+/// # Errors
+///
+/// Always: the Linux file clipboard is not implemented yet (L1).
+pub fn publish_native_file_clipboard_with_token(
+    _items: Vec<ItemDescriptor>,
+    _mode: ClipboardMode,
+    _token: Option<[u8; 32]>,
+) -> Result<(), ExplorerError> {
+    Err(unsupported("publish file clipboard", "L1"))
+}
+
+/// Shift selects move, like Explorer. TODO(L1): read modifier state from the drag source.
+pub const fn requested_cross_filesystem_drag_effect() -> DragEffect {
+    DragEffect::Copy
+}
+
+pub const fn take_last_native_drag_effect() -> Option<DragEffect> {
+    None
+}
+
+/// Drag start distance in physical pixels (GTK's default `gtk-dnd-drag-threshold` is 8).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SystemDragThreshold {
+    pub x: i32,
+    pub y: i32,
+}
+
+impl SystemDragThreshold {
+    pub const fn current() -> Self {
+        Self { x: 8, y: 8 }
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "drag metrics are small integral values"
+    )]
+    pub fn logical_at_scale(self, scale: f32) -> (f32, f32) {
+        let scale = if scale.is_finite() {
+            scale.max(0.01)
+        } else {
+            1.0
+        };
+        (self.x as f32 / scale, self.y as f32 / scale)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Owned popup menus (details-column header menu). TODO(L2): GPUI-drawn popup.
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OwnedPopupActivation {
+    #[default]
+    Terminal,
+    PersistentToggle,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OwnedPopupMenuItem {
+    pub label: String,
+    pub checked: bool,
+    pub enabled: bool,
+    pub activation: OwnedPopupActivation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OwnedPopupMenuEntry {
+    Item(OwnedPopupMenuItem),
+    Separator,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PersistentPopupEvent {
+    pub session_id: u64,
+    pub command_index: usize,
+    pub checked: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PersistentPopupPublisher {
+    _tx: SyncSender<PersistentPopupEvent>,
+}
+
+pub fn persistent_popup_session(
+    _session_id: u64,
+) -> (PersistentPopupPublisher, Receiver<PersistentPopupEvent>) {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    (PersistentPopupPublisher { _tx: tx }, rx)
+}
+
+/// # Errors
+///
+/// Always: native popup menus are Win32-only; the UI keeps its in-window menus.
+pub fn show_owned_popup_menu_with_persistence(
+    _owner_window: u64,
+    _x: i32,
+    _y: i32,
+    _entries: &[OwnedPopupMenuEntry],
+    _dark: bool,
+    _immersive: bool,
+    _persistence: Option<&PersistentPopupPublisher>,
+) -> Result<Option<usize>, ExplorerError> {
+    Err(unsupported("show owned popup menu", "L2"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lock owners. TODO(L3): `/proc/*/fd`, `/proc/*/cwd`, `/proc/*/maps`.
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CurrentDirectoryOwnerMatch {
+    pub resource_index: usize,
+    pub owners: Vec<LockOwner>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CurrentDirectoryOwnerBatchTerminal {
+    Complete(Vec<CurrentDirectoryOwnerMatch>),
+    Cancelled,
+    DeadlineElapsed,
+    Unavailable(ExplorerError),
+}
+
+pub fn discover_current_directory_owners_read_only(
+    _resources: &[PathBuf],
+    _is_cancelled: &(dyn Fn() -> bool + Sync),
+    _deadline: Option<Instant>,
+) -> CurrentDirectoryOwnerBatchTerminal {
+    CurrentDirectoryOwnerBatchTerminal::Unavailable(unsupported("discover lock owners", "L3"))
+}
+
+pub fn discover_lock_owners_read_only(
+    _request: &LockOwnerDiscoveryRequest,
+    _cancellation: &CancellationToken,
+) -> LockOwnerDiscoveryTerminal {
+    LockOwnerDiscoveryTerminal::Failed(unsupported("discover lock owners", "L3"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Search, folder index, caches.
+
+/// MFT and Everything do not exist on Linux; file enumeration works for local paths.
+/// TODO(L3): optional `plocate`.
+pub fn probe_search_engine_availability(location: &LocationDescriptor) -> SearchEngineAvailability {
+    SearchEngineAvailability::from_facts(SearchEngineFacts {
+        has_local_filesystem_path: location.path().is_some(),
+        everything_available: false,
+        mft_index_available: false,
+    })
+    .for_location(location)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexedFolderEntryV1 {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub is_directory: bool,
+}
+
+/// # Errors
+///
+/// Always: the Everything index is Windows-only. TODO(L3): Linux folder-size service.
+pub fn query_folder_index(
+    _root: &Path,
+    _max_entries: usize,
+    _cancelled: impl Fn() -> bool,
+) -> Result<Vec<IndexedFolderEntryV1>, String> {
+    Err("Everything 索引只在 Windows 提供。".to_owned())
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ShellDiskCacheStatsV1 {
+    pub bytes: u64,
+    pub limit_bytes: u64,
+    pub entries: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub rejections: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Bc7PipelineStatsV1 {
+    pub active_encoders: u64,
+    pub peak_active_encoders: u64,
+    pub active_staging_bytes: u64,
+    pub peak_staging_bytes: u64,
+    pub encode_count: u64,
+    pub encode_errors: u64,
+    pub total_encode_micros: u64,
+    pub max_encode_micros: u64,
+    pub staging_limit_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Bc7JobStatsV1 {
+    pub queued_jobs: u64,
+    pub queue_limit: u64,
+    pub peak_queued_jobs: u64,
+    pub active_jobs: u64,
+    pub concurrency_limit: u64,
+    pub peak_active_jobs: u64,
+    pub reserved_staging_bytes: u64,
+    pub staging_limit_bytes: u64,
+    pub peak_reserved_staging_bytes: u64,
+    pub submitted_jobs: u64,
+    pub completed_jobs: u64,
+    pub duplicate_jobs: u64,
+    pub overload_rejections: u64,
+    pub oversized_rejections: u64,
+    pub cancelled_jobs: u64,
+    pub stale_jobs: u64,
+    pub persist_errors: u64,
+    pub fallbacks: u64,
+}
+
+/// TODO(L2): report the Linux icon/thumbnail caches.
+pub fn icon_disk_cache_stats() -> ShellDiskCacheStatsV1 {
+    ShellDiskCacheStatsV1::default()
+}
+
+pub fn thumbnail_disk_cache_stats() -> ShellDiskCacheStatsV1 {
+    ShellDiskCacheStatsV1::default()
+}
+
+pub fn bc7_pipeline_stats() -> Bc7PipelineStatsV1 {
+    Bc7PipelineStatsV1::default()
+}
+
+pub fn bc7_job_stats() -> Bc7JobStatsV1 {
+    Bc7JobStatsV1::default()
+}
+
+pub const fn set_shell_disk_cache_limits(_icon_bytes: u64, _thumbnail_bytes: u64) {}
+
+pub const fn set_shell_bc7_runtime_gates(_icon_enabled: bool, _thumbnail_enabled: bool) {}
+
+// ---------------------------------------------------------------------------------------------
+// Windows-only integrations with no Linux counterpart.
+
+pub const fn tortoise_git_is_installed() -> bool {
+    false
+}
+
+/// TODO(L2): `~/Templates` (XDG_TEMPLATES_DIR) entries as "New" items.
+pub fn registered_shell_new_items_in_worker() -> Vec<ShellNewItemDescriptor> {
+    Vec::new()
+}
+
+/// TODO(L3): import GTK bookmarks (`~/.config/gtk-3.0/bookmarks`) into Quick Access.
+///
+/// # Errors
+///
+/// Never fails on Linux; there are no File Explorer pins to import.
+pub fn snapshot_windows_explorer_pinned_folders() -> Result<Vec<PersistedQuickAccessPin>, String> {
+    Ok(Vec::new())
+}

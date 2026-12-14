@@ -149,6 +149,7 @@ fn validate(fixture: &Fixture) -> Vec<PackageValidationResultV1> {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
 fn built_in_signed_package_is_sealed_resolved_and_activation_guarded() {
     let fixture = fixture(Vec::new());
     let validated = validate(&fixture);

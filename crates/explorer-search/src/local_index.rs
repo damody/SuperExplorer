@@ -41,7 +41,7 @@ impl Default for LazyIndexConfig {
 }
 
 pub fn default_index_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
+    explorer_common::paths::local_app_data()
         .map(PathBuf::from)
         .map(|root| {
             root.join("RustGpuiExplorer")
@@ -626,6 +626,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn cached_scope_does_not_include_similar_sibling_prefix() {
         let folder = tempdir().unwrap();
         let foo = folder.path().join("foo");
@@ -654,6 +655,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn shallow_refresh_deletes_missing_children_and_storage_bounds_are_partial() {
         let folder = tempdir().unwrap();
         let parent = folder.path().join("viewed");

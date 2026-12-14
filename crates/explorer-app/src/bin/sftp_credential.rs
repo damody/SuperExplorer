@@ -1,14 +1,16 @@
-//! Small credential-vault helper for SFTP profiles; secrets never enter argv or profile JSON.
+//! Small credential-vault helper for SFTP profiles (Windows Credential Manager).
+//! The implementation is Windows-only; other targets build a stub that exits with an error.
 
+#[cfg(windows)]
+#[path = "../platform/windows/bin_sftp_credential.rs"]
+mod windows_main;
+
+#[cfg(windows)]
 fn main() -> anyhow::Result<()> {
-    let alias = std::env::args()
-        .nth(1)
-        .ok_or_else(|| anyhow::anyhow!("usage: sftp_credential <profile-alias>"))?;
-    let secret = rpassword::prompt_password("SFTP password: ")?;
-    explorer_automation_win::store_windows_credential(
-        &format!("SuperExplorer/SFTP/{alias}"),
-        secret,
-    )?;
-    println!("SFTP credential stored for profile {alias}");
-    Ok(())
+    windows_main::main()
+}
+
+#[cfg(not(windows))]
+fn main() -> anyhow::Result<()> {
+    anyhow::bail!("this tool is only available on Windows")
 }

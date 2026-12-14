@@ -332,6 +332,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn native_host_captures_background_console_output() {
         let request = ProcessRequest {
             executable: PathBuf::from("where.exe"),

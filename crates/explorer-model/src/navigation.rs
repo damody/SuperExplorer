@@ -3084,6 +3084,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn filesystem_breadcrumbs_distinguish_drive_folder_and_archive_icons() {
         let address = AddressBarState::for_entry(&HistoryEntry::new(
             LocationDescriptor::file_system(r"D:\fixture\bundle.zip"),
@@ -3211,6 +3212,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn breadcrumb_roving_focus_menu_pages_and_typeahead_are_tab_local_state() {
         let initial = HistoryEntry::new(location("Current"), "Current");
         let mut address = AddressBarState::for_entry(&initial);

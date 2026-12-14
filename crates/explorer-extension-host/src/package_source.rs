@@ -795,6 +795,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn built_in_unsigned_is_rejected_and_local_unsigned_is_sealed() {
         let temp = TempDir::new().expect("temporary source root");
         let root = temp.path().join("packages");

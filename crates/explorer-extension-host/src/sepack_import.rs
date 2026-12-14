@@ -2297,6 +2297,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn scratch_cleanup_failure_never_rolls_back_a_sealed_package_and_retry_is_unique() {
         let source = tempfile::tempdir().expect("temporary source root");
         let sealed = tempfile::tempdir().expect("temporary sealed root");

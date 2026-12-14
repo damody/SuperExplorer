@@ -130,7 +130,7 @@ fn overflowing_tabs_show_a_horizontal_scrollbar_and_keep_caption_buttons(cx: &mu
     let minimize = visual
         .debug_bounds(CAPTION_MINIMIZE_ID)
         .expect("minimize caption is rendered");
-    let drag = visual
+    let _drag = visual
         .debug_bounds(WINDOW_DRAG_REGION_ID)
         .expect("drag region is rendered");
     assert!(

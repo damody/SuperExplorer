@@ -8,12 +8,22 @@
         clippy::unimplemented
     )
 )]
+// TODO(L4): the DLL loader, SEH guard and job-object paths are Windows-only today; their
+// portable helpers look unused on other targets until the `.so` host lands.
+#![cfg_attr(
+    not(windows),
+    allow(dead_code, unused_imports, unused_mut, unused_variables)
+)]
 //! Process-resident extension-host composition seam.
 //!
 //! This crate validates sealed packages and the data-only v1 ABI contract,
 //! dispatches registrar and provider callbacks, and owns feature lifecycle,
 //! bounded result transport, cache, and UI-ingress composition.
 
+#[cfg(windows)]
+mod bundled_tool;
+#[cfg(not(windows))]
+#[path = "bundled_tool_stub.rs"]
 mod bundled_tool;
 mod column_aggregate_router;
 mod column_authority_registry;
@@ -886,7 +896,16 @@ impl ExtensionHost {
             {
                 return Err(ExtensionHostStartErrorV1::QueuedDeveloperArchivesRequireEnabledMode);
             }
-            self.runtime = self.startup_runtime()?;
+            #[cfg(any(windows, test, feature = "integration-test-support"))]
+            {
+                self.runtime = self.startup_runtime()?;
+            }
+            // TODO(L4): Linux package storage and sealing. Until then the host starts with no
+            // packages instead of failing application startup.
+            #[cfg(not(any(windows, test, feature = "integration-test-support")))]
+            {
+                self.runtime = None;
+            }
             self.state = LifecycleState::Running;
         }
         Ok(())
@@ -1802,6 +1821,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn host_start_and_shutdown_transition_exactly_once() {
         let mut host = ExtensionHost::new();
 
