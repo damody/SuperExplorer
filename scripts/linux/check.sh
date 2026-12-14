@@ -64,7 +64,8 @@ run_cargo() {
     if [[ $heavy -eq 1 ]]; then
         flock -o "$heavy_lock" systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 cargo "$@"
     else
-        systemd-run --user --scope -q -p MemoryMax=4G -p MemorySwapMax=0 cargo "$@" -j 4
+        # -j must precede any `--` that forwards arguments to clippy or the test harness.
+        systemd-run --user --scope -q -p MemoryMax=4G -p MemorySwapMax=0 cargo "$1" -j 4 "${@:2}"
     fi
 }
 
