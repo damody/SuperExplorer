@@ -1756,6 +1756,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "explorer-freedesktop"
+version = "0.1.0"
+dependencies = [
+ "explorer-common",
+ "explorer-model",
+ "image",
+ "md5",
+ "png 0.18.1",
+ "resvg",
+ "tempfile",
+]
+
+[[package]]
 name = "explorer-i18n"
 version = "0.1.0"
 dependencies = [
@@ -1774,6 +1787,18 @@ dependencies = [
  "crossbeam-channel",
  "explorer-common",
  "explorer-model",
+]
+
+[[package]]
+name = "explorer-linux-fileops"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "explorer-common",
+ "explorer-model",
+ "libc",
+ "tempfile",
+ "tracing",
 ]
 
 [[package]]
