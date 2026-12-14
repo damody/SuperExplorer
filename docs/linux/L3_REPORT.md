@@ -16,7 +16,7 @@
 | 快速存取首次匯入 GTK bookmarks | `explorer-app/src/platform/linux/shell.rs` | ✅ |
 | 導覽窗格 Linux 版、掛載列 ⏏ 退出 | `explorer-ui/src/navigation_pane_linux.rs`、`chrome.rs`、`lib.rs` | ✅ |
 | 搜尋引擎設定的 Linux 標籤 | `explorer-ui/src/chrome.rs` | ✅ |
-| 內容視窗：擁有者／群組／rwx／symlink 目標 | `explorer-ui/src/remote_properties_window.rs`、`state.rs`、`lib.rs` | ✅ 顯示與勾選；套用 chmod 需 L1 接上 `ExecuteFileOperation` |
+| 內容視窗：擁有者／群組／rwx／symlink 目標、chmod | `explorer-ui/src/remote_properties_window.rs`、`state.rs`、`lib.rs` | ✅ |
 | 新字串 12 個 × 20 語系 | `crates/explorer-i18n/locales/*` | ✅（`catalog_complete` 通過） |
 
 ## 2. 測試
@@ -48,7 +48,7 @@
 | 按 ⏏：UDisks2 卸載，提示「L3TEST was ejected and can be removed safely.」，列表與導覽窗格移除該項 | `images/l3_eject_done.png` | ✅ |
 | 子資料夾內新增 2 MB＋1 個資料夾後按重新整理：`build` 2.9 MB→4.8 MB、檔案 1→2、資料夾 0→1，該批 0 ms（只重掃髒目錄） | `images/l3_folder_size_refresh.png` | ✅ |
 | 搜尋 `port`：4 筆（資料夾、symlink、.md、子資料夾內 .txt） | `images/l3_search_enumeration.png` | ✅（遠端注入的前兩個字元在焦點切換前遺失，實際查詢是 `port`） |
-| Alt+Enter 內容：擁有者、群組、權限 0640、rwx 勾選（改成 0644 即時反映） | `images/l3_properties_permissions.png` | ✅ 顯示；按確定後由 `ExecuteFileOperation` 執行，master 上 L1 還是 stub（回「planned for L1」），L1 接上後即生效 |
+| Alt+Enter 內容：擁有者、群組、權限 0640、rwx 勾選；勾 Others 讀取按確定 → 檔案實際變成 0644（合入 L1 的 `ExecuteFileOperation` 後重驗） | `images/l3_properties_permissions.png` | ✅ |
 | 深色：隔離 session 設 `prefer-dark` → 視窗轉深色；設回 `default` → 轉回淺色 | `images/l3_theme_dark.png`、`images/l3_theme_light.png` | ✅ |
 | 鎖定行程 | — | GUI 入口（右鍵「關閉使用中的程式」、擴充欄位選單）走 L2 的右鍵/彈出選單，目前 Linux 仍未支援；以 `tests/l3_service.rs` 透過 `LinuxShellService` 驗證：真實 `tail -f` 被找到、`can_close`、SIGTERM 關閉回 `Closed` |
 
@@ -66,8 +66,7 @@
 
 ## 5. 已知限制與交接
 
-- **鎖定行程、內容視窗的 chmod 套用**分別等 L2（右鍵／彈出選單）與 L1（`ExecuteFileOperation`）接上；
-  本線的服務與函式庫都已就緒並有測試。
+- **鎖定行程的 GUI 入口**等 L2 的右鍵／彈出選單；本線的服務與函式庫都已就緒並有測試。
 - 資料夾大小快取只在記憶體：Linux 沒有 USN journal，重開 app 後無法證明舊數字仍正確，所以不寫 sqlite。
   inotify watch 預算為 `max_user_watches/4`（本機 16384）；超過預算的目錄 30 秒後重掃。
 - 和 Windows 一樣，資料夾大小欄在使用者重新整理時才重新查詢；差別只在 Linux 由 inotify 保證重查只掃變動的目錄。
