@@ -867,7 +867,22 @@ fn ensure_staging_free_space(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn ensure_staging_free_space(path: &Path) -> Result<()> {
+    let stats = rustix::fs::statvfs(path).context("staging volume capacity is unavailable")?;
+    let available = stats.f_bavail.saturating_mul(stats.f_frsize);
+    let total = stats.f_blocks.saturating_mul(stats.f_frsize);
+    if total == 0 {
+        bail!("staging volume capacity is unavailable");
+    }
+    let reserve = crate::provider::MINIMUM_FREE_SPACE_RESERVE_BYTES.max(total / 20);
+    if available <= reserve {
+        bail!("staging volume free-space reserve would be violated");
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn ensure_staging_free_space(_: &Path) -> Result<()> {
     Ok(())
 }

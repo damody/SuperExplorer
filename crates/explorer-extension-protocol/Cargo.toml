@@ -13,5 +13,11 @@ abi_stable.workspace = true
 explorer-common = { path = "../explorer-common" }
 thiserror.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs", "net", "process", "thread"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

@@ -1106,7 +1106,7 @@ pub(crate) fn load_single_plugin_visual_column_runtime(
     }
     if !path
         .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("dll"))
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(NATIVE_LIBRARY_EXTENSION))
     {
         return Err(SinglePluginLoadErrorV1::PathMustBeDll);
     }
@@ -1614,8 +1614,8 @@ pub(crate) enum ExtensionDllLoadErrorV1 {
     /// The sealed generation could not be revalidated and leased for loading.
     #[error("could not open a sealed package activation guard: {0}")]
     ActivationGuard(#[source] PackageValidationErrorV1),
-    /// The current host is not Windows, which is the only supported native-DLL host.
-    #[error("native extension DLL loading is supported only on Windows")]
+    /// The current host has no native-library loader (only Windows and Unix do).
+    #[error("native extension library loading is not supported on this platform")]
     UnsupportedPlatform,
     /// Windows rejected loading the sealed DLL with restricted dependency search.
     #[error("could not load Rust DLL for entrypoint {entrypoint_id:?}: {source}")]
@@ -1739,7 +1739,74 @@ fn load_root_from_path(
         })
 }
 
-#[cfg(not(windows))]
+/// File extension of a native plugin library on this host (`dll` / `so`).
+pub(crate) const NATIVE_LIBRARY_EXTENSION: &str = if cfg!(windows) { "dll" } else { "so" };
+
+/// Linux `.so` counterpart of the restricted-search `LoadLibraryExW` above.
+///
+/// The path is absolute (validated by callers), so `dlopen` never consults `LD_LIBRARY_PATH` or
+/// the default search path for the plugin itself. `RTLD_NOW` resolves every symbol up front so a
+/// missing import fails here instead of on the first callback, and `RTLD_LOCAL` keeps the
+/// plugin's symbols out of the global namespace other plugins resolve against. Sealed package
+/// directories are read-only while an activation guard is held, so the mapped bytes are the
+/// validated ones.
+#[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "the absolute .so path and abi_stable exported header are validated before their references escape"
+)]
+fn load_root_from_path(
+    path: &Path,
+    entrypoint_id: &str,
+) -> Result<ExtensionRootModuleV1_Ref, ExtensionDllLoadErrorV1> {
+    use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
+
+    debug_assert!(path.is_absolute(), "plugin paths are validated as absolute");
+    // SAFETY: loading runs the library's ELF constructors. Callers only reach this with a
+    // validated sealed payload or an explicitly selected developer plugin, inside the native
+    // call guard that records a crash marker first.
+    let library =
+        unsafe { Library::open(Some(path), RTLD_NOW | RTLD_LOCAL) }.map_err(|source| {
+            ExtensionDllLoadErrorV1::DynamicLibraryLoad {
+                entrypoint_id: entrypoint_id.to_owned(),
+                source,
+            }
+        })?;
+
+    // Same no-unload rule as Windows: root fields can point into the mapping.
+    let library: &'static Library = Box::leak(Box::new(library));
+    let header = unsafe {
+        *library
+            .get::<AbiHeaderRef>(ROOT_MODULE_LOADER_NAME_WITH_NUL.as_bytes())
+            .map_err(|source| ExtensionDllLoadErrorV1::DynamicLibraryLoad {
+                entrypoint_id: entrypoint_id.to_owned(),
+                source,
+            })?
+    }
+    .upgrade()
+    .map_err(|source| ExtensionDllLoadErrorV1::AbiStable {
+        entrypoint_id: entrypoint_id.to_owned(),
+        source,
+    })?;
+    header
+        .ensure_layout::<ExtensionRootModuleV1_Ref>()
+        .map_err(|source| ExtensionDllLoadErrorV1::AbiStable {
+            entrypoint_id: entrypoint_id.to_owned(),
+            source,
+        })?;
+    unsafe { header.init_root_module_with_unchecked_layout::<ExtensionRootModuleV1_Ref>() }
+        .map_err(|source| ExtensionDllLoadErrorV1::AbiStable {
+            entrypoint_id: entrypoint_id.to_owned(),
+            source,
+        })?
+        .initialization()
+        .map_err(|source| ExtensionDllLoadErrorV1::AbiStable {
+            entrypoint_id: entrypoint_id.to_owned(),
+            source,
+        })
+}
+
+#[cfg(not(any(windows, unix)))]
 fn load_root_from_path(
     _: &Path,
     _: &str,
@@ -2356,7 +2423,7 @@ mod tests {
                 "manifest_version": 1,
                 "package": { "id": "example.loader", "version": "1.0.0" },
                 "publisher": { "id": "example.publisher", "display_name": "Example Publisher", "contacts": [{ "kind": "email", "value": "support@example.invalid", "purposes": ["support"] }] },
-                "sdk": { "bundle_id": "dev.20260802", "target": "x86_64-pc-windows-msvc", "abi_schema": explorer_extension_api::ABI_SCHEMA_V1.revision(), "gpui": gpui, "ui_abi_fingerprint": fingerprint },
+                "sdk": { "bundle_id": "dev.20260802", "target": crate::package_validation::HOST_TARGET_V1, "abi_schema": explorer_extension_api::ABI_SCHEMA_V1.revision(), "gpui": gpui, "ui_abi_fingerprint": fingerprint },
                 "rust": [{ "id": "native", "entrypoint": "native/plugin.dll", "root_contract_id": { "namespace": 1_397_030_913, "value": 1 }, "sdk_major": entry_sdk_major }],
                 "lua": [], "skins": [], "locales": [], "tools": [], "features": [], "dependencies": [],
                 "payloads": [{ "path": "native/plugin.dll", "size": 1, "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "kind": "rust_dll" }],
