@@ -315,3 +315,5 @@ status-paste-unsupported = Não é possível colar: a área de transferência n�
 status-paste-orphaned = Não é possível colar: o aplicativo de onde os arquivos foram copiados foi fechado, então a área de transferência não os contém mais. Copie-os novamente.
 status-paste-modal = Não é possível colar: feche primeiro a caixa de diálogo ativa.
 status-paste-focus = Não é possível colar arquivos aqui: dê foco primeiro à lista de arquivos de destino.
+status-mount-ejected = { $name } foi ejetado e pode ser removido com segurança.
+status-mount-eject-failed = Não foi possível ejetar { $name }: { $reason }

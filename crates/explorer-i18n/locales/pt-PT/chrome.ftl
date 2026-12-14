@@ -246,3 +246,5 @@ chrome-show-proportional-bar = Mostrar barra proporcional
 chrome-show-comment-blank-detail = Mostrar comentários e linhas em branco
 chrome-tab-strip-vscroll = Barra de deslocamento vertical da barra de separadores
 chrome-new-bookmark-toolbar-folder = Nova pasta da barra de marcadores
+nav-file-system = Sistema de ficheiros
+nav-eject = Ejetar

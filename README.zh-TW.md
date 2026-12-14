@@ -63,7 +63,7 @@
 
 ## 系統需求
 
-- Windows 11 x64。
+- Windows 11 x64（Ubuntu 請見 [Linux（Ubuntu）](#linuxubuntu)）。
 - 支援 submodule 的 [Git](https://git-scm.com/)。
 - Rust `1.85.0` 以上版本，使用 `x86_64-pc-windows-msvc` 工具鏈。
 - Visual Studio 2022 Build Tools 或 Visual Studio，並安裝「使用 C++ 的桌面開發」工作負載。
@@ -131,6 +131,57 @@ Windows 圖形介面與視覺檢查需要互動式桌面工作階段。常用進
 
 完整流程請參閱[手動測試](docs/MANUAL_TESTS.md)與[視覺測試](docs/VISUAL_TESTING.md)。
 
+## Linux（Ubuntu）
+
+SuperExplorer 也能在 Ubuntu 24.04 以上（x86_64，X11 與 Wayland）建置與執行，介面同樣是
+GPUI，平台功能改用 freedesktop 對應機制。移植進度見
+[docs/UBUNTU_SUPPORT_PLAN.md](docs/UBUNTU_SUPPORT_PLAN.md) 與 [docs/linux/](docs/linux/)。
+
+### 建置需求
+
+```bash
+sudo apt install build-essential pkg-config libssl-dev libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libvulkan-dev libzstd-dev mesa-vulkan-drivers
+```
+
+Rust 工具鏈由 `rustup` 依 `rust-toolchain.toml` 安裝。可選的執行期工具：`adb`（Android
+資料夾）、`7zip` 或 `p7zip-full`（壓縮檔瀏覽；`libarchive-tools` 亦可），以及 GNOME Keyring
+或 KWallet 等 Secret Service 金鑰圈，用來記住 SFTP／FTP／Google 雲端硬碟的憑證（沒有時改存
+`~/.local/share/superexplorer` 下僅擁有者可讀的加密檔）。
+
+### 建置與執行
+
+```bash
+git clone --recurse-submodules https://github.com/damody/SuperExplorer.git
+cd SuperExplorer
+cargo run -p explorer-app --bin SuperExplorer
+```
+
+`scripts/linux/check.sh` 會跑格式檢查、`cargo check`、Clippy 與測試（`-p <crate>` 只檢查單一
+crate）；`scripts/linux/build-plugins.sh` 把官方外掛建成 `.so` 套件。
+
+### 打包與安裝
+
+```bash
+scripts/linux/package.sh
+```
+
+輸出到 `target/linux-package/`：
+
+- `superexplorer_<version>-1_amd64.deb`（需先 `cargo install cargo-deb`），用
+  `sudo apt install ./superexplorer_*.deb` 安裝：`/usr/bin/superexplorer`、桌面項目、hicolor
+  圖示，以及 `/usr/lib/superexplorer/plugins` 下的官方外掛。
+- `superexplorer-<version>-linux-x86_64.tar.gz`，內含 `install.sh`（預設裝到 `~/.local`，
+  `--system` 裝到 `/usr/local`，`--uninstall` 移除）。
+
+桌面項目會登記可開啟資料夾（`inode/directory`），但不會自動成為預設檔案管理員。要設為預設：
+`xdg-mime default superexplorer.desktop inode/directory`。
+
+### Linux 上的擴充
+
+原生外掛是 `.so`；套件 manifest 的 `sdk.target` 標示它是為哪個平台建置的，因此 Windows 的
+`.sepack` 不會在 Linux 載入，反之亦然。Lua 套件與 Windows 相同。Windows 專屬功能（MFT、
+Everything、Preview Handler、Shell 快顯功能表擴充、NSIS、UIA）在介面上會隱藏或說明原因。
+
 ## 工作區結構
 
 | 路徑 | 職責 |
@@ -164,7 +215,7 @@ Windows 圖形介面與視覺檢查需要互動式桌面工作階段。常用進
 
 ## 已知限制
 
-- 應用程式目前僅支援 Windows。
+- Linux 支援進行中，目前狀態見 [Linux（Ubuntu）](#linuxubuntu) 與 [docs/linux/](docs/linux/)。
 - Preview Handler 繪製、雲端可用性、網路上的芳鄰探索，以及第三方命名空間／處理常式行為，取決於已安裝的 Windows 環境。
 - 部分 OLE 拖放、混合 DPI、朗讀程式與 Explorer 到應用程式的情境，仍需在實際的互動式 Windows 桌面手動驗證。
 - 搜尋只使用資料夾選項中選取的引擎。Everything 需要已包裝的 SDK 與 IPC；MFT 需要本機 NTFS 與 SuperExplorer MFT 索引；檔案列舉需要本機資料夾。遠端位置無法使用這三個引擎。

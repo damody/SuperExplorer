@@ -355,6 +355,12 @@ fn samples(fx: &Fixture) -> Vec<ExplorerAction> {
         A::ToggleNavigationNode {
             location: fx.parent.clone(),
         },
+        // Never a mount point, so the Linux handler stops before any unmount command.
+        A::EjectNavigationMount {
+            location: LocationDescriptor::file_system(
+                "/nonexistent/superexplorer-latency-mount",
+            ),
+        },
         A::ShowNavigationContextMenu {
             location: Some(fx.parent.clone()),
             owner_window: 0,
@@ -987,6 +993,7 @@ fn setup_for(action: &ExplorerAction) -> Setup {
         | A::ActivateBreadcrumbChild { .. }
         | A::ActivateNavigationItem { .. }
         | A::ToggleNavigationNode { .. }
+        | A::EjectNavigationMount { .. }
         | A::ShowNavigationContextMenu { .. }
         | A::CloseNavigationFallbackContextMenu
         | A::OpenNavigationInNewTab { .. }

@@ -26,6 +26,12 @@ pub struct RemotePropertiesWindowSnapshotV1 {
     pub mode: u32,
 }
 
+/// Linux local items add owner, group, and link-target rows above the permission grid.
+#[cfg(target_os = "linux")]
+const PROPERTIES_WINDOW_HEIGHT: f32 = 760.0;
+#[cfg(not(target_os = "linux"))]
+const PROPERTIES_WINDOW_HEIGHT: f32 = 620.0;
+
 pub fn remote_properties_window_options(
     cx: &App,
     snapshot: &RemotePropertiesWindowSnapshotV1,
@@ -43,7 +49,7 @@ pub fn remote_properties_window_options_on_display(
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             display_id,
-            size(px(590.0), px(620.0)),
+            size(px(590.0), px(PROPERTIES_WINDOW_HEIGHT)),
             cx,
         ))),
         titlebar: Some(gpui::TitlebarOptions {
@@ -59,6 +65,9 @@ pub fn remote_properties_window_options_on_display(
 
 pub struct RemotePropertiesWindow {
     tokens: UiTokens,
+    /// Owner, group, and symlink target of a local Linux item, read once per snapshot.
+    #[cfg(target_os = "linux")]
+    local_facts: Option<explorer_linux_system::permissions::UnixPermissions>,
     owner: WindowHandle<ExplorerRoot>,
     snapshot: RemotePropertiesWindowSnapshotV1,
     original_mode: u32,
@@ -81,6 +90,8 @@ impl RemotePropertiesWindow {
         let mode = snapshot.mode & 0o7777;
         Self {
             tokens,
+            #[cfg(target_os = "linux")]
+            local_facts: local_facts(&snapshot.entry),
             owner,
             snapshot,
             original_mode: mode,
@@ -97,6 +108,10 @@ impl RemotePropertiesWindow {
         cx: &mut Context<Self>,
     ) {
         let mode = snapshot.mode & 0o7777;
+        #[cfg(target_os = "linux")]
+        {
+            self.local_facts = local_facts(&snapshot.entry);
+        }
         self.snapshot = snapshot;
         self.original_mode = mode;
         self.mode = mode;
@@ -129,6 +144,16 @@ impl RemotePropertiesWindow {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn local_facts(
+    entry: &explorer_model::FileEntry,
+) -> Option<explorer_linux_system::permissions::UnixPermissions> {
+    entry
+        .location
+        .path()
+        .and_then(|path| explorer_linux_system::permissions::UnixPermissions::read(path).ok())
+}
+
 impl Focusable for RemotePropertiesWindow {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.root_focus.clone()
@@ -150,8 +175,11 @@ impl Render for RemotePropertiesWindow {
                 remote.public_authority.as_deref().unwrap_or("remote"),
                 remote.components.join("/")
             ),
-            // Local Linux items reuse this Unix permission dialog.
-            explorer_model::LocationDescriptor::FileSystem(path) => path.display().to_string(),
+            explorer_model::LocationDescriptor::FileSystem(path) => path
+                .parent()
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned(),
             _ => catalog.t("dialog-unavailable"),
         };
         let type_name = entry.metadata.type_display.clone().unwrap_or_else(|| {
@@ -248,6 +276,7 @@ impl Render for RemotePropertiesWindow {
                 view.child(labeled("dialog-date-modified", value))
             })
             .child(div().h(px(1.0)).bg(colors.divider.to_gpui())) // token-lint: allow
+            .children(self.local_fact_rows(catalog))
             .child(catalog.t_args("dialog-permissions", &mode_args))
             .child(permission_grid)
             .child(div().flex_1())
@@ -288,6 +317,57 @@ impl Render for RemotePropertiesWindow {
                             })),
                     ),
             )
+    }
+}
+
+impl RemotePropertiesWindow {
+    /// Owner / group / link-target lines for local Linux items; empty elsewhere.
+    #[cfg(target_os = "linux")]
+    fn local_fact_rows(&self, catalog: Catalog) -> Vec<String> {
+        let Some(facts) = self.local_facts.as_ref() else {
+            return Vec::new();
+        };
+        let labeled = |key, value: String| {
+            let mut args = FluentArgs::new();
+            args.set("value", value);
+            catalog.t_args(key, &args)
+        };
+        let mut rows = vec![
+            labeled(
+                "dialog-owner-name",
+                facts
+                    .owner_name
+                    .clone()
+                    .unwrap_or_else(|| facts.uid.to_string()),
+            ),
+            labeled(
+                "dialog-group-name",
+                facts
+                    .group_name
+                    .clone()
+                    .unwrap_or_else(|| facts.gid.to_string()),
+            ),
+        ];
+        if let Some(target) = &facts.symlink_target {
+            let resolved = facts.symlink_resolved.as_ref().map_or_else(
+                || catalog.t("dialog-link-target-missing"),
+                |path| path.to_string_lossy().into_owned(),
+            );
+            rows.push(labeled(
+                "dialog-link-target",
+                format!("{} → {resolved}", target.to_string_lossy()),
+            ));
+        }
+        if !facts.can_change_mode {
+            rows.push(catalog.t("dialog-permissions-owner-only"));
+        }
+        rows
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[expect(clippy::unused_self, reason = "same call shape as the Linux rows")]
+    fn local_fact_rows(&self, _catalog: Catalog) -> Vec<String> {
+        Vec::new()
     }
 }
 

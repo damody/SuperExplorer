@@ -619,12 +619,9 @@ fn is_reparse_point(metadata: &fs::Metadata) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fmt::Write as _,
-        fs, io,
-        path::Path,
-        process::{Command, Stdio},
-    };
+    #[cfg(windows)]
+    use std::process::{Command, Stdio};
+    use std::{fmt::Write as _, fs, io, path::Path};
 
     use serde_json::json;
     use sha2::{Digest as _, Sha256};

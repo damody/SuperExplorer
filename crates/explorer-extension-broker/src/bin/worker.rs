@@ -280,7 +280,8 @@ fn run_preview_session(
 }
 
 /// Shell extension work (preview handlers, context menus, thumbnails, namespaces) is
-/// Windows-only. TODO(L4): Linux worker operations (Unix socket IPC, `.so` plugins).
+/// Windows-only: Linux has no in-process Shell extensions to isolate. Linux `.so` plugins run in
+/// the extension host, and Linux child isolation lives in `explorer_extension_protocol::unix`.
 #[cfg(not(windows))]
 fn execute_operation(_request: &explorer_extension_protocol::StartPayload) -> Vec<u8> {
     b"unsupported-platform".to_vec()

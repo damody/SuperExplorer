@@ -18,9 +18,12 @@ use explorer_model::{
     CancellationToken, ClipboardMode, DragEffect, ExplorerCommand, ExplorerEvent, ExplorerService,
     ExplorerServiceError, ItemDescriptor, LocationDescriptor, LockOwner,
     LockOwnerDiscoveryRequest, LockOwnerDiscoveryTerminal, PersistedQuickAccessPin,
-    SearchEngineAvailability, SearchEngineFacts, ShellNewItemDescriptor,
+    SearchEngineAvailability, ShellNewItemDescriptor,
 };
 use explorer_shell_linux::LinuxShellService;
+
+#[path = "desktop_transfer.rs"]
+pub mod desktop_transfer;
 
 fn unsupported(operation: &str, phase: &str) -> ExplorerError {
     ExplorerError::new(
@@ -56,7 +59,10 @@ impl ShellStaHandle {
     /// Returns [`ShellStaError::Spawn`] when the dispatcher thread cannot start.
     pub fn start() -> Result<Self, ShellStaError> {
         Ok(Self {
-            service: Arc::new(LinuxShellService::start().map_err(ShellStaError::Spawn)?),
+            service: Arc::new(
+                LinuxShellService::start_with_desktop(desktop_transfer::desktop())
+                    .map_err(ShellStaError::Spawn)?,
+            ),
         })
     }
 
@@ -151,33 +157,90 @@ pub fn launch_command_prompt(working_directory: Option<&Path>) -> std::io::Resul
 }
 
 // ---------------------------------------------------------------------------------------------
-// Clipboard and drag & drop. TODO(L1): `text/uri-list` / `x-special/gnome-copied-files`.
+// Clipboard and drag & drop: `x-special/gnome-copied-files` / `text/uri-list` through the GPUI
+// clipboard bridge (`desktop_transfer`).
 
-pub const fn native_clipboard_sequence() -> u32 {
-    0
+/// Private target carrying the ownership token of a clipboard this app published.
+const TOKEN_MIME: &str = "application/x-superexplorer-clipboard-token";
+
+/// Changes whenever the clipboard contents change; never blocks (safe on the UI thread).
+pub fn native_clipboard_sequence() -> u32 {
+    use explorer_linux_fileops::transfer::DesktopTransfer as _;
+    desktop_transfer::desktop().sequence()
 }
 
+/// Reads local files from the clipboard (GNOME, KDE and uri-list targets).
+///
 /// # Errors
 ///
-/// Never: there is no Linux file clipboard yet (L1), so it always reads as empty.
+/// Never; an empty or non-file clipboard reads as `None`.
 #[expect(clippy::type_complexity, reason = "same signature as explorer_shell_win")]
 pub fn read_native_file_clipboard_with_token()
 -> Result<Option<(Vec<ItemDescriptor>, ClipboardMode, Option<[u8; 32]>)>, ExplorerError> {
-    Ok(None)
+    use explorer_linux_fileops::transfer::DesktopTransfer as _;
+    let desktop = desktop_transfer::desktop();
+    let Some(files) =
+        explorer_linux_fileops::clipboard::ClipboardFiles::decode(|mime| desktop.read_clipboard(mime))
+    else {
+        return Ok(None);
+    };
+    let items = files
+        .paths
+        .iter()
+        .map(|path| ItemDescriptor {
+            id: explorer_shell_linux::filesystem_item_id(path),
+            location: LocationDescriptor::file_system(path),
+        })
+        .collect();
+    let token = desktop
+        .read_clipboard(TOKEN_MIME)
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok());
+    Ok(Some((items, files.mode, token)))
 }
 
+/// Publishes local files on the clipboard for every file manager, with an optional private
+/// ownership token.
+///
 /// # Errors
 ///
-/// Always: the Linux file clipboard is not implemented yet (L1).
+/// Fails for non-local items or when the desktop refuses clipboard ownership.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "same signature as explorer_shell_win"
+)]
 pub fn publish_native_file_clipboard_with_token(
-    _items: Vec<ItemDescriptor>,
-    _mode: ClipboardMode,
-    _token: Option<[u8; 32]>,
+    items: Vec<ItemDescriptor>,
+    mode: ClipboardMode,
+    token: Option<[u8; 32]>,
 ) -> Result<(), ExplorerError> {
-    Err(unsupported("publish file clipboard", "L1"))
+    use explorer_linux_fileops::{clipboard, transfer::DesktopTransfer as _};
+    let paths = items
+        .iter()
+        .map(|item| item.location.path().map(Path::to_path_buf))
+        .collect::<Option<Vec<PathBuf>>>()
+        .ok_or_else(|| unsupported("publish virtual items to the clipboard", "L1"))?;
+    let files = clipboard::ClipboardFiles { mode, paths };
+    let mut formats: Vec<(String, Vec<u8>)> = clipboard::OFFERED_TARGETS
+        .iter()
+        .filter_map(|mime| files.encode(mime).map(|bytes| ((*mime).to_owned(), bytes)))
+        .collect();
+    if let Some(token) = token {
+        formats.push((TOKEN_MIME.to_owned(), token.to_vec()));
+    }
+    if desktop_transfer::desktop().write_clipboard(formats) {
+        Ok(())
+    } else {
+        Err(ExplorerError::new(
+            ExplorerErrorKind::Availability,
+            "publish file clipboard",
+            true,
+            "無法寫入剪貼簿，請先點一下視窗再試一次。",
+            "desktop refused clipboard ownership",
+        ))
+    }
 }
 
-/// Shift selects move, like Explorer. TODO(L1): read modifier state from the drag source.
+/// Cross-filesystem drags copy, as in Explorer and Nautilus; the drop target applies Shift itself.
 pub const fn requested_cross_filesystem_drag_effect() -> DragEffect {
     DragEffect::Copy
 }
@@ -271,7 +334,7 @@ pub fn show_owned_popup_menu_with_persistence(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Lock owners. TODO(L3): `/proc/*/fd`, `/proc/*/cwd`, `/proc/*/maps`.
+// Lock owners: `/proc/*/fd`, `/proc/*/cwd`, `/proc/*/maps` (explorer-linux-system).
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CurrentDirectoryOwnerMatch {
@@ -287,33 +350,71 @@ pub enum CurrentDirectoryOwnerBatchTerminal {
     Unavailable(ExplorerError),
 }
 
+/// Processes holding each directory (cwd, open files, or maps inside it).
 pub fn discover_current_directory_owners_read_only(
-    _resources: &[PathBuf],
-    _is_cancelled: &(dyn Fn() -> bool + Sync),
-    _deadline: Option<Instant>,
+    resources: &[PathBuf],
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+    deadline: Option<Instant>,
 ) -> CurrentDirectoryOwnerBatchTerminal {
-    CurrentDirectoryOwnerBatchTerminal::Unavailable(unsupported("discover lock owners", "L3"))
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(10));
+    let mut matches = Vec::new();
+    for (resource_index, resource) in resources.iter().enumerate() {
+        match explorer_linux_system::lock_owners::discover(
+            std::slice::from_ref(resource),
+            deadline,
+            &|| is_cancelled(),
+        ) {
+            Some(owners) => {
+                if !owners.is_empty() {
+                    matches.push(CurrentDirectoryOwnerMatch {
+                        resource_index,
+                        owners,
+                    });
+                }
+            }
+            None if is_cancelled() => return CurrentDirectoryOwnerBatchTerminal::Cancelled,
+            None => return CurrentDirectoryOwnerBatchTerminal::DeadlineElapsed,
+        }
+    }
+    CurrentDirectoryOwnerBatchTerminal::Complete(matches)
 }
 
+/// Discover-only `/proc` scan used by the extension composition root. No process-control
+/// operation is reachable through this function.
 pub fn discover_lock_owners_read_only(
-    _request: &LockOwnerDiscoveryRequest,
-    _cancellation: &CancellationToken,
+    request: &LockOwnerDiscoveryRequest,
+    cancellation: &CancellationToken,
 ) -> LockOwnerDiscoveryTerminal {
-    LockOwnerDiscoveryTerminal::Failed(unsupported("discover lock owners", "L3"))
+    let paths: Vec<PathBuf> = request
+        .resources
+        .iter()
+        .filter_map(|resource| resource.path().map(ToOwned::to_owned))
+        .collect();
+    if paths.is_empty() {
+        return LockOwnerDiscoveryTerminal::Empty;
+    }
+    match explorer_linux_system::lock_owners::discover(
+        &paths,
+        Instant::now() + Duration::from_secs(10),
+        &|| cancellation.is_cancelled(),
+    ) {
+        Some(owners) if owners.is_empty() => LockOwnerDiscoveryTerminal::Empty,
+        Some(owners) => LockOwnerDiscoveryTerminal::Ready(owners),
+        None if cancellation.is_cancelled() => LockOwnerDiscoveryTerminal::Cancelled,
+        None => LockOwnerDiscoveryTerminal::DeadlineElapsed,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Search, folder index, caches.
 
-/// MFT and Everything do not exist on Linux; file enumeration works for local paths.
-/// TODO(L3): optional `plocate`.
+/// MFT does not exist on Linux; the Everything slot is plocate (when installed with a
+/// database); file enumeration works for local paths.
 pub fn probe_search_engine_availability(location: &LocationDescriptor) -> SearchEngineAvailability {
-    SearchEngineAvailability::from_facts(SearchEngineFacts {
-        has_local_filesystem_path: location.path().is_some(),
-        everything_available: false,
-        mft_index_available: false,
-    })
-    .for_location(location)
+    explorer_linux_system::search::engine_availability(
+        location,
+        explorer_linux_system::search::plocate_available().is_some(),
+    )
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -412,11 +513,22 @@ pub fn registered_shell_new_items_in_worker() -> Vec<ShellNewItemDescriptor> {
     Vec::new()
 }
 
-/// TODO(L3): import GTK bookmarks (`~/.config/gtk-3.0/bookmarks`) into Quick Access.
+/// First-launch Quick Access seed: the GTK bookmarks (`~/.config/gtk-3.0/bookmarks`) that
+/// Nautilus and the GTK file chooser share, keeping only folders that still exist.
 ///
 /// # Errors
 ///
-/// Never fails on Linux; there are no File Explorer pins to import.
+/// Never fails; an unreadable bookmarks file imports nothing.
 pub fn snapshot_windows_explorer_pinned_folders() -> Result<Vec<PersistedQuickAccessPin>, String> {
-    Ok(Vec::new())
+    let home = explorer_linux_system::xdg_dirs::home_dir();
+    Ok(explorer_linux_system::bookmarks::load(&home)
+        .into_iter()
+        .filter(|bookmark| bookmark.path.is_dir())
+        .zip(0_u32..)
+        .map(|(bookmark, order)| PersistedQuickAccessPin {
+            location: LocationDescriptor::file_system(bookmark.path),
+            display_name: bookmark.label,
+            order,
+        })
+        .collect())
 }

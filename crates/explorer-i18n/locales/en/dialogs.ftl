@@ -165,3 +165,8 @@ dialog-safe-mode-extension-folder-size = Folder size column
 dialog-safe-mode-extension-size-map = Storage usage map
 
 dialog-safe-mode-extension-unknown = Unidentified extension
+dialog-owner-name = Owner: { $value }
+dialog-group-name = Group: { $value }
+dialog-link-target = Link target: { $value }
+dialog-link-target-missing = (missing)
+dialog-permissions-owner-only = Only the owner can change these permissions.

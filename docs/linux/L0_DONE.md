@@ -242,10 +242,13 @@ Linux 上會失敗、但驗證的是 Windows 語意（磁碟代號路徑、`\` �
 - 無參數重複啟動不會把既有視窗拉到前景（Wayland 限制），而是開新視窗。
 - 圖示、右鍵選單、檔案操作、搜尋等在 L1–L3 接線前顯示「此平台尚未支援這項功能。」。資料夾大小在 Linux
   走既有的遞迴掃描後備（MFT 查詢回「只在 Windows 提供」），截圖中可見。
-- **網址列輸入**：點網址列會進入編輯模式，但鍵盤字元沒有送進文字框（Wayland 與 X11 都一樣；Enter 被檔案
-  檢視當成快捷鍵處理，log 是 `ActivateBreadcrumbSegment source=Keyboard handled_surface=FileView`）。
-  推測是 `EditableTextState` 的 focus 在 gpui_linux 上沒有接到鍵盤分派；麵包屑點選、命令列帶路徑都正常。
-  留給後續（建議 L5 或 gpui_linux 文字輸入專項）追查。
+- **網址列輸入（已修正，見下方「網址列輸入與 IME」）**：原先記錄的「字元進不去」是測試環境造成的——
+  沒有視窗管理員的 X server 與 headless mutter 的注入 session 之間，視窗拿不到鍵盤焦點
+  （`is_window_active()` 為 false），app 依 Windows 行為在視窗失焦時取消網址列編輯。真正的 Linux 問題是
+  `/usr/share` 這類 POSIX 路徑送出後被解析器拒絕，已修正。
+- **X11 IME 候選窗位置**：fcitx5（XIM）的候選窗出現在視窗左下角而不是游標旁。gpui_linux 的 XIM 會送
+  SpotLocation，但 fcitx 沒有採用；屬 vendor/gpui-ce 的 XIM 實作，需另開 gpui-ce PR 處理。Wayland
+  （text-input-v3）的預編字串顯示在輸入框內。
 - 以 SIGTERM 結束 app 後，下次啟動會跳「An extension was temporarily disabled」（擴充載入保護記錄未清），
   與 Windows 強制結束的行為相同；`$XDG_RUNTIME_DIR/superexplorer/window-*.lock` 不會被刪（flock 標記，
   殘檔無害）。
@@ -262,3 +265,36 @@ Linux 上會失敗、但驗證的是 Windows 語意（磁碟代號路徑、`\` �
 - 本文件所在的 commit：完成報告、截圖、clippy 清理
 
 第 1 節的驗證結果是在 `38427d8` 之後（含本文件 commit 的程式碼改動）跑的。
+
+## 網址列輸入與 IME（L0 後續修正）
+
+**原因**：Windows 的網址列只接受磁碟機路徑、UNC 與 `shell:`。`explorer_search::parse_address` 在 Linux 把
+`/usr/share` 當成「不是絕對路徑」拒絕，送出後顯示 NavigationError。修正（只在 `cfg(not(windows))`）：
+接受 `/` 開頭的絕對路徑、`~` 與 `~/…`（`$HOME`）、本機 `file://` URI（含 `%XX` 解碼，`file://localhost/…`
+可，`file://主機/…` 拒絕）。Windows 的解析與錯誤訊息完全不變。單元測試
+`linux_addresses_accept_absolute_home_and_file_uri_paths`。
+
+鍵盤字元本身一直能進輸入框：gpui_linux 只在 app 的 key-down 沒有 `stop_propagation` 時才把 `key_char`
+送進 InputHandler，而網址列編輯時 explorer-ui 不攔一般字元，所以這條路徑正常。
+
+**實機驗證**（全部在隔離的 `dbus-run-session`＋headless GNOME Shell 裡，fcitx5 用 scratch 的
+`XDG_CONFIG_HOME`，不碰使用者桌面與 `~/.config/fcitx5`）：
+
+| 項目 | Wayland（mutter，text-input-v3） | X11（Xwayland＋fcitx5 XIM） |
+|---|---|---|
+| 輸入 `/usr/share` | `input_wl_address_typed.png` | — |
+| Enter 後導覽到 `/usr/share`（麵包屑 `/ › usr › share`、282 項） | `input_wl_address_navigated.png` | `input_x11_address_navigated.png` |
+| fcitx5 拼音預編字串 | `input_wl_ime_preedit.png`（`zhong wen` 顯示在輸入框內） | `input_x11_ime_candidates.png`（候選窗 中文／中温／…） |
+| 選字送出 | `input_wl_ime_commit.png`（你好） | `input_x11_ime_commit.png`（你好） |
+
+Wayland 的 IME 走 mutter text-input-v3 → GNOME Shell 的 IBus 用戶端 → fcitx5 的 ibusfrontend
+（`IBUS_ADDRESS` 指向該 session bus，fcitx5 須在 GNOME Shell 之前起來，否則 Shell 不會重試）。
+ibus-daemon 本身沒有安裝中文引擎，所以 IBus 路徑以 fcitx5 的 IBus 相容層代替。
+
+測試環境注意事項（給之後做實機驗證的人）：
+- headless mutter 只有在 RemoteDesktop session 存在時座位才有鍵盤，session 結束視窗就失焦；
+  點擊與打字要在同一個注入 session 內完成。
+- 無視窗管理員的 X server（rootful Xwayland）要先 `xdotool windowfocus` 才會有 FocusIn。
+- 不要在隔離 bus 上先呼叫 `fcitx5-remote`：D-Bus activation 會用使用者的設定與真實 DISPLAY 啟動一個
+  fcitx5，結束時會改寫 `~/.config/fcitx5` 與 `~/.config/ibus/bus/*`。
+

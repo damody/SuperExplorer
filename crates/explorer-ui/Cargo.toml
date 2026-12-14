@@ -32,6 +32,7 @@ windows.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 explorer-freedesktop = { path = "../explorer-freedesktop" }
+explorer-linux-system = { path = "../explorer-linux-system" }
 
 [dev-dependencies]
 explorer-test-support = { path = "../explorer-test-support" }

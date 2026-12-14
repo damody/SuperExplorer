@@ -315,3 +315,5 @@ status-paste-unsupported = Impossibile incollare: gli appunti non contengono fil
 status-paste-orphaned = Impossibile incollare: l’app da cui sono stati copiati i file è stata chiusa, quindi gli appunti non li contengono più. Copiali di nuovo.
 status-paste-modal = Impossibile incollare: chiudi prima la finestra di dialogo attiva.
 status-paste-focus = Impossibile incollare i file qui: porta prima il focus sull’elenco dei file di destinazione.
+status-mount-ejected = { $name } è stato espulso e può essere rimosso in sicurezza.
+status-mount-eject-failed = Impossibile espellere { $name }: { $reason }

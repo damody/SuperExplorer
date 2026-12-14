@@ -92,3 +92,6 @@ settings-search-engine-unsupported-file-enumeration = 此位置不是本機資�
 settings-search-engine-pick-supported = 請先選擇可用的搜尋引擎再套用
 settings-enable-mft = 啟用 MFT
 settings-search-engine-unsupported-mft-disabled = 已在一般功能關閉 MFT
+settings-search-engine-plocate = plocate 索引
+settings-search-engine-unsupported-plocate = 未安裝 plocate 或其資料庫
+settings-search-engine-unsupported-mft-linux = MFT 索引只存在於 Windows 的 NTFS 磁碟區

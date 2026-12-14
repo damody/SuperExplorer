@@ -58,6 +58,11 @@ const fn runs_on_worker(command: &ExplorerCommand) -> bool {
             | ExplorerCommand::EnumerateColumn { .. }
             | ExplorerCommand::ResolveColumnCycle { .. }
             | ExplorerCommand::OpenItem { .. }
+            | ExplorerCommand::ExecuteFileOperation { .. }
+            | ExplorerCommand::DataTransfer { .. }
+            | ExplorerCommand::StartSearch { .. }
+            | ExplorerCommand::DiscoverLockOwners { .. }
+            | ExplorerCommand::CloseLockOwners { .. }
     )
 }
 

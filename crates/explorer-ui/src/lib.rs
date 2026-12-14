@@ -3387,6 +3387,67 @@ impl ExplorerRoot {
         self.bookmark_editor_anchor = None;
     }
 
+    /// Unmounts and ejects a Linux mount off the UI thread, then reports the outcome.
+    #[cfg(target_os = "linux")]
+    fn eject_navigation_mount(location: &explorer_model::LocationDescriptor, cx: &mut Context<Self>) {
+        let Some(mount_point) = location.path().map(std::path::Path::to_path_buf) else {
+            return;
+        };
+        let label = mount_point
+            .file_name()
+            .map_or_else(|| mount_point.display().to_string(), |name| {
+                name.to_string_lossy().into_owned()
+            });
+        let ejected = cx.background_executor().spawn(async move {
+            let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+                .map_err(|error| error.to_string())?;
+            let infos = explorer_linux_system::mounts::parse_mountinfo(&mountinfo);
+            let info = infos
+                .iter()
+                .rev()
+                .find(|info| info.mount_point == mount_point)
+                .ok_or_else(|| "mount is no longer present".to_owned())?;
+            let target = explorer_linux_system::udisks::UnmountTarget {
+                mount_point: info.mount_point.clone(),
+                device: info
+                    .source
+                    .starts_with("/dev/")
+                    .then(|| std::path::PathBuf::from(&info.source)),
+                fs_type: info.fs_type.clone(),
+            };
+            explorer_linux_system::udisks::unmount(
+                &target,
+                explorer_linux_system::udisks::UnmountAction::Eject,
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = ejected.await;
+            let _ = this.update(cx, |this, cx| {
+                let mut args = explorer_i18n::FluentArgs::new();
+                args.set("name", label);
+                match outcome {
+                    Ok(method) => {
+                        tracing::info!(?method, "navigation mount ejected");
+                        this.state.set_paste_notice(
+                            this.catalog().t_args("status-mount-ejected", &args),
+                            false,
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "navigation mount eject failed");
+                        args.set("reason", error);
+                        this.state.set_paste_notice(
+                            this.catalog().t_args("status-mount-eject-failed", &args),
+                            true,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn import_bookmarks_from_path(
         &mut self,
         path: std::path::PathBuf,
@@ -9849,6 +9910,10 @@ impl ExplorerRoot {
         if matches!(action, ExplorerAction::ToggleNavigationNode { .. }) {
             self.submit_navigation_icon_loads();
         }
+        #[cfg(target_os = "linux")]
+        if let ExplorerAction::EjectNavigationMount { location } = &action {
+            Self::eject_navigation_mount(location, cx);
+        }
         let navigation_command = match &action {
             ExplorerAction::Back => self.state.begin_back_navigation(),
             ExplorerAction::Forward => self.state.begin_forward_navigation(),
@@ -10401,13 +10466,11 @@ impl ExplorerRoot {
             self.state.close_remote_properties();
         }
         if action == ExplorerAction::ShowPropertiesSelected {
-            if self.state.selected_items_include_remote() {
+            // Linux has no Shell property sheet: local items open the POSIX properties window.
+            if self.state.selected_items_include_remote() || cfg!(target_os = "linux") {
                 if self.state.open_remote_properties() {
                     let _ = self.present_remote_properties_window(cx);
                 }
-            } else if self.state.open_local_unix_properties() {
-                // No Shell property sheet (Linux): the Unix permission dialog shared with SFTP/ADB.
-                let _ = self.present_remote_properties_window(cx);
             } else {
                 let (owner_window, _, _) =
                     chrome::context_menu_coordinates(gpui::point(px(0.0), px(0.0)), window);
@@ -11395,7 +11458,7 @@ fn windows_dark_from_appearance(appearance: WindowAppearance) -> bool {
     matches!(
         appearance,
         WindowAppearance::Dark | WindowAppearance::VibrantDark
-    )
+    ) || theme::platform_dark_hint()
 }
 
 fn synchronize_theme(tokens: &mut UiTokens, state: &AppViewState) {

@@ -246,3 +246,5 @@ chrome-show-proportional-bar = Zobrazit poměrný pruh
 chrome-show-comment-blank-detail = Zobrazit komentáře a prázdné řádky
 chrome-tab-strip-vscroll = Svislý posuvník řádku karet
 chrome-new-bookmark-toolbar-folder = Nová složka lišty záložek
+nav-file-system = Systém souborů
+nav-eject = Vysunout

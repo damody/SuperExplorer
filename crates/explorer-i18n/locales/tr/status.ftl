@@ -315,3 +315,5 @@ status-paste-unsupported = Yapıştırılamıyor: Panoda desteklenen dosya yok.
 status-paste-orphaned = Yapıştırılamıyor: Dosyaların kopyalandığı uygulama kapandığı için pano artık bu dosyaları içermiyor. Yeniden kopyalayın.
 status-paste-modal = Yapıştırılamıyor: Önce etkin iletişim kutusunu kapatın.
 status-paste-focus = Dosyalar buraya yapıştırılamıyor: Önce hedef dosya listesine odaklanın.
+status-mount-ejected = { $name } çıkarıldı ve güvenle kaldırılabilir.
+status-mount-eject-failed = { $name } çıkarılamadı: { $reason }

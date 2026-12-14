@@ -315,3 +315,5 @@ status-paste-unsupported = Einfügen nicht möglich: Die Zwischenablage enthält
 status-paste-orphaned = Einfügen nicht möglich: Die App, aus der die Dateien kopiert wurden, wurde geschlossen, daher enthält die Zwischenablage sie nicht mehr. Kopieren Sie sie erneut.
 status-paste-modal = Einfügen nicht möglich: Schließen Sie zuerst das aktive Dialogfeld.
 status-paste-focus = Dateien können hier nicht eingefügt werden: Fokussieren Sie zuerst die Dateiliste des Ziels.
+status-mount-ejected = { $name } wurde ausgeworfen und kann sicher entfernt werden.
+status-mount-eject-failed = { $name } konnte nicht ausgeworfen werden: { $reason }

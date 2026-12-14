@@ -45,7 +45,7 @@ app 端（`crates/explorer-app`）：
 - 背景：新增資料夾、貼上、在終端機中開啟、內容。
 - 導覽窗格資料夾：在新分頁開啟、在終端機中開啟（作用在該資料夾，不是檔案選取）。
 - 剪下／複製／貼上／重新命名／刪除走既有 ExplorerAction → `ExecuteFileOperation`／`DataTransfer`，由 L1 的實作處理（L1 已合入 master）。
-- 內容：Linux 上單選本機項目時開啟與 SFTP/ADB 共用的 Unix 權限對話框（擁有者 rwx、套用 = `SetUnixMode`，L1 已實作）。L3 若做更完整的內容頁可取代 `open_local_unix_properties`。
+- 內容：送出既有的 `ShowPropertiesSelected`；Linux 本機項目由 L3 的 `open_remote_properties`（POSIX 權限視窗）處理。L2 原本也寫了同樣的路徑，合併 L3 後移除，避免重複。
 - 外掛指令：`CommandPlacementV1::CONTEXT_MENU` 在 Windows 的右鍵選單也沒有被任何 UI 消費（只在 extension-host 註冊驗證），外掛指令照常出現在「Extensions」選單，Linux 與 Windows 一致，所以右鍵選單不另外加。
 - 新字串 `menu-open-with`、`menu-open-with-set-default`、`menu-open-in-terminal`、`menu-extract-here`、`menu-open-with-none` 加進 20 個語系的 `desktop.ftl`（zh-TW/zh-CN/ja/ko 翻譯，其餘英文，與該檔既有做法相同）。
 
@@ -66,12 +66,12 @@ UI 對「所有資料夾」「同副檔名的檔案」只請求一次圖示，�
 | 壓縮成 ZIP | ✅ `notes.txt` → `notes.zip` | — |
 | 解壓縮到這裡 | ✅ `pkg.tar.gz` → `pkg/notes.txt`（壓縮檔才出現此項） | `images/l2_context_menu_archive.png` |
 | 在終端機中開啟 | ✅ 以 `gnome-terminal`（x-terminal-emulator）在該資料夾啟動（`/proc/<pid>/cwd` 正確）；headless 隔離 session 沒有 systemd 啟動 gnome-terminal-server，所以看不到視窗，屬測試環境限制 | — |
-| 內容 | ✅ 顯示 Unix 權限對話框（類型、位置、大小、日期、rwx）。按確定送出 `SetUnixMode`，目前 shell 的 ExecuteFileOperation 尚未接上 L1（log：`not yet supported on Linux: execute file operation (planned for L1)`），L1 接線後即生效 | `images/l2_properties.png` |
+| 內容 | ✅ 合併 L1／L3 後：POSIX 權限視窗（路徑、擁有者、群組、rwx），勾選擁有者執行按確定 → `notes.txt` 由 664 變 764，狀態列顯示「Change permissions … → 0764 \| Done」 | `images/l2_properties.png` |
+| 資料夾右鍵選單＋複製／貼上 | ✅ 資料夾選單有「在新分頁開啟」「貼上」；在 `main.rs` 選「複製」後在資料夾選「貼上」產生 `main_1.rs`（app 既有規則：右鍵貼上用目前資料夾，見測試 `context_paste_uses_current_folder_for_background_file_and_folder_hits`） | `images/l2_context_menu_folder.png` |
 
 ### 預覽窗格的 Linux 調整
 - `brokered_service.rs`：Linux 的 PreviewHost 直接交給平台 shell（回 Unsupported），不送 broker worker。
 - `explorer-ui`：Linux 模式（同一個 `in_window_local_context_menus` 開關）下，側邊預覽窗格對 txt/md 使用分欄預覽既有的 `PreviewContentController` 讀取器並顯示文字；Windows 模式完全不變。
-- `remote_properties_window.rs`：本機項目在權限對話框顯示實際路徑（原本顯示「無法使用」）。
 
 ## 測試
 - `cargo test -p explorer-freedesktop`（59）、`-p explorer-shell-linux`（12，含壓縮／解壓縮、路徑穿越拒絕）、`-p explorer-ui --lib`（636，含 Linux 選單 6 個）、`-p explorer-app --lib`（131）、`-p explorer-i18n`（目錄完整性）全過。
@@ -80,7 +80,7 @@ UI 對「所有資料夾」「同副檔名的檔案」只請求一次圖示，�
 ## 後續（不在 L2 範圍，記錄給 L5／相關子對話）
 1. **命令列下拉選單在 Linux 不顯示**：「檢視」「排序」等 `semantic_button_with_popup` 的選單，點擊後 `ToggleViewMenu`／`ToggleSortMenu` 有分派，但畫面上沒有選單（同一時間右鍵選單的 `deferred` 覆蓋層正常）。驗收時改用狀態列按鈕切換大圖示、Alt+P 開預覽窗格。
 2. **詳細資料欄標題右鍵選單**：app 端 `show_owned_popup_menu_with_persistence` 在 Linux 仍回 Unsupported（Windows 是原生 Win32 popup），需要改成 GPUI 自繪；建議與第 1 點一起處理。
-3. **「內容」套用權限**需要 L1 把 `ExecuteFileOperation` 接進 `explorer-shell-linux`（目前回「planned for L1」）。剪下／複製／貼上／重新命名／刪除同理，由 L1 完成接線後生效。
+3. 第一輪驗收時 L1 的 `ExecuteFileOperation` 尚未合入；合併 master（含 L1 `fd9184f`、L3 `a21be91`）後重新實機驗證「內容」改權限與複製／貼上，皆正常（見上表）。
 4. **擴充服務狀態**：預覽窗格底部顯示「The extension service is unavailable.」，來源是 broker 健康狀態（L4）。
 5. **鍵盤注入**：RemoteDesktop keysym 注入時 Alt 修飾鍵不會送達 GPUI（Alt+P 變成輸入 p），keycode 注入正常；屬 headless 測試工具限制，或與 L0 記錄的鍵盤問題相關。
 6. 本機 `evince-thumbnailer` 壞掉（PDF 縮圖），`inotify` 監看數用盡（log：Too many open files）是機器環境問題。

@@ -146,3 +146,6 @@ settings-cache-inspector-close = Закрити
 settings-cache-inspector-empty = Цей кеш порожній
 settings-cache-inspector-count = Зображень: { $count }
 settings-cache-inspector-truncated = Показано перші зображення: { $count }
+settings-search-engine-plocate = Індекс plocate
+settings-search-engine-unsupported-plocate = plocate або його базу даних не встановлено
+settings-search-engine-unsupported-mft-linux = Індекси MFT існують лише на томах NTFS у Windows

@@ -146,3 +146,6 @@ settings-cache-inspector-close = 閉じる
 settings-cache-inspector-empty = このキャッシュは空です
 settings-cache-inspector-count = { $count } 枚の画像
 settings-cache-inspector-truncated = 最初の { $count } 枚の画像を表示しています
+settings-search-engine-plocate = plocate インデックス
+settings-search-engine-unsupported-plocate = plocate またはそのデータベースがインストールされていません
+settings-search-engine-unsupported-mft-linux = MFT インデックスは Windows の NTFS ボリュームにのみ存在します

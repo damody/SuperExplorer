@@ -337,3 +337,5 @@ status-paste-unsupported = Nie można wkleić: schowek nie zawiera obsługiwanyc
 status-paste-orphaned = Nie można wkleić: aplikacja, z której skopiowano pliki, została zamknięta, więc schowek już ich nie zawiera. Skopiuj je ponownie.
 status-paste-modal = Nie można wkleić: najpierw zamknij aktywne okno dialogowe.
 status-paste-focus = Nie można tu wkleić plików: najpierw ustaw fokus na liście plików miejsca docelowego.
+status-mount-ejected = Wysunięto { $name }; można go bezpiecznie odłączyć.
+status-mount-eject-failed = Nie można wysunąć { $name }: { $reason }

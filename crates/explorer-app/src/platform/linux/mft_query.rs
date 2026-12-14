@@ -1,6 +1,6 @@
-//! Linux stand-in for the MFT service client. The NTFS MFT index does not exist on Linux, so
-//! every query reports it unavailable and the folder-size UI falls back to enumeration.
-//! TODO(L3): a Linux folder-size service with the same result types.
+//! Linux counterpart of the MFT service client. Folder aggregates come from the process-wide
+//! inotify-maintained index in `explorer_linux_system::folder_size`, shared by every window;
+//! the MFT diagnostics and cache-budget calls have no Linux equivalent and report unavailable.
 
 const UNAVAILABLE: &str = "MFT 索引只在 Windows 提供。";
 
@@ -84,16 +84,45 @@ pub struct MftCacheBudgetLimitsV1 {
     pub lru_mb: u16,
 }
 
+/// Measures each folder in request order (the caller sends visible folders first) and
+/// publishes every result as soon as it is known.
+///
+/// Unreadable subfolders are skipped like `du` run as the user; the totals are reported as
+/// exact because the recursive fallback could not read them either.
+///
 /// # Errors
 ///
-/// Always: there is no MFT service on Linux.
+/// Returns the publisher's error when the result receiver is gone.
 pub fn query_folders_batch(
-    _requests: &[FolderBatchRequestV1],
+    requests: &[FolderBatchRequestV1],
     _cache_memory_mb: u16,
-    _cancelled: impl Fn() -> bool,
-    _publish: impl FnMut(FolderBatchResultV1) -> Result<(), String>,
+    cancelled: impl Fn() -> bool,
+    mut publish: impl FnMut(FolderBatchResultV1) -> Result<(), String>,
 ) -> Result<(), String> {
-    Err(UNAVAILABLE.to_owned())
+    let index = explorer_linux_system::folder_size::FolderSizeIndex::shared();
+    for request in requests {
+        if cancelled() {
+            return Ok(());
+        }
+        let result = match index.query(&request.path, &cancelled) {
+            Ok(aggregate) => Ok(FolderAggregateQueryV1 {
+                generation: index.generation(),
+                logical_bytes: aggregate.logical_bytes,
+                allocated_bytes: aggregate.allocated_bytes,
+                file_count: aggregate.file_count,
+                // The MFT aggregate counts the queried folder itself.
+                directory_count: aggregate.directory_count.saturating_add(1),
+                partial: false,
+            }),
+            Err(explorer_linux_system::folder_size::FolderSizeError::Cancelled) => return Ok(()),
+            Err(error) => Err(error.to_string()),
+        };
+        publish(FolderBatchResultV1 {
+            request_id: request.request_id,
+            result,
+        })?;
+    }
+    Ok(())
 }
 
 /// # Errors

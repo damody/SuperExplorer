@@ -11,12 +11,17 @@ publish.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 explorer-common = { path = "../explorer-common" }
 explorer-model = { path = "../explorer-model" }
+explorer-i18n = { path = "../explorer-i18n" }
+explorer-linux-system = { path = "../explorer-linux-system" }
+explorer-search = { path = "../explorer-search" }
 chrono.workspace = true
 crossbeam-channel.workspace = true
+libc = "0.2"
 notify.workspace = true
 tracing.workspace = true
 explorer-freedesktop = { path = "../explorer-freedesktop" }
 zip.workspace = true
+explorer-linux-fileops = { path = "../explorer-linux-fileops" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tempfile.workspace = true

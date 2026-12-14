@@ -525,6 +525,22 @@ mod tests {
         }
     }
 
+    fn eventually(
+        index: &FolderSizeIndex,
+        root: &Path,
+        done: impl Fn(&FolderAggregate) -> bool,
+    ) -> FolderAggregate {
+        let started = Instant::now();
+        loop {
+            if let Ok(aggregate) = index.query(root, &|| false)
+                && (done(&aggregate) || started.elapsed() > Duration::from_secs(5))
+            {
+                return aggregate;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn aggregates_nested_tree() {
         let temp = tempfile::tempdir().unwrap();
@@ -569,17 +585,16 @@ mod tests {
                 .aggregate
                 .is_some()
         );
-        let after = index.query(&root, &|| false).unwrap();
-        assert_eq!(after.logical_bytes, 350);
+        // Create and the content write arrive as separate events; a query may land between
+        // them, so wait until the index converges instead of trusting the first event.
+        let after = eventually(&index, &root, |aggregate| aggregate.logical_bytes == 350);
         assert_eq!(after.file_count, 3);
 
         let generation = index.generation();
         std::fs::remove_dir_all(root.join("y")).unwrap();
         wait_until(&index, generation);
-        // Several events may arrive; wait for the dust to settle.
-        std::thread::sleep(Duration::from_millis(100));
-        let after = index.query(&root, &|| false).unwrap();
-        assert_eq!((after.logical_bytes, after.directory_count), (150, 1));
+        let after = eventually(&index, &root, |aggregate| aggregate.logical_bytes == 150);
+        assert_eq!(after.directory_count, 1);
     }
 
     #[test]

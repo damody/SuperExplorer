@@ -315,3 +315,5 @@ status-paste-unsupported = 貼り付けできません: クリップボードに
 status-paste-orphaned = 貼り付けできません: ファイルのコピー元アプリが終了したため、クリップボードにファイルが残っていません。もう一度コピーしてください。
 status-paste-modal = 貼り付けできません: 先に表示中のダイアログを閉じてください。
 status-paste-focus = ここにファイルを貼り付けられません: 先に貼り付け先のファイル一覧にフォーカスしてください。
+status-mount-ejected = { $name } を取り出しました。安全に取り外せます。
+status-mount-eject-failed = { $name } を取り出せませんでした: { $reason }

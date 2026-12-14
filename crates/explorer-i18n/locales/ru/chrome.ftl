@@ -246,3 +246,5 @@ chrome-show-proportional-bar = Показать пропорциональную
 chrome-show-comment-blank-detail = Показать комментарии и пустые строки
 chrome-tab-strip-vscroll = Вертикальная полоса прокрутки панели вкладок
 chrome-new-bookmark-toolbar-folder = Новая папка панели закладок
+nav-file-system = Файловая система
+nav-eject = Извлечь

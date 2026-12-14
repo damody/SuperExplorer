@@ -53,6 +53,7 @@ mod trash;
 mod watch;
 
 pub use errors::UNSUPPORTED_ON_LINUX_OPERATION_PREFIX;
+pub use explorer_linux_fileops::transfer::DesktopTransfer;
 pub use fs_enum::{filesystem_item_id, local_file_entry};
 pub use open_with::{
     OpenWithApp, open_default, open_default_detached, open_terminal, open_with,
@@ -60,3 +61,4 @@ pub use open_with::{
 };
 pub use service::LinuxShellService;
 pub use thumbnails::load_thumbnail_blocking;
+pub use trash::{empty_trash, is_trashed_item, restore_from_trash};

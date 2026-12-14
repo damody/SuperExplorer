@@ -146,3 +146,6 @@ settings-cache-inspector-close = Chiudi
 settings-cache-inspector-empty = Questa cache è vuota
 settings-cache-inspector-count = { $count } immagini
 settings-cache-inspector-truncated = Visualizzazione delle prime { $count } immagini
+settings-search-engine-plocate = Indice plocate
+settings-search-engine-unsupported-plocate = plocate o il relativo database non è installato
+settings-search-engine-unsupported-mft-linux = Gli indici MFT esistono solo sui volumi NTFS di Windows

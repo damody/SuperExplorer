@@ -246,3 +246,5 @@ chrome-show-proportional-bar = Hiện thanh tỷ lệ
 chrome-show-comment-blank-detail = Hiện chú thích và dòng trống
 chrome-tab-strip-vscroll = Thanh cuộn dọc dải tab
 chrome-new-bookmark-toolbar-folder = Thư mục thanh dấu trang mới
+nav-file-system = Hệ thống tệp
+nav-eject = Đẩy ra

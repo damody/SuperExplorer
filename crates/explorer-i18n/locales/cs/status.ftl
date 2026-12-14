@@ -337,3 +337,5 @@ status-paste-unsupported = Nelze vložit: schránka neobsahuje podporované soub
 status-paste-orphaned = Nelze vložit: aplikace, ze které byly soubory zkopírovány, byla zavřena, takže je schránka již neobsahuje. Zkopírujte je znovu.
 status-paste-modal = Nelze vložit: nejprve zavřete aktivní dialog.
 status-paste-focus = Soubory sem nelze vložit: nejprve přepněte fokus na seznam souborů cílové složky.
+status-mount-ejected = { $name } byl vysunut a lze ho bezpečně odebrat.
+status-mount-eject-failed = { $name } nelze vysunout: { $reason }

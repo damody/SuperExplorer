@@ -146,3 +146,6 @@ settings-cache-inspector-close = Zavřít
 settings-cache-inspector-empty = Tato mezipaměť je prázdná
 settings-cache-inspector-count = Obrázků: { $count }
 settings-cache-inspector-truncated = Zobrazeno prvních obrázků: { $count }
+settings-search-engine-plocate = Index plocate
+settings-search-engine-unsupported-plocate = plocate nebo jeho databáze není nainstalována
+settings-search-engine-unsupported-mft-linux = Indexy MFT existují jen na svazcích NTFS ve Windows

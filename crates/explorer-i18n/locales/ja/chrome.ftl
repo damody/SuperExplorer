@@ -246,3 +246,5 @@ chrome-show-proportional-bar = 比例バーを表示
 chrome-show-comment-blank-detail = コメントと空行の内訳を表示
 chrome-tab-strip-vscroll = タブ バーの垂直スクロール バー
 chrome-new-bookmark-toolbar-folder = 新しいブックマーク ツールバー フォルダー
+nav-file-system = ファイルシステム
+nav-eject = 取り出し

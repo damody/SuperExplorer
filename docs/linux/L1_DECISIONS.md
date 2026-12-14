@@ -37,3 +37,4 @@
 - Paste：讀剪貼簿（GNOME 優先，再 uri-list＋KDE cut 旗標）→ Copy/Move request；剪下貼上完成後若剪貼簿仍是同一份剪下清單就清空（同 Nautilus），避免已移走的檔案再被貼一次。衝突規則同 Windows：剪下不允許 KeepBoth（改 Prompt）、在來源資料夾內複製貼上改 KeepBoth。
 - DropExternal：Copy/Move 對應檔案操作；Link/None 回錯誤（同 Windows）。BeginDrag：交給桌面拖曳來源，立即回 Finished（Wayland／X11 拖曳不阻塞），放下到本 app 視窗時走一般 FileDrop → DropExternal。
 - LaunchExecutable：以拖放的路徑為引數直接執行該程式。
+- 外部拖入（Nautilus → app）：Wayland／X11 拖放沒有 OLE 的 allowed／preferred effect，gpui_linux 原本給的 `ExternalDropMetadata` 全是 false，UI 協商結果一律 None 而拒收。fork 的 `fast::transfer::inbound_drop_paths` 改為宣告 copy＋move 皆可、preferred 不指定，由 UI 照 Windows 規則決定（同磁碟區移動、跨磁碟區複製）。對 compositor／XDND 回報的動作維持 Copy，來源端（Nautilus）永遠不會自己刪檔；搬移由本 app 的檔案操作完成。拖曳中的 Ctrl／Shift 目前不改變效果（Linux 拖放事件不帶修飾鍵狀態），記為已知限制。

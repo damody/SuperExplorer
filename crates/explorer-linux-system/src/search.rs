@@ -17,12 +17,21 @@ use std::os::unix::ffi::OsStrExt as _;
 /// Default plocate database written by `updatedb`.
 pub const PLOCATE_DATABASE: &str = "/var/lib/plocate/plocate.db";
 
-/// Linux engine availability: MFT and Everything are Windows-only; file
+/// Linux engine availability. MFT is Windows-only. The index slot that is
+/// Everything on Windows is served by plocate on Linux (the UI labels it
+/// "plocate"), available only when plocate and its database exist. File
 /// enumeration works for any local path.
-pub fn engine_availability(location: &LocationDescriptor) -> SearchEngineAvailability {
+pub fn engine_availability(
+    location: &LocationDescriptor,
+    locate_available: bool,
+) -> SearchEngineAvailability {
     let local = location.path().is_some();
     SearchEngineAvailability {
-        everything: SearchEngineSupport::Unavailable,
+        everything: if local && locate_available {
+            SearchEngineSupport::Available
+        } else {
+            SearchEngineSupport::Unavailable
+        },
         mft: SearchEngineSupport::Unavailable,
         file_enumeration: if local {
             SearchEngineSupport::Available
@@ -32,9 +41,9 @@ pub fn engine_availability(location: &LocationDescriptor) -> SearchEngineAvailab
     }
 }
 
-/// Localization ids explaining why a Windows engine is disabled on Linux.
-pub const EVERYTHING_UNSUPPORTED_HINT: &str = "settings-search-engine-linux-everything";
-pub const MFT_UNSUPPORTED_HINT: &str = "settings-search-engine-linux-mft";
+/// Localization ids explaining why an engine is disabled on Linux.
+pub const LOCATE_UNSUPPORTED_HINT: &str = "settings-search-engine-unsupported-plocate";
+pub const MFT_UNSUPPORTED_HINT: &str = "settings-search-engine-unsupported-mft-linux";
 
 /// Finds `program` on `PATH`.
 pub fn find_on_path(program: &str) -> Option<PathBuf> {
@@ -221,17 +230,23 @@ mod tests {
 
     #[test]
     fn engine_availability_disables_windows_engines() {
-        let local = engine_availability(&LocationDescriptor::FileSystem("/home".into()));
+        let local = engine_availability(&LocationDescriptor::FileSystem("/home".into()), false);
         assert!(!local.everything.is_available());
+        assert!(
+            engine_availability(&LocationDescriptor::FileSystem("/home".into()), true)
+                .everything
+                .is_available()
+        );
         assert!(!local.mft.is_available());
         assert!(local.file_enumeration.is_available());
         assert_eq!(
             local.resolve(explorer_model::SearchEnginePreference::Everything),
             explorer_model::SearchEnginePreference::FileEnumeration
         );
-        let virtual_location = engine_availability(&LocationDescriptor::ParsingName(
-            "shell:MyComputerFolder".into(),
-        ));
+        let virtual_location = engine_availability(
+            &LocationDescriptor::ParsingName("shell:MyComputerFolder".into()),
+            true,
+        );
         assert!(!virtual_location.any_available());
     }
 

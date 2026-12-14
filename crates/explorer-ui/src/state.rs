@@ -5882,9 +5882,13 @@ impl AppViewState {
         let Some(entry) = selected.next() else {
             return false;
         };
+        // Linux local items use the same POSIX permission window (chmod through the shell).
+        let local_unix = cfg!(target_os = "linux")
+            && matches!(entry.location, LocationDescriptor::FileSystem(_));
         if selected.next().is_some()
-            || !matches!(entry.location, LocationDescriptor::Virtual(ref remote)
-                if explorer_model::is_remote_provider_id(&remote.provider_id))
+            || !(local_unix
+                || matches!(entry.location, LocationDescriptor::Virtual(ref remote)
+                if explorer_model::is_remote_provider_id(&remote.provider_id)))
         {
             return false;
         }

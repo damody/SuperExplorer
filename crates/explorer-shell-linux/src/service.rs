@@ -20,12 +20,18 @@ pub(crate) struct ServiceContext {
     events: Sender<ExplorerEvent>,
     active: Mutex<HashMap<RequestId, CancellationToken>>,
     pub(crate) watches: crate::watch::WatchRegistry,
+    pub(crate) transfer: crate::clipboard::Transfer,
 }
 
 impl ServiceContext {
     /// Publishes one event; a dropped receiver only means the service is shutting down.
     pub(crate) fn publish(&self, event: ExplorerEvent) {
         let _ = self.events.send(event);
+    }
+
+    /// Sender for long-lived publishers (for example the mount-table watcher).
+    pub(crate) fn event_sender(&self) -> Sender<ExplorerEvent> {
+        self.events.clone()
     }
 
     pub(crate) fn register(&self, context: &RequestContext) {
@@ -69,6 +75,17 @@ impl LinuxShellService {
     ///
     /// Returns the OS error when the dispatcher thread cannot be spawned.
     pub fn start() -> std::io::Result<Self> {
+        Self::start_with_desktop(Arc::new(crate::clipboard::NoDesktop))
+    }
+
+    /// Starts the dispatcher with the app's clipboard and drag-source bridge.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error when the dispatcher thread cannot be spawned.
+    pub fn start_with_desktop(
+        desktop: Arc<dyn explorer_linux_fileops::transfer::DesktopTransfer>,
+    ) -> std::io::Result<Self> {
         let (command_sender, command_receiver) =
             crossbeam_channel::bounded::<ExplorerCommand>(COMMAND_QUEUE_CAPACITY);
         let (event_sender, event_receiver) = crossbeam_channel::unbounded();
@@ -76,7 +93,9 @@ impl LinuxShellService {
             events: event_sender.clone(),
             active: Mutex::new(HashMap::new()),
             watches: crate::watch::WatchRegistry::new(event_sender),
+            transfer: crate::clipboard::Transfer::new(desktop),
         });
+        crate::clipboard::spawn_clipboard_watcher(&context);
         thread::Builder::new()
             .name("shell-linux-dispatch".to_owned())
             .spawn(move || {

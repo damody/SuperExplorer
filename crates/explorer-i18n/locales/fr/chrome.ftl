@@ -246,3 +246,5 @@ chrome-show-proportional-bar = Afficher la barre proportionnelle
 chrome-show-comment-blank-detail = Afficher commentaires et lignes vides
 chrome-tab-strip-vscroll = Barre de défilement verticale de la barre d’onglets
 chrome-new-bookmark-toolbar-folder = Nouveau dossier de la barre d’outils des favoris
+nav-file-system = Système de fichiers
+nav-eject = Éjecter

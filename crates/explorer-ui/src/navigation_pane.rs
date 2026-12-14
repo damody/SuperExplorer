@@ -596,6 +596,18 @@ fn cached_navigation_filesystem() -> (Option<PathBuf>, Vec<u8>) {
     result
 }
 
+#[cfg(target_os = "linux")]
+#[path = "navigation_pane_linux.rs"]
+mod linux;
+
+/// Row id prefix of a Linux mount the user may unmount/eject from the pane.
+pub const EJECTABLE_MOUNT_ID_PREFIX: &str = "mount-eject-";
+
+/// True for navigation rows that show an eject button (Linux removable/network mounts).
+pub fn is_ejectable_mount(item: &NavigationItem) -> bool {
+    item.id.starts_with(EJECTABLE_MOUNT_ID_PREFIX)
+}
+
 pub fn windows_navigation_items(catalog: Catalog) -> Vec<NavigationItem> {
     windows_navigation_items_with_pins(catalog, std::iter::empty())
 }
@@ -607,6 +619,21 @@ pub fn windows_navigation_items_with_pins(
     pins: impl IntoIterator<Item = (String, LocationDescriptor)>,
 ) -> Vec<NavigationItem> {
     let pins = pins.into_iter().collect::<Vec<_>>();
+    #[cfg(target_os = "linux")]
+    return linux::adapt_navigation_items(catalog, shared_navigation_items(catalog, pins));
+    #[cfg(not(target_os = "linux"))]
+    shared_navigation_items(catalog, pins)
+}
+
+/// The Explorer root tree shared by every platform; Linux adapts it in `linux`.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one ordered root tree keeps Explorer's section order auditable"
+)]
+fn shared_navigation_items(
+    catalog: Catalog,
+    pins: Vec<(String, LocationDescriptor)>,
+) -> Vec<NavigationItem> {
     let (onedrive_path, present_drives) = cached_navigation_filesystem();
     let quick_access_availability = if pins.is_empty() {
         NavigationItemAvailability::Unavailable
@@ -1082,6 +1109,11 @@ pub fn view_icon_logical_size_for_settings(settings: &explorer_model::ViewSettin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Windows root tree on every host (Linux adapts the public builder's result).
+    fn windows_tree(catalog: Catalog) -> Vec<NavigationItem> {
+        shared_navigation_items(catalog, Vec::new())
+    }
     use explorer_i18n::AppLocale;
 
     fn zh_tw_catalog() -> Catalog {
@@ -1091,7 +1123,7 @@ mod tests {
     #[test]
     fn navigation_contract_has_stable_unique_ids_and_explorer_section_order() {
         configure_network_navigation_places(Vec::new());
-        let items = windows_navigation_items(zh_tw_catalog());
+        let items = windows_tree(zh_tw_catalog());
         let mut ids = std::collections::HashSet::new();
         assert!(items.iter().all(|item| ids.insert(item.id.as_str())));
         let position = |id| items.iter().position(|item| item.id == id).unwrap();
@@ -1102,7 +1134,7 @@ mod tests {
 
     #[test]
     fn optional_navigation_roots_are_truthful_and_gallery_uses_real_shell_identity() {
-        let items = windows_navigation_items_with_pins(zh_tw_catalog(), std::iter::empty());
+        let items = windows_tree(zh_tw_catalog());
         let quick_access = items
             .iter()
             .find(|item| item.id == "quick-access")
@@ -1387,7 +1419,7 @@ mod tests {
             label: r"\\122.116.110.30\".to_owned(),
             location: LocationDescriptor::file_system(r"\\122.116.110.30\"),
         }]);
-        let items = windows_navigation_items(zh_tw_catalog());
+        let items = windows_tree(zh_tw_catalog());
         let position = |id| items.iter().position(|item| item.id == id).unwrap();
         assert!(position("network") < position("network-host-122.116.110.30"));
         let host = items
@@ -1431,7 +1463,7 @@ mod tests {
     fn linux_row_is_hidden_until_a_wsl_distribution_exists() {
         configure_network_navigation_places(Vec::new());
         configure_wsl_navigation_distributions(Vec::new());
-        let hidden = windows_navigation_items(zh_tw_catalog());
+        let hidden = windows_tree(zh_tw_catalog());
         assert!(hidden.iter().all(|item| item.id != "linux"));
         assert!(
             hidden
@@ -1444,7 +1476,7 @@ mod tests {
             label: "Ubuntu-24.04".to_owned(),
             available: true,
         }]);
-        let items = windows_navigation_items(zh_tw_catalog());
+        let items = windows_tree(zh_tw_catalog());
         let mut ids = std::collections::HashSet::new();
         assert!(items.iter().all(|item| ids.insert(item.id.as_str())));
         let position = |id| items.iter().position(|item| item.id == id).unwrap();
@@ -1510,7 +1542,7 @@ mod tests {
             "home"
         ));
 
-        let en = windows_navigation_items(Catalog::new(AppLocale::En));
+        let en = windows_tree(Catalog::new(AppLocale::En));
         assert_eq!(
             en.iter()
                 .find(|item| item.id == "linux")

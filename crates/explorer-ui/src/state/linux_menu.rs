@@ -206,36 +206,6 @@ impl AppViewState {
             .collect()
     }
 
-    /// Single local item selected: open the Unix permission dialog shared with SFTP/ADB.
-    pub(crate) fn open_local_unix_properties(&mut self) -> bool {
-        if !self.in_window_local_context_menus {
-            return false;
-        }
-        let tab = self.tabs.active_tab();
-        let Some(snapshot) = tab.visible_snapshot() else {
-            return false;
-        };
-        let mut selected = snapshot
-            .entries()
-            .iter()
-            .filter(|entry| tab.selection.contains(&entry.id));
-        let (Some(entry), None) = (selected.next(), selected.next()) else {
-            return false;
-        };
-        if entry.location.path().is_none() {
-            return false;
-        }
-        let Some(mode) = entry.metadata.unix_mode else {
-            return false;
-        };
-        self.remote_properties = Some(super::RemotePropertiesState {
-            entry: entry.clone(),
-            original_mode: mode & 0o7777,
-            mode: mode & 0o7777,
-        });
-        true
-    }
-
     pub(crate) fn begin_extract_here_request(
         &mut self,
         owner_window: u64,

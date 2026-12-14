@@ -246,3 +246,5 @@ chrome-show-proportional-bar = Показати пропорційну смуг�
 chrome-show-comment-blank-detail = Показати коментарі та порожні рядки
 chrome-tab-strip-vscroll = Вертикальна смуга прокручування панелі вкладок
 chrome-new-bookmark-toolbar-folder = Нова папка панелі закладок
+nav-file-system = Файлова система
+nav-eject = Вийняти

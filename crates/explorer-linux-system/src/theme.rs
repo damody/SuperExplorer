@@ -95,6 +95,20 @@ pub fn detect_gsettings() -> (ColorSchemePreference, ColorSchemeSource) {
 
 /// Reads `org.freedesktop.appearance color-scheme` from the Settings portal.
 pub fn portal_color_scheme() -> Option<ColorSchemePreference> {
+    portal_appearance_u32("color-scheme").map(ColorSchemePreference::from_portal)
+}
+
+/// High contrast: portal `org.freedesktop.appearance contrast` (1 = higher), falling back to
+/// GNOME's `org.gnome.desktop.a11y.interface high-contrast`.
+pub fn high_contrast() -> bool {
+    if let Some(value) = portal_appearance_u32("contrast") {
+        return value == 1;
+    }
+    gsettings_in("org.gnome.desktop.a11y.interface", "high-contrast")
+        .is_some_and(|output| output.trim() == "true")
+}
+
+fn portal_appearance_u32(key: &str) -> Option<u32> {
     let connection = Connection::session().ok()?;
     let proxy = Proxy::new(
         &connection,
@@ -105,10 +119,10 @@ pub fn portal_color_scheme() -> Option<ColorSchemePreference> {
     .ok()?;
     // ReadOne (v2) returns the value directly; Read (v1) wraps it in a variant.
     let value: OwnedValue = proxy
-        .call("ReadOne", &("org.freedesktop.appearance", "color-scheme"))
-        .or_else(|_| proxy.call("Read", &("org.freedesktop.appearance", "color-scheme")))
+        .call("ReadOne", &("org.freedesktop.appearance", key))
+        .or_else(|_| proxy.call("Read", &("org.freedesktop.appearance", key)))
         .ok()?;
-    portal_value_to_u32(&value).map(ColorSchemePreference::from_portal)
+    portal_value_to_u32(&value)
 }
 
 fn portal_value_to_u32(value: &OwnedValue) -> Option<u32> {
@@ -124,8 +138,12 @@ fn portal_value_to_u32(value: &OwnedValue) -> Option<u32> {
 }
 
 fn gsettings(key: &str) -> Option<String> {
+    gsettings_in("org.gnome.desktop.interface", key)
+}
+
+fn gsettings_in(schema: &str, key: &str) -> Option<String> {
     let mut child = Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", key])
+        .args(["get", schema, key])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
