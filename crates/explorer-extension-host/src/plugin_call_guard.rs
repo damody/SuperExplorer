@@ -1438,7 +1438,13 @@ fn cleanup_dead_namespace(
 
 #[cfg(not(windows))]
 fn cleanup_dead_namespace(_: (), _: DirectoryLeaseV1, namespace: &Path) -> io::Result<()> {
-    fs::remove_dir(namespace)
+    // Unlike the Windows owner handle, a dead owner's lease file outlives its process.
+    fs::remove_file(namespace.join("owner.lease"))?;
+    fs::remove_dir(namespace)?;
+    namespace
+        .parent()
+        .ok_or_else(|| io::Error::other("namespace has no parent"))
+        .and_then(|parent| File::open(parent)?.sync_all())
 }
 
 #[cfg(windows)]
@@ -1919,7 +1925,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn startup_removes_a_dead_empty_namespace() {
         let root = tempfile::tempdir().expect("root");
@@ -1931,7 +1936,6 @@ mod tests {
         assert!(recovered.incidents().is_empty());
     }
 
-    #[cfg(windows)]
     #[test]
     fn overflow_quarantines_the_current_namespace_then_recovers_scoped_incidents() {
         let root = tempfile::tempdir().expect("root");
@@ -1961,7 +1965,6 @@ mod tests {
         assert!(next.incidents().is_empty());
     }
 
-    #[cfg(windows)]
     #[test]
     fn deadline_quarantines_a_concrete_namespace_and_never_false_succeeds() {
         let root = tempfile::tempdir().expect("root");
