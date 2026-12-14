@@ -15,6 +15,7 @@ members = [
     "crates/explorer-i18n",
     "crates/explorer-jobs",
     "crates/explorer-linux-fileops",
+    "crates/explorer-linux-system",
     "crates/explorer-model",
     "crates/explorer-mft",
     "crates/explorer-remote",

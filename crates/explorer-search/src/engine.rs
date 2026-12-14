@@ -202,7 +202,10 @@ pub fn search_filesystem(
             let file_type = metadata.file_type();
             let is_directory = file_type.is_dir();
             let is_reparse_like = file_type.is_symlink();
-            if is_directory && (!is_reparse_like || config.follow_reparse_points) {
+            if is_directory
+                && (!is_reparse_like || config.follow_reparse_points)
+                && !is_virtual_system_directory(&path)
+            {
                 if directories.len() >= config.max_pending_directories {
                     metrics.elapsed = started.elapsed();
                     flush(&mut batch, &mut metrics, &mut deliver);
@@ -286,6 +289,28 @@ fn diagnostic(state: SearchSourceState, detail: impl Into<String>) -> BackendDia
         state,
         detail: detail.into(),
     }
+}
+
+/// Linux kernel/runtime pseudo-filesystems are never useful search scopes when
+/// reached by recursion from an ancestor (for example a search rooted at `/`).
+/// An explicit search rooted inside them still walks them.
+#[cfg(target_os = "linux")]
+fn is_virtual_system_directory(path: &Path) -> bool {
+    ["/proc", "/sys", "/dev", "/run"]
+        .iter()
+        .any(|virtual_root| path == Path::new(virtual_root))
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn is_virtual_system_directory(_path: &Path) -> bool {
+    false
+}
+
+/// Evaluates a parsed query against one filesystem path and its metadata.
+/// Index-backed engines (for example plocate on Linux) use this to apply the
+/// exact fallback semantics to their candidates.
+pub fn matches_path(expression: &Expr, path: &Path, metadata: &Metadata) -> bool {
+    evaluates(expression, path, metadata)
 }
 
 fn evaluates(expression: &Expr, path: &Path, metadata: &Metadata) -> bool {
