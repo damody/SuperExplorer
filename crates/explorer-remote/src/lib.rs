@@ -5,6 +5,8 @@
 
 pub mod adb;
 pub mod adb_tools;
+#[cfg(target_os = "linux")]
+pub mod credential_store;
 pub mod ftp;
 mod ftp_protocol;
 pub mod gdrive;
@@ -13,10 +15,12 @@ mod provider;
 pub mod sftp;
 mod transfer;
 
-pub use adb::{AdbClient, AdbDevice, AdbDeviceState, AdbDirectoryEntry, AdbProvider};
+pub use adb::{
+    ADB_EXECUTABLE_NAME, AdbClient, AdbDevice, AdbDeviceState, AdbDirectoryEntry, AdbProvider,
+};
 pub use adb_tools::{
     AdbCandidateRejection, AdbDeviceSnapshot, AdbInstallOutcome, AdbToolInstaller,
-    AdbToolProvenance, AdbToolResolver, ResolvedAdbTool,
+    AdbToolProvenance, AdbToolResolver, GOOGLE_PLATFORM_TOOLS_URL, ResolvedAdbTool,
 };
 pub use explorer_model::RemoteProviderCapabilities;
 pub use ftp::FtpProvider;
