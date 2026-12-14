@@ -30,3 +30,10 @@
 ## 剪貼簿格式
 - 寫出：`x-special/gnome-copied-files`（`copy|cut\nURI…`，無結尾換行）、`text/uri-list`（CRLF）、`application/x-kde-cutselection`、`text/plain`（路徑）。
 - 讀入：優先 GNOME 目標（帶剪下/複製模式），其次 uri-list＋KDE cut 旗標；只接受本機 `file:` URI（`localhost` 可）。
+
+## DataTransfer（`transfer` 模組）
+- 系統剪貼簿與拖曳來源屬於 GPUI 視窗的 UI 執行緒，服務透過 `DesktopTransfer` trait 存取（app 以 gpui-ce fork 新增的 `App::write_clipboard_formats`／`read_clipboard_format`／`clipboard_format_types`、`Window::start_file_drag` 實作）。
+- Copy/Cut：一次寫入 `x-special/gnome-copied-files`、`text/uri-list`、`application/x-kde-cutselection`、`text/plain`；狀態 `Owned`。之後若剪貼簿的 GNOME 內容與自己寫的不同即視為被別人取代。
+- Paste：讀剪貼簿（GNOME 優先，再 uri-list＋KDE cut 旗標）→ Copy/Move request；剪下貼上完成後若剪貼簿仍是同一份剪下清單就清空（同 Nautilus），避免已移走的檔案再被貼一次。衝突規則同 Windows：剪下不允許 KeepBoth（改 Prompt）、在來源資料夾內複製貼上改 KeepBoth。
+- DropExternal：Copy/Move 對應檔案操作；Link/None 回錯誤（同 Windows）。BeginDrag：交給桌面拖曳來源，立即回 Finished（Wayland／X11 拖曳不阻塞），放下到本 app 視窗時走一般 FileDrop → DropExternal。
+- LaunchExecutable：以拖放的路徑為引數直接執行該程式。

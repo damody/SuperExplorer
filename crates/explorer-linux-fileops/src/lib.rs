@@ -9,6 +9,7 @@
 pub mod clipboard;
 mod error;
 pub mod file_ops;
+pub mod transfer;
 pub mod trash;
 pub mod uri;
 
