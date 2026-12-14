@@ -718,8 +718,15 @@ fn delete_path(
 mod tests {
     use super::*;
 
+    fn local_fixture(name: &str) -> std::path::PathBuf {
+        #[cfg(windows)]
+        let root = Path::new(r"D:\SuperExplorer");
+        #[cfg(not(windows))]
+        let root = Path::new("/srv/SuperExplorer");
+        root.join(name)
+    }
+
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn ftp_upload_into_account_root_targets_child_path() {
         let destination = VirtualLocationDescriptor {
             provider_id: "ftp".to_owned(),
@@ -735,13 +742,13 @@ mod tests {
             "mutating the FTP account root itself stays forbidden"
         );
         assert_eq!(
-            ftp_upload_remote_path(&destination, Path::new(r"D:\SuperExplorer\README.md")).unwrap(),
+            ftp_upload_remote_path(&destination, &local_fixture("README.md")).unwrap(),
             "/README.md"
         );
         let mut nested = destination.clone();
         nested.components.push("uploads".to_owned());
         assert_eq!(
-            ftp_upload_remote_path(&nested, Path::new(r"D:\SuperExplorer\an.txt")).unwrap(),
+            ftp_upload_remote_path(&nested, &local_fixture("an.txt")).unwrap(),
             "/uploads/an.txt"
         );
     }

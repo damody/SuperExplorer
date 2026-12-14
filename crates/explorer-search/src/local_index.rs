@@ -112,7 +112,7 @@ impl LazyIndex {
 
     fn cached_entries(&self, root: &Path, maximum: usize) -> rusqlite::Result<Vec<FileEntry>> {
         let root = canonical_text(root);
-        let prefix = format!("{root}\\");
+        let prefix = format!("{root}{}", std::path::MAIN_SEPARATOR);
         let mut statement = self.connection.prepare("SELECT path,name,is_dir,size,modified,item_type FROM entries WHERE path=?1 OR substr(path,1,length(?2))=?2 LIMIT ?3")?;
         let rows = statement.query_map(
             params![root, prefix, i64::try_from(maximum).unwrap_or(i64::MAX)],
@@ -626,7 +626,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn cached_scope_does_not_include_similar_sibling_prefix() {
         let folder = tempdir().unwrap();
         let foo = folder.path().join("foo");
@@ -655,7 +654,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn shallow_refresh_deletes_missing_children_and_storage_bounds_are_partial() {
         let folder = tempdir().unwrap();
         let parent = folder.path().join("viewed");

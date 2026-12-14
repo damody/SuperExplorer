@@ -1,7 +1,7 @@
 //! Bounded import of the canonical P0 `.sepack` ZIP subset.
 //!
 //! P0 accepts only a store-only, UTF-8 ZIP with mandatory `manifest.json` and
-//! `plugin/plugin.dll` runtime entries. Rejecting compression, data descriptors, ZIP64, and
+//! `plugin/plugin.dll` (Linux: `plugin/plugin.so`) runtime entries. Rejecting compression, data descriptors, ZIP64, and
 //! directory records makes the on-disk format deterministic and avoids a
 //! decompressor or archive-path trust boundary in the host.  The importer does
 //! not trust the manifest: it extracts bytes only into host-private scratch
@@ -22,6 +22,15 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 use crate::PackageValidationCancellationV1;
+
+/// Canonical archive entry of the package's native library. The platform itself is the
+/// manifest's `sdk.target`; the file name follows the host's library convention so the sealed
+/// payload keeps a loadable extension.
+pub(crate) const NATIVE_PAYLOAD_PATH_V1: &str = if cfg!(windows) {
+    "plugin/plugin.dll"
+} else {
+    "plugin/plugin.so"
+};
 
 const MAX_ARCHIVE_BYTES_V1: u64 = 512 * 1024 * 1024;
 const MAX_ENTRY_BYTES_V1: u64 = 512 * 1024 * 1024;
@@ -744,7 +753,7 @@ fn parse_central_directory(
             reason: "local entry data does not exactly precede the central directory",
         });
     }
-    for required in ["manifest.json", "plugin/plugin.dll"] {
+    for required in ["manifest.json", NATIVE_PAYLOAD_PATH_V1] {
         if !folded_names.contains(required) {
             return Err(SePackImportErrorV1::MissingRuntimeEntry { entry: required });
         }
@@ -980,11 +989,11 @@ fn staging_owner_is_active(pid: u32) -> bool {
     }
     #[cfg(not(windows))]
     {
-        // Only Windows owns this production namespace. Non-Windows test builds
-        // use the conservative age boundary but do not need a platform process
-        // query to exercise bounded traversal.
-        let _ = pid;
-        false
+        // A live process keeps its /proc entry; unexpected query errors stay conservative.
+        match fs::symlink_metadata(format!("/proc/{pid}")) {
+            Ok(_) => true,
+            Err(error) => error.kind() != io::ErrorKind::NotFound,
+        }
     }
 }
 
@@ -1837,14 +1846,14 @@ mod tests {
                 "contacts": [{ "kind": "email", "value": "support@example.invalid", "purposes": ["support"] }]
             },
             "sdk": {
-                "bundle_id": "dev.20260802", "target": "x86_64-pc-windows-msvc",
+                "bundle_id": "dev.20260802", "target": crate::package_validation::HOST_TARGET_V1,
                 "abi_schema": 1, "gpui": false, "ui_abi_fingerprint": null
             },
-            "rust": [{ "id": "example.plugin", "entrypoint": "plugin/plugin.dll", "root_contract_id": { "namespace": 1_397_030_913, "value": 1 }, "sdk_major": 1 }],
+            "rust": [{ "id": "example.plugin", "entrypoint": super::NATIVE_PAYLOAD_PATH_V1, "root_contract_id": { "namespace": 1_397_030_913, "value": 1 }, "sdk_major": 1 }],
             "lua": [], "skins": [], "locales": [], "tools": [],
             "features": [{ "id": "main", "capabilities": ["abi"], "dependencies": [] }],
             "dependencies": [],
-            "payloads": [{ "path": "plugin/plugin.dll", "size": payload.len(), "sha256": hash, "kind": "rust_dll" }],
+            "payloads": [{ "path": super::NATIVE_PAYLOAD_PATH_V1, "size": payload.len(), "sha256": hash, "kind": "rust_dll" }],
             "signature": { "kind": "unsigned" }, "data_version": 1
         })
         .to_string()
@@ -1947,7 +1956,7 @@ mod tests {
         let manifest = package_manifest(dll);
         let archive = stored_zip(&[
             ("manifest.json", manifest.as_slice()),
-            ("plugin/plugin.dll", dll),
+            (super::NATIVE_PAYLOAD_PATH_V1, dll),
         ]);
         let (source, imported_package) = import_archive(&archive);
         let sealed = tempfile::tempdir().expect("temporary sealed store");
@@ -1971,7 +1980,8 @@ mod tests {
 
         assert_eq!(validated.manifest_digest.len(), 64);
         assert_eq!(
-            fs::read(imported_package.root().join("plugin/plugin.dll")).expect("read imported DLL"),
+            fs::read(imported_package.root().join(super::NATIVE_PAYLOAD_PATH_V1))
+                .expect("read imported DLL"),
             dll
         );
         assert!(imported_package.root().join("manifest.json").is_file());
@@ -1993,7 +2003,7 @@ mod tests {
             &archive_path,
             stored_zip(&[
                 ("manifest.json", manifest.as_slice()),
-                ("plugin/plugin.dll", dll),
+                (super::NATIVE_PAYLOAD_PATH_V1, dll),
             ]),
         )
         .expect("write archive");
@@ -2001,8 +2011,8 @@ mod tests {
         let first = importer
             .import_archive(&archive_path)
             .expect("first import succeeds");
-        let first_dll =
-            fs::read(first.root().join("plugin/plugin.dll")).expect("read first published DLL");
+        let first_dll = fs::read(first.root().join(super::NATIVE_PAYLOAD_PATH_V1))
+            .expect("read first published DLL");
 
         let second = importer
             .import_archive(&archive_path)
@@ -2010,7 +2020,7 @@ mod tests {
         assert_ne!(first.root(), second.root());
         assert_eq!(first.archive_sha256(), second.archive_sha256());
         assert_eq!(
-            fs::read(first.root().join("plugin/plugin.dll"))
+            fs::read(first.root().join(super::NATIVE_PAYLOAD_PATH_V1))
                 .expect("read first generation after retry"),
             first_dll
         );
@@ -2023,7 +2033,10 @@ mod tests {
         let archive_path = source.path().join("shared.sepack");
         fs::write(
             &archive_path,
-            stored_zip(&[("manifest.json", b"{}"), ("plugin/plugin.dll", b"dll")]),
+            stored_zip(&[
+                ("manifest.json", b"{}"),
+                (super::NATIVE_PAYLOAD_PATH_V1, b"dll"),
+            ]),
         )
         .expect("write archive");
 
@@ -2051,7 +2064,10 @@ mod tests {
         let archive_path = source.path().join("input.sepack");
         fs::write(
             &archive_path,
-            stored_zip(&[("manifest.json", b"{}"), ("plugin/plugin.dll", b"dll")]),
+            stored_zip(&[
+                ("manifest.json", b"{}"),
+                (super::NATIVE_PAYLOAD_PATH_V1, b"dll"),
+            ]),
         )
         .expect("write archive");
         let importer = SePackImporterV1::new(source.path()).expect("create importer");
@@ -2085,7 +2101,7 @@ mod tests {
             &archive_path,
             stored_zip(&[
                 ("manifest.json", b"{}"),
-                ("plugin/plugin.dll", b"dll"),
+                (super::NATIVE_PAYLOAD_PATH_V1, b"dll"),
                 ("plugin/first.data", b"first"),
                 ("plugin/second.data", b"second"),
             ]),
@@ -2112,7 +2128,10 @@ mod tests {
         let archive_path = source.path().join("input.sepack");
         fs::write(
             &archive_path,
-            stored_zip(&[("manifest.json", b"{}"), ("plugin/plugin.dll", b"dll")]),
+            stored_zip(&[
+                ("manifest.json", b"{}"),
+                (super::NATIVE_PAYLOAD_PATH_V1, b"dll"),
+            ]),
         )
         .expect("write archive");
         let importer = SePackImporterV1::new(source.path()).expect("create importer");
@@ -2153,7 +2172,10 @@ mod tests {
         let archive_path = source.path().join("input.sepack");
         fs::write(
             &archive_path,
-            stored_zip(&[("manifest.json", b"{}"), ("plugin/plugin.dll", b"dll")]),
+            stored_zip(&[
+                ("manifest.json", b"{}"),
+                (super::NATIVE_PAYLOAD_PATH_V1, b"dll"),
+            ]),
         )
         .expect("write archive");
         let importer = SePackImporterV1::new(source.path()).expect("create importer");
@@ -2205,7 +2227,7 @@ mod tests {
             &archive_path,
             stored_zip(&[
                 ("manifest.json", manifest.as_slice()),
-                ("plugin/plugin.dll", dll),
+                (super::NATIVE_PAYLOAD_PATH_V1, dll),
             ]),
         )
         .expect("write valid archive");
@@ -2236,7 +2258,10 @@ mod tests {
         let archive_path = source.path().join("invalid.sepack");
         fs::write(
             &archive_path,
-            stored_zip(&[("manifest.json", b"{}"), ("plugin/plugin.dll", b"invalid")]),
+            stored_zip(&[
+                ("manifest.json", b"{}"),
+                (super::NATIVE_PAYLOAD_PATH_V1, b"invalid"),
+            ]),
         )
         .expect("write invalid archive");
         let validator = PackageValidatorV1::new(
@@ -2269,7 +2294,7 @@ mod tests {
             &archive_path,
             stored_zip(&[
                 ("manifest.json", manifest.as_slice()),
-                ("plugin/plugin.dll", dll),
+                (super::NATIVE_PAYLOAD_PATH_V1, dll),
             ]),
         )
         .expect("write archive");
@@ -2297,7 +2322,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn scratch_cleanup_failure_never_rolls_back_a_sealed_package_and_retry_is_unique() {
         let source = tempfile::tempdir().expect("temporary source root");
         let sealed = tempfile::tempdir().expect("temporary sealed root");
@@ -2308,7 +2332,7 @@ mod tests {
             &archive_path,
             stored_zip(&[
                 ("manifest.json", manifest.as_slice()),
-                ("plugin/plugin.dll", dll),
+                (super::NATIVE_PAYLOAD_PATH_V1, dll),
             ]),
         )
         .expect("write archive");
@@ -2344,7 +2368,10 @@ mod tests {
         let archive_path = source.path().join("invalid-retry.sepack");
         fs::write(
             &archive_path,
-            stored_zip(&[("manifest.json", b"{}"), ("plugin/plugin.dll", b"invalid")]),
+            stored_zip(&[
+                ("manifest.json", b"{}"),
+                (super::NATIVE_PAYLOAD_PATH_V1, b"invalid"),
+            ]),
         )
         .expect("write invalid archive");
         let validator = PackageValidatorV1::new(
@@ -2446,7 +2473,7 @@ mod tests {
         let manifest = package_manifest(dll);
         let canonical = stored_zip(&[
             ("manifest.json", manifest.as_slice()),
-            ("plugin/plugin.dll", dll),
+            (super::NATIVE_PAYLOAD_PATH_V1, dll),
         ]);
         let central = canonical
             .windows(4)
@@ -2469,7 +2496,7 @@ mod tests {
         let duplicate = stored_zip(&[
             ("manifest.json", manifest.as_slice()),
             ("manifest.json", manifest.as_slice()),
-            ("plugin/plugin.dll", dll),
+            (super::NATIVE_PAYLOAD_PATH_V1, dll),
         ]);
         let mut truncated = canonical.clone();
         truncated.pop();

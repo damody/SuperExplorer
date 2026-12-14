@@ -15,7 +15,11 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 const PACKAGE_ID: &str = "example.lifecycle";
-const TARGET: &str = "x86_64-pc-windows-msvc";
+const TARGET: &str = if cfg!(windows) {
+    "x86_64-pc-windows-msvc"
+} else {
+    "x86_64-unknown-linux-gnu"
+};
 
 struct Fixture {
     source_root: TempDir,
@@ -149,7 +153,6 @@ fn validate(fixture: &Fixture) -> Vec<PackageValidationResultV1> {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
 fn built_in_signed_package_is_sealed_resolved_and_activation_guarded() {
     let fixture = fixture(Vec::new());
     let validated = validate(&fixture);

@@ -61,7 +61,7 @@ const fn runs_on_worker(command: &ExplorerCommand) -> bool {
     )
 }
 
-fn run(command: &ExplorerCommand, context: RequestContext, service: &ServiceContext) {
+fn run(command: &ExplorerCommand, context: RequestContext, service: &Arc<ServiceContext>) {
     let result = route(command, &context, service);
     service.unregister(context.request_id);
     if let Err(error) = result {
@@ -78,7 +78,7 @@ fn run(command: &ExplorerCommand, context: RequestContext, service: &ServiceCont
 fn route(
     command: &ExplorerCommand,
     context: &RequestContext,
-    service: &ServiceContext,
+    service: &Arc<ServiceContext>,
 ) -> Result<(), ExplorerError> {
     match command {
         ExplorerCommand::Navigate { location, .. } | ExplorerCommand::Refresh { location, .. } => {

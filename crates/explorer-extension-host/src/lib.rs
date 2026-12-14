@@ -8,8 +8,8 @@
         clippy::unimplemented
     )
 )]
-// TODO(L4): the DLL loader, SEH guard and job-object paths are Windows-only today; their
-// portable helpers look unused on other targets until the `.so` host lands.
+// TODO(L4): Windows-only lease/attestation helpers (job objects, reparse checks, SEH markers)
+// are still compiled on Linux but unused there; remove this allow once they are cfg-split.
 #![cfg_attr(
     not(windows),
     allow(dead_code, unused_imports, unused_mut, unused_variables)
@@ -236,7 +236,8 @@ pub enum SinglePluginLoadErrorV1 {
     PathMustBeAbsolute,
     #[error("plugin DLL path does not name an existing file")]
     PathDoesNotExist,
-    #[error("plugin path must name a .dll file")]
+    #[cfg_attr(windows, error("plugin path must name a .dll file"))]
+    #[cfg_attr(not(windows), error("plugin path must name a .so file"))]
     PathMustBeDll,
     #[error("plugin callback is blocked by recovered Safe Mode incident")]
     BlockedBySafeMode,
@@ -896,16 +897,7 @@ impl ExtensionHost {
             {
                 return Err(ExtensionHostStartErrorV1::QueuedDeveloperArchivesRequireEnabledMode);
             }
-            #[cfg(any(windows, test, feature = "integration-test-support"))]
-            {
-                self.runtime = self.startup_runtime()?;
-            }
-            // TODO(L4): Linux package storage and sealing. Until then the host starts with no
-            // packages instead of failing application startup.
-            #[cfg(not(any(windows, test, feature = "integration-test-support")))]
-            {
-                self.runtime = None;
-            }
+            self.runtime = self.startup_runtime()?;
             self.state = LifecycleState::Running;
         }
         Ok(())
@@ -1821,7 +1813,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn host_start_and_shutdown_transition_exactly_once() {
         let mut host = ExtensionHost::new();
 
@@ -1874,7 +1865,7 @@ mod tests {
                     "contacts": [{ "kind": "email", "value": "support@example.invalid", "purposes": ["support"] }]
                 },
                 "sdk": {
-                    "bundle_id": "dev.20260802", "target": "x86_64-pc-windows-msvc",
+                    "bundle_id": "dev.20260802", "target": crate::package_validation::HOST_TARGET_V1,
                     "abi_schema": 1, "gpui": false, "ui_abi_fingerprint": null
                 },
                 "rust": [], "lua": [], "skins": [], "locales": [], "tools": [], "features": [],
@@ -1899,7 +1890,7 @@ mod tests {
                     "contacts": [{ "kind": "email", "value": "support@example.invalid", "purposes": ["support"] }]
                 },
                 "sdk": {
-                    "bundle_id": "dev.20260802", "target": "x86_64-pc-windows-msvc",
+                    "bundle_id": "dev.20260802", "target": crate::package_validation::HOST_TARGET_V1,
                     "abi_schema": 1, "gpui": false, "ui_abi_fingerprint": null
                 },
                 "rust": [], "lua": [], "skins": [], "locales": [], "tools": [],
@@ -2130,7 +2121,7 @@ mod tests {
                 "contacts": [{ "kind": "email", "value": "support@example.invalid", "purposes": ["support"] }]
             },
             "sdk": {
-                "bundle_id": "dev.20260802", "target": "x86_64-pc-windows-msvc",
+                "bundle_id": "dev.20260802", "target": crate::package_validation::HOST_TARGET_V1,
                 "abi_schema": 1, "gpui": false, "ui_abi_fingerprint": null
             },
             "rust": [], "lua": [], "skins": [], "locales": [], "tools": [], "features": [],

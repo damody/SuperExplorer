@@ -6,6 +6,7 @@
 
 use std::{ffi::OsString, path::PathBuf};
 
+#[cfg(not(windows))]
 const LINUX_APP_DIRECTORY: &str = "superexplorer";
 
 /// Drop-in replacement for `std::env::var_os("LOCALAPPDATA")`.

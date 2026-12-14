@@ -106,13 +106,7 @@ enum Backend {
     Tar(PathBuf),
 }
 
-#[cfg_attr(
-    not(windows),
-    allow(
-        clippy::unnecessary_wraps,
-        reason = "non-Windows always falls back to bsdtar; Windows can find no reader"
-    )
-)]
+#[cfg(windows)]
 fn backend() -> io::Result<Backend> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
@@ -128,19 +122,49 @@ fn backend() -> io::Result<Backend> {
             }
         }
     }
-    #[cfg(windows)]
     if let Some(root) = std::env::var_os("SystemRoot") {
         let exe = PathBuf::from(root).join("System32/tar.exe");
         if exe.is_file() {
             return Ok(Backend::Tar(exe));
         }
     }
-    #[cfg(not(windows))]
-    return Ok(Backend::Tar(PathBuf::from("bsdtar")));
-    #[cfg(windows)]
     Err(io::Error::new(
         io::ErrorKind::NotFound,
         "Archive reader unavailable. Install 7-Zip or enable Windows tar.",
+    ))
+}
+
+/// Linux/Unix: 7-Zip from `PATH` (`7zz` is the upstream 7-Zip build shipped by the `7zip`
+/// package, `7z`/`7za` come from p7zip), then libarchive's `bsdtar`. All print the same
+/// `-slt` / `-tvf` listings the Windows backends parse. GNU tar is not used: it cannot read
+/// zip, 7z, or rar.
+#[cfg(not(windows))]
+fn backend() -> io::Result<Backend> {
+    backend_from_search_path(&std::env::var_os("PATH").unwrap_or_default())
+}
+
+#[cfg(not(windows))]
+fn backend_from_search_path(search_path: &std::ffi::OsStr) -> io::Result<Backend> {
+    let find = |name: &str| {
+        std::env::split_paths(search_path)
+            .filter(|directory| directory.is_absolute())
+            .map(|directory| directory.join(name))
+            .find(|candidate| {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::metadata(candidate).is_ok_and(|metadata| {
+                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                })
+            })
+    };
+    if let Some(exe) = ["7zz", "7z", "7za"].into_iter().find_map(find) {
+        return Ok(Backend::SevenZip(exe));
+    }
+    if let Some(exe) = find("bsdtar") {
+        return Ok(Backend::Tar(exe));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "Archive reader unavailable. Install 7-Zip (7zip or p7zip-full) or libarchive-tools.",
     ))
 }
 
@@ -586,6 +610,7 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[cfg(windows)]
     #[test]
     fn archive_real_zip_7z_rar_browse_and_read_with_native_and_seven_zip_backends() {
         use std::io::Write as _;
@@ -713,5 +738,63 @@ mod tests {
                 .member,
             "資料夾/說明 文件.md"
         );
+    }
+
+    #[cfg(not(windows))]
+    fn executable(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_backend_prefers_seven_zip_then_bsdtar() {
+        let temporary = tempfile::tempdir().unwrap();
+        let tools = temporary.path().join("tools");
+        let more = temporary.path().join("more");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::create_dir_all(&more).unwrap();
+        assert!(backend_from_search_path(&std::env::join_paths([&tools]).unwrap()).is_err());
+        executable(&more.join("bsdtar"), "#!/bin/sh\n");
+        let search = std::env::join_paths([&tools, &more]).unwrap();
+        assert!(matches!(
+            backend_from_search_path(&search).unwrap(),
+            Backend::Tar(path) if path == more.join("bsdtar")
+        ));
+        // Not executable: skipped.
+        std::fs::write(tools.join("7z"), "").unwrap();
+        assert!(matches!(
+            backend_from_search_path(&search).unwrap(),
+            Backend::Tar(_)
+        ));
+        executable(&more.join("7za"), "#!/bin/sh\n");
+        executable(&tools.join("7zz"), "#!/bin/sh\n");
+        assert!(matches!(
+            backend_from_search_path(&search).unwrap(),
+            Backend::SevenZip(path) if path == tools.join("7zz")
+        ));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_seven_zip_backend_lists_with_slt_arguments() {
+        let temporary = tempfile::tempdir().unwrap();
+        let fake = temporary.path().join("7zz");
+        // Mirrors `7zz l -slt -ba -sccUTF-8 -- <archive>` output; fails on any other argv.
+        executable(
+            &fake,
+            "#!/bin/sh\n[ \"$1 $2 $3 $4 $5\" = 'l -slt -ba -sccUTF-8 --' ] || exit 9\n\
+             printf 'Path = 資料夾\\nFolder = +\\nSize = 0\\n\\nPath = 資料夾/說明.md\\nFolder = -\\nSize = 42\\n\\n'\n",
+        );
+        let archive = temporary.path().join("a.7z");
+        std::fs::write(&archive, b"7z").unwrap();
+        let entries = list_with_backend(&archive, Backend::SevenZip(fake), &|| false).unwrap();
+        let root = children(&entries, "").unwrap();
+        assert!(
+            root.iter()
+                .any(|entry| entry.name == "資料夾" && entry.directory)
+        );
+        assert_eq!(children(&entries, "資料夾").unwrap()[0].size, Some(42));
     }
 }

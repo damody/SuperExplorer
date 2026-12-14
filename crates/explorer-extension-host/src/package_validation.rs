@@ -608,6 +608,8 @@ impl SealedPackageGenerationV1 {
                 path: self.root.clone(),
             });
         }
+        #[cfg(not(windows))]
+        harden_sealed_file(&manifest, &root.join("manifest.json"))?;
         let mut payload_files = BTreeMap::new();
         for payload in self.payloads.iter() {
             budget.check()?;
@@ -629,6 +631,8 @@ impl SealedPackageGenerationV1 {
                     source,
                 })?;
             verify_existing_relative_path(&root, &payload.normalized, true)?;
+            #[cfg(not(windows))]
+            harden_sealed_file(&file, &root.join(&payload.normalized))?;
             payload_files.insert(payload.normalized.clone(), file);
         }
         budget.check()?;
@@ -689,9 +693,16 @@ impl SealedPackageActivationGuardV1 {
 /// delete sharing. A loader can therefore read the declared files, but another
 /// process cannot inject an extra DLL/file or replace a directory entry while
 /// the activation guard is alive.
+///
+/// On Unix the lease is an `O_DIRECTORY | O_NOFOLLOW` descriptor of the exact directory whose
+/// write bits are removed through that descriptor (`fchmod`), the counterpart of the persistent
+/// DENY add-file ACE: content-addressed generations are immutable once activated, so entries can
+/// no longer be created, renamed, or removed by the (non-root) owner.
 struct DirectoryLease {
     #[cfg(windows)]
     handle: isize,
+    #[cfg(not(windows))]
+    _directory: File,
 }
 
 impl fmt::Debug for DirectoryLease {
@@ -710,11 +721,6 @@ impl Drop for DirectoryLease {
             let _ = close_handle(self.handle);
         }
     }
-}
-
-#[cfg(not(windows))]
-impl Drop for DirectoryLease {
-    fn drop(&mut self) {}
 }
 
 fn acquire_directory_leases(
@@ -1092,13 +1098,50 @@ unsafe extern "system" {
 
 #[cfg(not(windows))]
 fn open_directory_lease(path: &Path) -> Result<DirectoryLease, PackageValidationErrorV1> {
-    Err(PackageValidationErrorV1::Io {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let io_error = |source| PackageValidationErrorV1::Io {
         path: path.to_path_buf(),
-        source: io::Error::new(
-            io::ErrorKind::Unsupported,
-            "sealed activation requires Windows directory leases",
-        ),
+        source,
+    };
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(io_error)?;
+    let metadata = directory.metadata().map_err(io_error)?;
+    if !metadata.is_dir() {
+        return Err(PackageValidationErrorV1::UnsafePackageRoot {
+            path: path.to_path_buf(),
+        });
+    }
+    let mode = metadata.permissions().mode() & 0o7777;
+    if mode & 0o222 != 0 {
+        directory
+            .set_permissions(fs::Permissions::from_mode(mode & !0o222))
+            .map_err(io_error)?;
+    }
+    Ok(DirectoryLease {
+        _directory: directory,
     })
+}
+
+/// Unix counterpart of the deny-write share mode: once a sealed file's bytes are verified, its
+/// write bits are cleared through the open descriptor so later writable opens fail.
+#[cfg(not(windows))]
+fn harden_sealed_file(file: &File, path: &Path) -> Result<(), PackageValidationErrorV1> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let io_error = |source| PackageValidationErrorV1::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mode = file.metadata().map_err(io_error)?.permissions().mode() & 0o7777;
+    if mode & 0o222 != 0 {
+        file.set_permissions(fs::Permissions::from_mode(mode & !0o222))
+            .map_err(io_error)?;
+    }
+    Ok(())
 }
 
 /// Typed package pre-load validation failure.
@@ -1615,11 +1658,12 @@ fn staging_owner_is_active(pid: u32) -> bool {
     }
     #[cfg(not(windows))]
     {
-        // On a non-Windows build this validator cannot create the namespace
-        // leases required for activation, so conservative age protection is
-        // the only applicable scavenger policy.
-        let _ = pid;
-        false
+        // A live process (any state but a reaped one) keeps its /proc entry. Query failures
+        // other than "absent" stay conservative and keep the staging tree.
+        match fs::symlink_metadata(format!("/proc/{pid}")) {
+            Ok(_) => true,
+            Err(error) => error.kind() != io::ErrorKind::NotFound,
+        }
     }
 }
 
@@ -1896,7 +1940,10 @@ fn seal_into_staging(
     let source_root = verify_safe_root(&request.source_package_root)?;
     for (payload, normalized) in payloads.values() {
         request.budget.check()?;
+        #[cfg(windows)]
         let destination = staging.join(normalized.replace('/', "\\"));
+        #[cfg(not(windows))]
+        let destination = staging.join(normalized);
         let parent = destination
             .parent()
             .ok_or_else(|| PackageValidationErrorV1::Io {
@@ -1996,11 +2043,35 @@ fn verify_existing_sealed_generation(
     Ok(root)
 }
 
-fn host_target_v1() -> &'static str {
+/// Rust target triple a package's native payloads must be built for (`sdk.target`). This is the
+/// manifest's platform field: one sealed package carries binaries for exactly one host, so a
+/// Windows `.sepack` keeps validating unchanged on Windows and is rejected on Linux, and vice
+/// versa.
+pub(crate) const HOST_TARGET_V1: &str = if cfg!(all(windows, target_arch = "x86_64")) {
     "x86_64-pc-windows-msvc"
+} else if cfg!(all(windows, target_arch = "aarch64")) {
+    "aarch64-pc-windows-msvc"
+} else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    "x86_64-unknown-linux-gnu"
+} else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+    "aarch64-unknown-linux-gnu"
+} else {
+    "unsupported-host"
+};
+/// Bundled-tool target (`tools[].target`, also the `tools/<target>/` layout segment).
+pub(crate) const HOST_TOOL_TARGET_V1: &str = if cfg!(windows) {
+    "windows-x64"
+} else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+    "linux-arm64"
+} else {
+    "linux-x64"
+};
+
+fn host_target_v1() -> &'static str {
+    HOST_TARGET_V1
 }
 fn host_tool_target_v1() -> &'static str {
-    "windows-x64"
+    HOST_TOOL_TARGET_V1
 }
 
 fn open_safe_payload_file(root: &Path, normalized: &str) -> Result<File, PackageValidationErrorV1> {
@@ -2036,7 +2107,14 @@ fn open_exclusive_safe_file(
             .open(&path)
     };
     #[cfg(not(windows))]
-    let file = File::open(&path);
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+    };
     let file = file.map_err(|source| PackageValidationErrorV1::Io {
         path: path.clone(),
         source,
@@ -2343,7 +2421,7 @@ mod tests {
                 "contacts": [{ "kind": "email", "value": "support@example.invalid", "purposes": ["support"] }]
             },
             "sdk": {
-                "bundle_id": "dev.20260802", "target": "x86_64-pc-windows-msvc",
+                "bundle_id": "dev.20260802", "target": crate::package_validation::HOST_TARGET_V1,
                 "abi_schema": 1, "gpui": false, "ui_abi_fingerprint": null
             },
             "rust": [], "lua": [], "skins": [], "locales": [], "tools": [],
@@ -2403,7 +2481,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn validates_source_manifest_with_real_ed25519_and_seals_immutable_generation() {
         let package = TestPackage::new();
         let key_pair = key_pair();
@@ -2502,16 +2579,25 @@ mod tests {
             Err(PackageValidationErrorV1::TargetMismatch { .. })
         ));
 
+        // Any valid target other than this host's.
+        const FOREIGN_TOOL_TARGET: &str = if cfg!(windows) {
+            "linux-x64"
+        } else {
+            "windows-x64"
+        };
         let tool_package = TestPackage::new();
         let tool_bytes = b"tool";
-        tool_package.write_file("tools/windows-x64/example/tool.exe", tool_bytes);
+        tool_package.write_file(
+            &format!("tools/{FOREIGN_TOOL_TARGET}/example/tool.exe"),
+            tool_bytes,
+        );
         let mut tool = manifest_value(vec![payload(
-            "tools/windows-x64/example/tool.exe",
+            &format!("tools/{FOREIGN_TOOL_TARGET}/example/tool.exe"),
             tool_bytes,
             "tool",
         )]);
         *tool.pointer_mut("/tools").expect("tools") = json!([{
-            "id": "example", "target": "linux-x64", "path": "tools/windows-x64/example/tool.exe",
+            "id": "example", "target": FOREIGN_TOOL_TARGET, "path": format!("tools/{FOREIGN_TOOL_TARGET}/example/tool.exe"),
             "version": "1.0.0", "size": tool_bytes.len(), "sha256": sha256(tool_bytes),
             "output_protocol": "json", "source": "https://example.invalid/tool", "license_paths": []
         }]);
@@ -2521,15 +2607,16 @@ mod tests {
             Err(PackageValidationErrorV1::ToolTargetMismatch { .. })
         ));
 
+        let host_tool = super::HOST_TOOL_TARGET_V1;
         let layout_package = TestPackage::new();
-        layout_package.write_file("tools/windows-x64/other/tool.exe", tool_bytes);
+        layout_package.write_file(&format!("tools/{host_tool}/other/tool.exe"), tool_bytes);
         let mut layout = manifest_value(vec![payload(
-            "tools/windows-x64/other/tool.exe",
+            &format!("tools/{host_tool}/other/tool.exe"),
             tool_bytes,
             "tool",
         )]);
         *layout.pointer_mut("/tools").expect("tools") = json!([{
-            "id": "example", "target": "windows-x64", "path": "tools/windows-x64/other/tool.exe",
+            "id": "example", "target": host_tool, "path": format!("tools/{host_tool}/other/tool.exe"),
             "version": "1.0.0", "size": tool_bytes.len(), "sha256": sha256(tool_bytes),
             "output_protocol": "json", "source": "https://example.invalid/tool", "license_paths": []
         }]);
@@ -2584,7 +2671,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn rejects_unsafe_case_colliding_reparse_and_unlisted_content() {
         let key_pair = key_pair();
         for path in [
@@ -2631,15 +2717,20 @@ mod tests {
         fs::create_dir(&outside).expect("outside directory");
         fs::write(outside.join("payload.bin"), b"payload").expect("outside payload");
         let reparse_directory = reparse.source.join("data");
-        let junction_status = Command::new("cmd")
-            .args(["/D", "/C", "mklink", "/J"])
-            .arg(&reparse_directory)
-            .arg(&outside)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("create test junction");
-        assert!(junction_status.success(), "test junction must be created");
+        #[cfg(windows)]
+        {
+            let junction_status = Command::new("cmd")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(&reparse_directory)
+                .arg(&outside)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("create test junction");
+            assert!(junction_status.success(), "test junction must be created");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &reparse_directory).expect("create test symlink");
         reparse.write_manifest(&signed_manifest(
             manifest_value(vec![payload("data/payload.bin", b"payload", "data")]),
             &key_pair,
@@ -2730,7 +2821,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn activation_guard_rejects_prior_mutation_and_prevents_replacement_while_held() {
         let package = TestPackage::new();
         let key_pair = key_pair();
@@ -3003,7 +3093,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn debug_output_redacts_sealed_store_and_generation_paths() {
         let package = TestPackage::new();
         let key_pair = key_pair();

@@ -1,0 +1,24 @@
+[package]
+name = "explorer-freedesktop"
+version = "0.1.0"
+description = "freedesktop.org MIME, icon theme, thumbnail, desktop entry, and default-application support for the Linux shell."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+explorer-common = { path = "../explorer-common" }
+explorer-model = { path = "../explorer-model" }
+image.workspace = true
+md5 = "0.7"
+png = "0.18"
+tracing.workspace = true
+resvg = { version = "0.46", default-features = false, features = ["raster-images"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

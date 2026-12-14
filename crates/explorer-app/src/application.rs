@@ -5035,6 +5035,12 @@ impl ApplicationLifecycle {
                     },
                     |fixture| window_options_with_size(cx, fixture.width, fixture.height),
                 );
+                // Matches `StartupWMClass` / the desktop-file id so docks group the window.
+                #[cfg(target_os = "linux")]
+                let window_options = gpui::WindowOptions {
+                    app_id: Some("superexplorer".to_owned()),
+                    ..window_options
+                };
                 let session_window_id_for_menu = session_window_id_for_menu;
                 let fixture_for_window = visual_fixture.clone();
                 let initial_location_for_window = initial_location.clone();

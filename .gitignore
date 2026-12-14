@@ -12,3 +12,6 @@ __pycache__/
 google-oauth.local.json
 **/google-oauth.local.json
 client_secret_*.json
+
+# Linux link workaround created by scripts/linux/*.sh (libxkbcommon-x11.so dev symlink)
+/linkfix/

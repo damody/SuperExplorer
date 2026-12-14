@@ -1,50 +1,40 @@
-//! Linux stand-in for Windows Credential Manager (`explorer_automation_win` credentials).
+//! Linux counterpart of the Windows Credential Manager helpers (`explorer_automation_win`).
 //!
-//! TODO(L4): Secret Service (libsecret / `org.freedesktop.secrets`) with an encrypted-file
-//! fallback. Until then secrets live only in this process's memory: a saved SFTP password
-//! works for the current session and is asked again after restart. Nothing touches disk.
+//! Secrets go through `explorer_remote::credential_store` (Secret Service, falling back to a
+//! 0600 encrypted file); the Windows function names are kept for the shared call sites.
 
-use std::{
-    collections::HashMap,
-    sync::{Mutex, OnceLock, PoisonError},
-};
+use explorer_automation::{AutomationError, AutomationErrorKind};
 
-use explorer_automation::AutomationError;
-
-fn vault() -> &'static Mutex<HashMap<String, String>> {
-    static VAULT: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    VAULT.get_or_init(|| Mutex::new(HashMap::new()))
+fn credential_error(operation: &str, error: &anyhow::Error) -> AutomationError {
+    tracing::warn!(%error, operation, "Linux credential store failed");
+    AutomationError::new(
+        AutomationErrorKind::Unavailable,
+        operation,
+        true,
+        "無法存取系統密碼庫。",
+    )
 }
 
 /// # Errors
 ///
-/// Never fails on Linux.
+/// Returns an error when neither the Secret Service nor the encrypted file store is usable.
 pub fn load_windows_credential(key: &str) -> Result<Option<String>, AutomationError> {
-    Ok(vault()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(key)
-        .cloned())
+    explorer_remote::credential_store::load_credential(key)
+        .map_err(|error| credential_error("credential.load", &error))
 }
 
 /// # Errors
 ///
-/// Never fails on Linux.
+/// Returns an error when neither the Secret Service nor the encrypted file store is usable.
 pub fn store_windows_credential(key: &str, secret: String) -> Result<(), AutomationError> {
-    vault()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(key.to_owned(), secret);
-    Ok(())
+    explorer_remote::credential_store::store_credential(key, &secret)
+        .map_err(|error| credential_error("credential.store", &error))
 }
 
 /// # Errors
 ///
-/// Never fails on Linux.
+/// Returns an error when neither the Secret Service nor the encrypted file store is usable.
 pub fn remove_windows_credential(key: &str) -> Result<(), AutomationError> {
-    vault()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(key);
-    Ok(())
+    explorer_remote::credential_store::remove_credential(key)
+        .map_err(|error| credential_error("credential.remove", &error))
 }

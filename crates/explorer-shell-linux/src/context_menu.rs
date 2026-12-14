@@ -3,10 +3,12 @@
 use explorer_common::ExplorerError;
 use explorer_model::{ContextMenuRequest, RequestContext};
 
+use std::sync::Arc;
+
 use crate::{errors::unsupported, service::ServiceContext};
 
 pub(crate) fn show_context_menu(
-    _service: &ServiceContext,
+    _service: &Arc<ServiceContext>,
     _context: &RequestContext,
     _request: &ContextMenuRequest,
 ) -> Result<(), ExplorerError> {

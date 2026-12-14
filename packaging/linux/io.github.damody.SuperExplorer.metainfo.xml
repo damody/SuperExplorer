@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.damody.SuperExplorer</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <name>SuperExplorer</name>
+  <developer id="io.github.damody">
+    <name>damody</name>
+  </developer>
+  <summary>File manager with tabs, columns, plugins and remote folders</summary>
+  <description>
+    <p>
+      SuperExplorer is a GPU-rendered file manager with tabs, a column view, extension
+      packages (Lua and native plugins), and SFTP, FTP, ADB and Google Drive folders.
+    </p>
+  </description>
+  <launchable type="desktop-id">superexplorer.desktop</launchable>
+  <url type="homepage">https://github.com/damody/SuperExplorer</url>
+  <provides>
+    <binary>superexplorer</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+</component>

@@ -4,11 +4,14 @@
 use explorer_common::ExplorerError;
 use explorer_model::{DataTransferRequest, RequestContext};
 
+use std::sync::Arc;
+
 use crate::{errors::unsupported, service::ServiceContext};
 
-/// Runs inline on the dispatcher: an implementation must start its own worker before doing I/O.
+/// Runs inline on the dispatcher: an implementation must return quickly, moving I/O to its own
+/// worker (clone the `Arc<ServiceContext>` into it and `publish` the terminal event from there).
 pub(crate) fn data_transfer(
-    _service: &ServiceContext,
+    _service: &Arc<ServiceContext>,
     _context: &RequestContext,
     _request: &DataTransferRequest,
 ) -> Result<(), ExplorerError> {

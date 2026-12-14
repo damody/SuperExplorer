@@ -533,16 +533,18 @@ pub struct AdbClient<R = SystemAdbCommandRunner> {
 
 impl AdbClient {
     pub fn discover() -> Result<Self> {
-        let executable = find_on_path("adb.exe")
+        let executable = find_on_path(ADB_EXECUTABLE_NAME)
             .or_else(|| {
                 ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
                     .into_iter()
                     .filter_map(std::env::var_os)
                     .map(PathBuf::from)
-                    .map(|root| root.join("platform-tools").join("adb.exe"))
+                    .map(|root| root.join("platform-tools").join(ADB_EXECUTABLE_NAME))
                     .find(|path| path.is_file())
             })
-            .context("Android Debug Bridge (adb.exe) was not found")?;
+            .with_context(|| {
+                format!("Android Debug Bridge ({ADB_EXECUTABLE_NAME}) was not found")
+            })?;
         Ok(Self::new(executable, SystemAdbCommandRunner))
     }
 }
@@ -1263,6 +1265,14 @@ fn remote_path(location: &VirtualLocationDescriptor) -> String {
     }
 }
 
+/// File name of the ADB executable on the current host.
+#[cfg(windows)]
+pub const ADB_EXECUTABLE_NAME: &str = "adb.exe";
+/// File name of the ADB executable on the current host.
+#[cfg(not(windows))]
+pub const ADB_EXECUTABLE_NAME: &str = "adb";
+
+#[cfg(windows)]
 pub(crate) fn find_on_path(name: &str) -> Option<PathBuf> {
     std::env::var_os("PATH")?
         .to_string_lossy()
@@ -1271,6 +1281,28 @@ pub(crate) fn find_on_path(name: &str) -> Option<PathBuf> {
             let candidate = PathBuf::from(entry).join(name);
             candidate.is_file().then_some(candidate)
         })
+}
+
+/// Unix `PATH` lookup: entries are `:`-separated, empty entries are skipped rather than meaning
+/// the current directory, and only regular files with an execute bit qualify.
+#[cfg(not(windows))]
+pub(crate) fn find_on_path(name: &str) -> Option<PathBuf> {
+    find_in_search_path(&std::env::var_os("PATH")?, name)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn find_in_search_path(search_path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(search_path)
+        .filter(|entry| entry.is_absolute())
+        .map(|entry| entry.join(name))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
 fn ensure_success(output: &Output, operation: &str) -> Result<()> {
@@ -2105,8 +2137,46 @@ mod tests {
         assert!(provider.list(&location, &cancellation).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
+    fn unix_system_runner_captures_output_times_out_and_cancels() {
+        let output = SystemAdbCommandRunner
+            .run(
+                Path::new("/bin/sh"),
+                &[OsString::from("-c"), OsString::from("echo adb-fixture")],
+                &CancellationToken::new(),
+                Duration::from_secs(5),
+            )
+            .expect("run controlled command");
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("adb-fixture"));
+
+        let sleep = [OsString::from("-c"), OsString::from("sleep 30")];
+        let error = SystemAdbCommandRunner
+            .run(
+                Path::new("/bin/sh"),
+                &sleep,
+                &CancellationToken::new(),
+                Duration::from_millis(25),
+            )
+            .expect_err("controlled command must time out");
+        assert!(error.to_string().contains("timed out"));
+
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let error = SystemAdbCommandRunner
+            .run(
+                Path::new("/bin/sh"),
+                &sleep,
+                &cancellation,
+                Duration::from_secs(5),
+            )
+            .expect_err("controlled command must be cancelled");
+        assert!(error.to_string().contains("cancelled"));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn system_runner_captures_background_console_output() {
         let output = SystemAdbCommandRunner
             .run(
@@ -2120,8 +2190,8 @@ mod tests {
         assert!(String::from_utf8_lossy(&output.stdout).contains("cmd.exe"));
     }
 
+    #[cfg(windows)]
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn system_runner_preserves_timeout() {
         let error = SystemAdbCommandRunner
             .run(
@@ -2138,8 +2208,8 @@ mod tests {
         assert!(error.to_string().contains("timed out"));
     }
 
+    #[cfg(windows)]
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn system_runner_preserves_cancellation() {
         let cancellation = CancellationToken::new();
         cancellation.cancel();
@@ -2249,5 +2319,35 @@ mod tests {
             kind_from_unix_mode(metadata.unix_mode),
             RemoteEntryKind::Directory
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_path_lookup_requires_absolute_entries_and_execute_bit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain");
+        let runnable = dir.path().join("runnable");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&runnable).unwrap();
+        std::fs::write(plain.join("adb"), b"x").unwrap();
+        std::fs::set_permissions(plain.join("adb"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        std::fs::write(runnable.join("adb"), b"x").unwrap();
+        std::fs::set_permissions(runnable.join("adb"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let search = std::env::join_paths([
+            PathBuf::from("relative-dir"),
+            PathBuf::new(),
+            plain.clone(),
+            runnable.clone(),
+        ])
+        .unwrap();
+        assert_eq!(
+            find_in_search_path(&search, ADB_EXECUTABLE_NAME),
+            Some(runnable.join("adb"))
+        );
+        let only_plain = std::env::join_paths([plain]).unwrap();
+        assert_eq!(find_in_search_path(&only_plain, ADB_EXECUTABLE_NAME), None);
     }
 }

@@ -3076,7 +3076,7 @@ mod tests {
                     "display_name": "Example Publisher",
                     "contacts": [{ "kind": "email", "value": "support@example.invalid", "purposes": ["support"] }]
                 },
-                "sdk": { "bundle_id": "dev.20260802", "target": "x86_64-pc-windows-msvc", "abi_schema": 1, "gpui": false },
+                "sdk": { "bundle_id": "dev.20260802", "target": crate::package_validation::HOST_TARGET_V1, "abi_schema": 1, "gpui": false },
                 "rust": [], "lua": [], "skins": [], "locales": [], "tools": [],
                 "features": [{ "id": "feature", "capabilities": ["filesystem.read"], "dependencies": [] }],
                 "dependencies": [], "payloads": [], "signature": { "kind": "unsigned" }, "data_version": 1

@@ -228,11 +228,12 @@ impl StartupStage for ShellStaStage {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        REQUIRED_ORDER, ShellStaStage, StartupCoordinator, StartupStage, StartupStageKind,
-    };
-    use anyhow::Error;
+    #[cfg(windows)]
+    use super::ShellStaStage;
+    use super::{REQUIRED_ORDER, StartupCoordinator, StartupStage, StartupStageKind};
+    #[cfg(windows)]
     use crate::shell::ShellStaError;
+    use anyhow::Error;
     use std::sync::{Arc, Mutex};
 
     type Events = Arc<Mutex<Vec<String>>>;
