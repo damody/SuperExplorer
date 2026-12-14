@@ -117,7 +117,7 @@ fn installer_preserves_independent_bookmark_store() {
         std::fs::read_to_string(workspace.join("crates/explorer-app/src/bookmark_store.rs"))
             .expect("read bookmark store source");
 
-    assert!(bookmark_store.contains("RustGpuiExplorer\\\\bookmarks\\\\v1"));
+    assert!(bookmark_store.contains(r#"["RustGpuiExplorer", "bookmarks", "v1"]"#));
     assert!(installer.contains("%LOCALAPPDATA%\\RustGpuiExplorer\\bookmarks\\v1"));
     assert!(installer.contains("must preserve them"));
     for destructive in [

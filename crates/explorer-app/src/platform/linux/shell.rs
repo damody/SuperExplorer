@@ -2,7 +2,7 @@
 //!
 //! On Windows `crate::shell` is a plain re-export of `explorer_shell_win`; on Linux it is this
 //! module. Items keep the Windows names so the composition root stays platform-neutral; each
-//! stub names the porting phase (see docs/UBUNTU_SUPPORT_PLAN.md) that replaces it.
+//! stub names the porting phase (see `docs/UBUNTU_SUPPORT_PLAN.md`) that replaces it.
 
 use std::{
     path::{Path, PathBuf},
@@ -105,6 +105,10 @@ impl ShellPlatform {
 /// # Errors
 ///
 /// Returns an error for non-filesystem locations or when no launcher can be spawned.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "same signature as explorer_shell_win"
+)]
 pub fn open_default_detached(descriptor: LocationDescriptor) -> Result<(), ExplorerError> {
     let Some(path) = descriptor.path() else {
         return Err(unsupported("open item", "L3"));
@@ -159,7 +163,8 @@ pub const fn native_clipboard_sequence() -> u32 {
 
 /// # Errors
 ///
-/// Always: the Linux file clipboard is not implemented yet (L1).
+/// Never: there is no Linux file clipboard yet (L1), so it always reads as empty.
+#[expect(clippy::type_complexity, reason = "same signature as explorer_shell_win")]
 pub fn read_native_file_clipboard_with_token()
 -> Result<Option<(Vec<ItemDescriptor>, ClipboardMode, Option<[u8; 32]>)>, ExplorerError> {
     Ok(None)
@@ -406,7 +411,7 @@ pub const fn tortoise_git_is_installed() -> bool {
     false
 }
 
-/// TODO(L2): `~/Templates` (XDG_TEMPLATES_DIR) entries as "New" items.
+/// TODO(L2): `~/Templates` (`XDG_TEMPLATES_DIR`) entries as "New" items.
 pub fn registered_shell_new_items_in_worker() -> Vec<ShellNewItemDescriptor> {
     Vec::new()
 }

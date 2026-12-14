@@ -26,6 +26,10 @@ pub fn load_windows_credential(key: &str) -> Result<Option<String>, AutomationEr
 /// # Errors
 ///
 /// Returns an error when neither the Secret Service nor the encrypted file store is usable.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "same signature as explorer_automation_win"
+)]
 pub fn store_windows_credential(key: &str, secret: String) -> Result<(), AutomationError> {
     explorer_remote::credential_store::store_credential(key, &secret)
         .map_err(|error| credential_error("credential.store", &error))

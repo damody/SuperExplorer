@@ -1,7 +1,7 @@
 //! Linux counterpart of the File Explorer interception module.
 //!
 //! There is no `explorer.exe` to intercept. What remains is the tab hand-over between
-//! SuperExplorer processes: a second `SuperExplorer <folder>` invocation forwards the folder to
+//! `SuperExplorer` processes: a second `SuperExplorer <folder>` invocation forwards the folder to
 //! the running instance through the `$XDG_RUNTIME_DIR` socket owned by
 //! [`crate::launch_coordination`], and the main window drains the queue like on Windows.
 

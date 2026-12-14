@@ -979,6 +979,7 @@ impl FolderSizeServiceV1 {
 
     /// Linux: the snapshot cache is only filled by the Windows MFT path (TODO(L3)).
     #[cfg(not(windows))]
+    #[expect(clippy::unused_self, reason = "same signature as the Windows implementation")]
     pub(crate) const fn retain_cache_window(&mut self, _root: &Path, _max_depth: usize) {}
 
     #[cfg(windows)]

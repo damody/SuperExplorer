@@ -6849,9 +6849,9 @@ fn default_fallback_location() -> explorer_model::HistoryEntry {
 #[cfg(not(windows))]
 fn default_fallback_location() -> explorer_model::HistoryEntry {
     let home = std::env::var_os("HOME")
-        .filter(|home| std::path::Path::new(home).is_absolute())
+        .filter(|home| Path::new(home).is_absolute())
         .map_or_else(|| "/".to_owned(), |home| home.to_string_lossy().into_owned());
-    let title = std::path::Path::new(&home)
+    let title = Path::new(&home)
         .file_name()
         .map_or_else(|| home.clone(), |name| name.to_string_lossy().into_owned());
     explorer_model::HistoryEntry::new(explorer_model::LocationDescriptor::file_system(home), title)

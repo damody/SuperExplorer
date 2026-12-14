@@ -75,6 +75,7 @@ pub struct MftVolumeDiagnosticsV1 {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(clippy::struct_field_names, reason = "same fields as the Windows type")]
 pub struct MftCacheBudgetLimitsV1 {
     pub persisted_index_mb: u16,
     pub volume_index_mb: u16,

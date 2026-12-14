@@ -1,4 +1,4 @@
-//! superexplorer-quiesce: closes running SuperExplorer processes before the Windows installer replaces files.
+//! `superexplorer-quiesce`: closes running `SuperExplorer` processes before the Windows installer replaces files.
 //! The implementation is Windows-only; other targets build a stub that exits with an error.
 
 #[cfg(windows)]

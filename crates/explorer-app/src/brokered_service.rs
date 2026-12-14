@@ -416,8 +416,7 @@ fn execute_adb_context_action(
     events: &SyncSender<ExplorerEvent>,
 ) -> explorer_model::ContextMenuOutcome {
     let managed = explorer_common::paths::local_app_data()
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+        .map_or_else(std::env::temp_dir, PathBuf::from)
         .join("RustGpuiExplorer")
         .join("tools")
         .join("adb");
