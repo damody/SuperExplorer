@@ -13,10 +13,20 @@ use std::{
 use anyhow::{Context as _, Result, bail};
 use explorer_model::CancellationToken;
 
-use crate::adb::{AdbClient, AdbCommandRunner, AdbDevice, SystemAdbCommandRunner};
+use crate::adb::{
+    ADB_EXECUTABLE_NAME, AdbClient, AdbCommandRunner, AdbDevice, SystemAdbCommandRunner,
+};
 
 pub const GOOGLE_PLATFORM_TOOLS_WINDOWS_URL: &str =
     "https://dl.google.com/android/repository/platform-tools-latest-windows.zip";
+pub const GOOGLE_PLATFORM_TOOLS_LINUX_URL: &str =
+    "https://dl.google.com/android/repository/platform-tools-latest-linux.zip";
+/// Official Platform-Tools archive for the current host.
+#[cfg(windows)]
+pub const GOOGLE_PLATFORM_TOOLS_URL: &str = GOOGLE_PLATFORM_TOOLS_WINDOWS_URL;
+/// Official Platform-Tools archive for the current host.
+#[cfg(not(windows))]
+pub const GOOGLE_PLATFORM_TOOLS_URL: &str = GOOGLE_PLATFORM_TOOLS_LINUX_URL;
 const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_EXPANDED_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 4096;
@@ -125,7 +135,7 @@ impl<R: AdbCommandRunner> AdbToolResolver<R> {
                 }),
             }
         }
-        bail!("Android Debug Bridge (adb.exe) was not found or usable")
+        bail!("Android Debug Bridge ({ADB_EXECUTABLE_NAME}) was not found or usable")
     }
 
     pub fn discover_devices(
@@ -189,13 +199,13 @@ impl AdbToolInstaller {
         cancellation: &CancellationToken,
         mut progress: impl FnMut(u64, Option<u64>),
     ) -> Result<PathBuf> {
-        validate_official_url(GOOGLE_PLATFORM_TOOLS_WINDOWS_URL)?;
+        validate_official_url(GOOGLE_PLATFORM_TOOLS_URL)?;
         let client = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(120))
             .build()?;
-        let mut response = client.get(GOOGLE_PLATFORM_TOOLS_WINDOWS_URL).send()?;
+        let mut response = client.get(GOOGLE_PLATFORM_TOOLS_URL).send()?;
         if response.status().is_redirection() {
             bail!("Google Platform-Tools redirect was rejected by policy")
         }
@@ -241,9 +251,12 @@ impl AdbToolInstaller {
             .prefix("adb-install-")
             .tempdir_in(&self.managed_root)?;
         extract_safe_zip(bytes, transaction.path(), cancellation)?;
-        let adb = transaction.path().join("platform-tools").join("adb.exe");
+        let adb = transaction
+            .path()
+            .join("platform-tools")
+            .join(ADB_EXECUTABLE_NAME);
         if !adb.is_file() {
-            bail!("Platform-Tools archive does not contain platform-tools/adb.exe")
+            bail!("Platform-Tools archive does not contain platform-tools/{ADB_EXECUTABLE_NAME}")
         }
         let probe = SystemAdbCommandRunner.run(
             &adb,
@@ -276,25 +289,27 @@ impl AdbToolInstaller {
         if backup.exists() {
             fs::remove_dir_all(backup)?;
         }
-        Ok(active.join("adb.exe"))
+        Ok(active.join(ADB_EXECUTABLE_NAME))
     }
 }
 
 fn system_candidates(managed_root: &Path) -> Vec<(PathBuf, AdbToolProvenance)> {
     let mut candidates = Vec::new();
-    if let Some(path) = super::adb::find_on_path("adb.exe") {
+    if let Some(path) = super::adb::find_on_path(ADB_EXECUTABLE_NAME) {
         candidates.push((path, AdbToolProvenance::Path));
     }
     for variable in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
         if let Some(root) = std::env::var_os(variable) {
             candidates.push((
-                PathBuf::from(root).join("platform-tools").join("adb.exe"),
+                PathBuf::from(root)
+                    .join("platform-tools")
+                    .join(ADB_EXECUTABLE_NAME),
                 AdbToolProvenance::AndroidSdk,
             ));
         }
     }
     candidates.push((
-        managed_root.join("active").join("adb.exe"),
+        managed_root.join("active").join(ADB_EXECUTABLE_NAME),
         AdbToolProvenance::Managed,
     ));
     candidates
@@ -318,7 +333,11 @@ fn validate_official_url(url: &str) -> Result<()> {
     let parsed = reqwest::Url::parse(url)?;
     if parsed.scheme() != "https"
         || parsed.host_str() != Some("dl.google.com")
-        || parsed.path() != "/android/repository/platform-tools-latest-windows.zip"
+        || !matches!(
+            parsed.path(),
+            "/android/repository/platform-tools-latest-windows.zip"
+                | "/android/repository/platform-tools-latest-linux.zip"
+        )
     {
         bail!("Platform-Tools URL is not allowlisted")
     }
@@ -368,9 +387,16 @@ fn extract_safe_zip(bytes: &[u8], root: &Path, cancellation: &CancellationToken)
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut file = fs::File::create(destination)?;
+        let mut file = fs::File::create(&destination)?;
         std::io::copy(&mut entry, &mut file)?;
         file.flush()?;
+        // Linux Platform-Tools ship `adb`, `fastboot`, etc. with 0755 in the archive; keep only
+        // the permission bits (never setuid/setgid/sticky) so extracted tools are runnable.
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&destination, fs::Permissions::from_mode(mode & 0o777))?;
+        }
     }
     Ok(())
 }
@@ -473,5 +499,58 @@ mod tests {
                 .is_err()
         );
         assert!(!dir.path().join("active").exists());
+    }
+
+    #[test]
+    fn official_url_allows_only_known_platform_archives() {
+        assert!(validate_official_url(GOOGLE_PLATFORM_TOOLS_WINDOWS_URL).is_ok());
+        assert!(validate_official_url(GOOGLE_PLATFORM_TOOLS_LINUX_URL).is_ok());
+        assert!(validate_official_url(GOOGLE_PLATFORM_TOOLS_URL).is_ok());
+        assert!(
+            validate_official_url(
+                "https://dl.google.com/android/repository/platform-tools-latest-darwin.zip"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_official_url(
+                "http://dl.google.com/android/repository/platform-tools-latest-linux.zip"
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_extraction_keeps_execute_bits_and_drops_setuid() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut bytes = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(Cursor::new(&mut bytes));
+            zip.start_file(
+                "platform-tools/adb",
+                zip::write::SimpleFileOptions::default().unix_permissions(0o4755),
+            )
+            .unwrap();
+            zip.write_all(b"#!/bin/sh\n").unwrap();
+            zip.start_file(
+                "platform-tools/NOTICE.txt",
+                zip::write::SimpleFileOptions::default().unix_permissions(0o644),
+            )
+            .unwrap();
+            zip.write_all(b"notice").unwrap();
+            zip.finish().unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        extract_safe_zip(&bytes, dir.path(), &CancellationToken::new()).unwrap();
+        let mode = |name: &str| {
+            fs::metadata(dir.path().join("platform-tools").join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        assert_eq!(mode("adb"), 0o755);
+        assert_eq!(mode("NOTICE.txt"), 0o644);
     }
 }
