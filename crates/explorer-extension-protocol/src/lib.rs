@@ -12,6 +12,9 @@
 
 use std::collections::VecDeque;
 
+#[cfg(target_os = "linux")]
+pub mod unix;
+
 pub const PROTOCOL_MAGIC: [u8; 8] = *b"RGXBRK01";
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const HEADER_BYTES: usize = 48;
