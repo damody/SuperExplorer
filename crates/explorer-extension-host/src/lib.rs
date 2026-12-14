@@ -8,12 +8,6 @@
         clippy::unimplemented
     )
 )]
-// TODO(L4): Windows-only lease/attestation helpers (job objects, reparse checks, SEH markers)
-// are still compiled on Linux but unused there; remove this allow once they are cfg-split.
-#![cfg_attr(
-    not(windows),
-    allow(dead_code, unused_imports, unused_mut, unused_variables)
-)]
 //! Process-resident extension-host composition seam.
 //!
 //! This crate validates sealed packages and the data-only v1 ABI contract,
@@ -23,7 +17,7 @@
 #[cfg(windows)]
 mod bundled_tool;
 #[cfg(not(windows))]
-#[path = "bundled_tool_stub.rs"]
+#[path = "bundled_tool_unix.rs"]
 mod bundled_tool;
 mod column_aggregate_router;
 mod column_authority_registry;

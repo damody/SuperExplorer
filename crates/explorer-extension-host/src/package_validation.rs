@@ -52,6 +52,7 @@ struct ReleaseTrustRootRecordV1 {
     publisher_id: String,
     ed25519_public_key_base64: String,
 }
+#[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const MAX_PAYLOAD_COUNT: usize = 128;
 const MAX_PAYLOAD_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -2320,13 +2321,16 @@ mod tests {
         fs,
         io::Read as _,
         path::PathBuf,
+        time::{Duration, Instant},
+    };
+    #[cfg(windows)]
+    use std::{
         process::{Command, Stdio},
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
         },
         thread,
-        time::{Duration, Instant},
     };
 
     use base64::{Engine as _, engine::general_purpose::STANDARD};
