@@ -147,7 +147,7 @@ pub(super) fn linux_menu_sections(
             None,
         ));
     }
-    let tail = vec![
+    let mut tail = vec![
         command(
             catalog.t("menu-copy-path"),
             ExplorerAction::CopySelectedPaths,
@@ -158,12 +158,19 @@ pub(super) fn linux_menu_sections(
             ExplorerAction::AddSelectedToBookmarks,
             Some(ExplorerIcon::Pin),
         ),
-        command(
-            catalog.t("menu-properties"),
-            ExplorerAction::ShowPropertiesSelected,
-            Some(ExplorerIcon::Details),
-        ),
     ];
+    if menu.close_lock_owners {
+        tail.push(command(
+            catalog.t("menu-close-lock-owners"),
+            ExplorerAction::CloseSelectedLockOwners,
+            None,
+        ));
+    }
+    tail.push(command(
+        catalog.t("menu-properties"),
+        ExplorerAction::ShowPropertiesSelected,
+        Some(ExplorerIcon::Details),
+    ));
     vec![open, edit, archive, tail]
 }
 
@@ -378,6 +385,7 @@ mod tests {
                 },
             ],
             open_with_expanded: true,
+            close_lock_owners: false,
             set_default: false,
             extractable: true,
             navigation_location: None,
@@ -412,6 +420,13 @@ mod tests {
                 "AddSelectedToBookmarks",
                 "ShowPropertiesSelected",
             ]
+        );
+        let mut locked = menu();
+        locked.close_lock_owners = true;
+        let names = actions(&linux_menu_sections(catalog, &locked));
+        assert_eq!(
+            names[names.len() - 2..],
+            ["CloseSelectedLockOwners", "ShowPropertiesSelected"]
         );
     }
 

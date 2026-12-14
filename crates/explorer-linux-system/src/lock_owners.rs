@@ -84,54 +84,58 @@ fn read_link(path: PathBuf) -> Option<PathBuf> {
     std::fs::read_link(path).ok()
 }
 
-/// Inspects one process against the targets. `None` when it holds nothing.
-pub fn inspect_process(
-    proc_root: &Path,
-    pid: u32,
-    targets: &[(PathBuf, bool)],
-) -> Option<ProcessFacts> {
-    let directory = proc_root.join(pid.to_string());
-    let matches = |path: &Path| {
-        targets
-            .iter()
-            .any(|(target, is_directory)| path_matches(path, target, *is_directory))
-    };
-    let mut holds = Vec::new();
+/// Paths one process references (cwd, chroot, exe, open fds, mapped files), read once.
+fn process_references(directory: &Path) -> Vec<(PathBuf, HoldKind)> {
+    let mut references = Vec::new();
     for (link, kind) in [
         ("cwd", HoldKind::WorkingDirectory),
         ("root", HoldKind::Root),
         ("exe", HoldKind::Executable),
     ] {
-        if read_link(directory.join(link)).is_some_and(|path| {
+        if let Some(path) = read_link(directory.join(link))
             // `/` as root is universal; only report chroots into the target.
-            !(kind == HoldKind::Root && path == Path::new("/")) && matches(&path)
-        }) {
-            holds.push(kind);
+            && !(kind == HoldKind::Root && path == Path::new("/"))
+        {
+            references.push((path, kind));
         }
     }
     if let Ok(entries) = std::fs::read_dir(directory.join("fd")) {
         for entry in entries.flatten() {
-            if read_link(entry.path()).is_some_and(|path| matches(&path)) {
-                holds.push(HoldKind::OpenFile);
-                break;
+            if let Some(path) = read_link(entry.path()) {
+                references.push((path, HoldKind::OpenFile));
             }
         }
     }
-    if let Ok(maps) = std::fs::read_to_string(directory.join("maps"))
-        && parse_maps_paths(&maps).any(|path| matches(Path::new(path)))
-    {
-        holds.push(HoldKind::MemoryMap);
+    if let Ok(maps) = std::fs::read_to_string(directory.join("maps")) {
+        references
+            .extend(parse_maps_paths(&maps).map(|path| (PathBuf::from(path), HoldKind::MemoryMap)));
     }
-    if holds.is_empty() {
-        return None;
-    }
+    references
+}
+
+/// Kinds of reference that hit `target`, sorted and without duplicates.
+fn holds_for(
+    references: &[(PathBuf, HoldKind)],
+    target: &Path,
+    is_directory: bool,
+) -> Vec<HoldKind> {
+    let mut holds: Vec<HoldKind> = references
+        .iter()
+        .filter(|(path, _)| path_matches(path, target, is_directory))
+        .map(|(_, kind)| *kind)
+        .collect();
+    holds.sort();
+    holds.dedup();
+    holds
+}
+
+fn process_facts(directory: &Path, pid: u32, holds: Vec<HoldKind>) -> Option<ProcessFacts> {
     let stat = std::fs::read_to_string(directory.join("stat")).ok()?;
     let (comm, tty, start_ticks) = parse_stat(&stat)?;
     let uid = std::fs::read_to_string(directory.join("status"))
         .ok()
         .and_then(|status| parse_status_uid(&status))?;
-    let name = display_name(&directory).unwrap_or(comm);
-    holds.sort();
+    let name = display_name(directory).unwrap_or(comm);
     Some(ProcessFacts {
         pid,
         start_ticks,
@@ -140,6 +144,26 @@ pub fn inspect_process(
         has_tty: tty != 0,
         holds,
     })
+}
+
+/// Inspects one process against the targets. `None` when it holds nothing.
+pub fn inspect_process(
+    proc_root: &Path,
+    pid: u32,
+    targets: &[(PathBuf, bool)],
+) -> Option<ProcessFacts> {
+    let directory = proc_root.join(pid.to_string());
+    let references = process_references(&directory);
+    let mut holds: Vec<HoldKind> = targets
+        .iter()
+        .flat_map(|(target, is_directory)| holds_for(&references, target, *is_directory))
+        .collect();
+    holds.sort();
+    holds.dedup();
+    if holds.is_empty() {
+        return None;
+    }
+    process_facts(&directory, pid, holds)
 }
 
 /// Executable basename from cmdline argv[0], falling back to comm.
@@ -246,6 +270,55 @@ pub fn discover_in(
             .then_with(|| left.display_name.cmp(&right.display_name))
             .then_with(|| left.identity.process_id.cmp(&right.identity.process_id))
     });
+    Some(owners)
+}
+
+/// Like [`discover`] for a batch, attributing owners to each resource: one `/proc` pass instead
+/// of one per resource. Returns `None` when the deadline elapsed or `cancelled` fired.
+pub fn discover_each(
+    resources: &[PathBuf],
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<Vec<LockOwner>>> {
+    discover_each_in(Path::new("/proc"), resources, deadline, cancelled)
+}
+
+pub fn discover_each_in(
+    proc_root: &Path,
+    resources: &[PathBuf],
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<Vec<LockOwner>>> {
+    let targets: Vec<(PathBuf, bool)> = resources
+        .iter()
+        .map(|path| {
+            let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            let is_directory = canonical.is_dir();
+            (canonical, is_directory)
+        })
+        .collect();
+    let (explorer_pid, user_id) = (std::process::id(), crate::permissions::current_uid());
+    let mut owners = vec![Vec::new(); targets.len()];
+    for pid in list_pids(proc_root) {
+        if cancelled() || Instant::now() >= deadline {
+            return None;
+        }
+        let directory = proc_root.join(pid.to_string());
+        let references = process_references(&directory);
+        let mut facts = None;
+        for (index, (target, is_directory)) in targets.iter().enumerate() {
+            let holds = holds_for(&references, target, *is_directory);
+            if holds.is_empty() {
+                continue;
+            }
+            if facts.is_none() {
+                facts = process_facts(&directory, pid, holds);
+            }
+            if let Some(facts) = &facts {
+                owners[index].push(to_lock_owner(facts, explorer_pid, user_id));
+            }
+        }
+    }
     Some(owners)
 }
 
@@ -444,6 +517,14 @@ mod tests {
             .clone();
         assert!(owner.can_close());
         assert_eq!(owner.display_name, "tail");
+        let each = discover_each(
+            &[file.clone(), temp.path().join("absent")],
+            deadline,
+            &|| false,
+        )
+        .unwrap();
+        assert!(each[0].iter().any(|owner| owner.identity.process_id == pid));
+        assert!(each[1].is_empty());
         // Directory resources match descendants too.
         let by_directory = discover(&[temp.path().to_owned()], deadline, &|| false).unwrap();
         assert!(

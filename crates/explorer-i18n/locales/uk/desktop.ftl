@@ -386,5 +386,6 @@ file-row-deleting = Видалення
 menu-open-with = Open with
 menu-open-with-set-default = Always use the selected app
 menu-open-in-terminal = Open in Terminal
+menu-close-lock-owners = Close all locking processes
 menu-extract-here = Extract here
 menu-open-with-none = No applications found

@@ -242,5 +242,6 @@ file-row-deleting = 刪除中
 menu-open-with = 開啟方式
 menu-open-with-set-default = 一律使用選取的應用程式
 menu-open-in-terminal = 在終端機中開啟
+menu-close-lock-owners = 關閉所有鎖定的程序
 menu-extract-here = 解壓縮到這裡
 menu-open-with-none = 找不到可用的應用程式

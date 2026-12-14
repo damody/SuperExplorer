@@ -540,6 +540,7 @@ fn remote_context_menu_command_dismisses(action: &ExplorerAction) -> bool {
             | ExplorerAction::ShowPropertiesSelected
             | ExplorerAction::CompressSelectedToZip
             | ExplorerAction::ExtractSelectedHere
+            | ExplorerAction::CloseSelectedLockOwners
             | ExplorerAction::OpenNavigationInNewTab { .. }
     )
 }
@@ -1632,6 +1633,9 @@ pub struct ExplorerRoot {
         explorer_model::LocationDescriptor,
     )>,
     last_window_title: Option<String>,
+    /// Activation seen by the previous render; blur work (menus, address edit, rename) runs on the
+    /// active→inactive edge.
+    window_was_active: bool,
     navigation_history_release_deadline: Option<Instant>,
     safe_mode_offers: Vec<SafeModeOfferV1>,
     safe_mode_details_expanded: bool,
@@ -2502,6 +2506,7 @@ impl ExplorerRoot {
             remote_runtime: None,
             pending_remote_selection: None,
             last_window_title: None,
+            window_was_active: false,
             navigation_history_release_deadline: None,
             safe_mode_offers: Vec::new(),
             safe_mode_details_expanded: false,
@@ -5065,6 +5070,7 @@ impl ExplorerRoot {
             remote_runtime: None,
             pending_remote_selection: None,
             last_window_title: None,
+            window_was_active: false,
             navigation_history_release_deadline: None,
             safe_mode_offers: Vec::new(),
             safe_mode_details_expanded: false,
@@ -5197,6 +5203,7 @@ impl ExplorerRoot {
             remote_runtime: None,
             pending_remote_selection: None,
             last_window_title: None,
+            window_was_active: false,
             navigation_history_release_deadline: None,
             safe_mode_offers: Vec::new(),
             safe_mode_details_expanded: false,
@@ -11844,7 +11851,11 @@ impl Render for ExplorerRoot {
             window.set_window_title(&window_title);
             self.last_window_title = Some(window_title);
         }
-        if !window.is_window_active() && self.state.rename_editor().is_some() {
+        // Blur work runs on deactivation, not on every inactive frame: a compositor that never
+        // activates the window (headless sessions) would otherwise undo it in the frame it starts.
+        let window_deactivated = self.window_was_active && !window.is_window_active();
+        self.window_was_active = window.is_window_active();
+        if window_deactivated && self.state.rename_editor().is_some() {
             match self
                 .state
                 .commit_inline_rename(explorer_model::RenameCommitTrigger::Blur)
@@ -11857,7 +11868,7 @@ impl Render for ExplorerRoot {
                 Err(_) => {}
             }
         }
-        if !window.is_window_active()
+        if window_deactivated
             && (matches!(
                 self.state.tabs().active_tab().view.address.mode,
                 explorer_model::AddressBarMode::EnumeratingMenu { .. }
@@ -11865,7 +11876,7 @@ impl Render for ExplorerRoot {
         {
             self.state.close_address_menu();
         }
-        if !window.is_window_active()
+        if window_deactivated
             && matches!(
                 self.state.tabs().active_tab().view.address.mode,
                 explorer_model::AddressBarMode::Editing
@@ -11874,7 +11885,7 @@ impl Render for ExplorerRoot {
         {
             self.state.cancel_address_edit();
         }
-        if !window.is_window_active() {
+        if window_deactivated {
             self.state.close_navigation_history_menu();
             self.state.close_sort_menu();
             self.state.close_view_menu();
@@ -18773,7 +18784,10 @@ mod tests {
             .split("impl Render for ExplorerRoot")
             .nth(1)
             .expect("root render exists");
-        assert!(render.contains("if !window.is_window_active()"));
+        assert!(render.contains(
+            "let window_deactivated = self.window_was_active && !window.is_window_active();"
+        ));
+        assert!(render.contains("if window_deactivated {"));
         assert!(render.contains("self.state.dismiss_bookmark_browse_menus();"));
         assert!(render.contains("this.state.bookmark_folder_menu().is_some()"));
         assert!(render.contains("event.keystroke.key == \"escape\""));

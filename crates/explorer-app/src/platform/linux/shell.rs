@@ -350,32 +350,54 @@ pub enum CurrentDirectoryOwnerBatchTerminal {
     Unavailable(ExplorerError),
 }
 
-/// Processes holding each directory (cwd, open files, or maps inside it).
+/// One `/proc` pass answers a whole lock-owner column batch. The per-file query the column makes
+/// right after reads these owners instead of scanning `/proc` again for every file.
+static RECENT_OWNER_SCAN: std::sync::Mutex<
+    Option<(Instant, std::collections::HashMap<PathBuf, Vec<LockOwner>>)>,
+> = std::sync::Mutex::new(None);
+const RECENT_OWNER_SCAN_TTL: Duration = Duration::from_secs(2);
+
+fn recent_owners(path: &Path) -> Option<Vec<LockOwner>> {
+    let scan = RECENT_OWNER_SCAN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (scanned_at, owners) = scan.as_ref()?;
+    (scanned_at.elapsed() <= RECENT_OWNER_SCAN_TTL)
+        .then(|| owners.get(path).cloned())
+        .flatten()
+}
+
+/// Processes holding each resource (cwd, open files, or maps inside it), in one `/proc` pass.
 pub fn discover_current_directory_owners_read_only(
     resources: &[PathBuf],
     is_cancelled: &(dyn Fn() -> bool + Sync),
     deadline: Option<Instant>,
 ) -> CurrentDirectoryOwnerBatchTerminal {
     let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(10));
-    let mut matches = Vec::new();
-    for (resource_index, resource) in resources.iter().enumerate() {
-        match explorer_linux_system::lock_owners::discover(
-            std::slice::from_ref(resource),
-            deadline,
-            &|| is_cancelled(),
-        ) {
-            Some(owners) => {
-                if !owners.is_empty() {
-                    matches.push(CurrentDirectoryOwnerMatch {
-                        resource_index,
-                        owners,
-                    });
-                }
-            }
-            None if is_cancelled() => return CurrentDirectoryOwnerBatchTerminal::Cancelled,
-            None => return CurrentDirectoryOwnerBatchTerminal::DeadlineElapsed,
-        }
-    }
+    let Some(per_resource) =
+        explorer_linux_system::lock_owners::discover_each(resources, deadline, &|| is_cancelled())
+    else {
+        return if is_cancelled() {
+            CurrentDirectoryOwnerBatchTerminal::Cancelled
+        } else {
+            CurrentDirectoryOwnerBatchTerminal::DeadlineElapsed
+        };
+    };
+    *RECENT_OWNER_SCAN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+        Instant::now(),
+        resources.iter().cloned().zip(per_resource.iter().cloned()).collect(),
+    ));
+    let matches = per_resource
+        .into_iter()
+        .enumerate()
+        .filter(|(_, owners)| !owners.is_empty())
+        .map(|(resource_index, owners)| CurrentDirectoryOwnerMatch {
+            resource_index,
+            owners,
+        })
+        .collect();
     CurrentDirectoryOwnerBatchTerminal::Complete(matches)
 }
 
@@ -392,6 +414,18 @@ pub fn discover_lock_owners_read_only(
         .collect();
     if paths.is_empty() {
         return LockOwnerDiscoveryTerminal::Empty;
+    }
+    let recent: Option<Vec<LockOwner>> = paths
+        .iter()
+        .map(|path| recent_owners(path))
+        .collect::<Option<Vec<_>>>()
+        .map(|owners| owners.into_iter().flatten().collect());
+    if let Some(owners) = recent {
+        return if owners.is_empty() {
+            LockOwnerDiscoveryTerminal::Empty
+        } else {
+            LockOwnerDiscoveryTerminal::Ready(owners)
+        };
     }
     match explorer_linux_system::lock_owners::discover(
         &paths,

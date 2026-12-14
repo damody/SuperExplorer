@@ -35,6 +35,8 @@ pub(crate) struct LinuxContextMenuState {
     pub(crate) open_with_expanded: bool,
     pub(crate) set_default: bool,
     pub(crate) extractable: bool,
+    /// The lock-owner column reports a process holding one of the items (same rule as Windows).
+    pub(crate) close_lock_owners: bool,
     /// Set for navigation-pane menus: commands act on this folder, not the file selection.
     pub(crate) navigation_location: Option<explorer_model::LocationDescriptor>,
 }
@@ -119,6 +121,9 @@ impl AppViewState {
             return false;
         }
         let background = items.is_empty();
+        let close_lock_owners = items
+            .iter()
+            .any(|item| self.context_lock_owner_items.contains(&item.id));
         let item_is_container = paths.len() == 1 && paths[0].is_dir();
         let terminal_directory = if background {
             Some(parent_path.to_path_buf())
@@ -141,6 +146,7 @@ impl AppViewState {
             item_row_index,
             item_is_container,
             extractable: LinuxContextMenuState::archives_only(&paths),
+            close_lock_owners,
             paths,
             terminal_directory,
             open_with,
@@ -173,6 +179,7 @@ impl AppViewState {
             open_with_expanded: false,
             set_default: false,
             extractable: false,
+            close_lock_owners: false,
             navigation_location: Some(location),
         });
     }

@@ -387,5 +387,6 @@ file-row-deleting = 删除中
 menu-open-with = 打开方式
 menu-open-with-set-default = 始终使用所选应用
 menu-open-in-terminal = 在终端中打开
+menu-close-lock-owners = 关闭所有锁定的进程
 menu-extract-here = 解压到此处
 menu-open-with-none = 找不到可用的应用

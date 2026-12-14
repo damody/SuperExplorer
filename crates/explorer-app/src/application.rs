@@ -5221,128 +5221,132 @@ impl ApplicationLifecycle {
                                 metadata_runtime.metadata(location, cancellation)
                             }),
                         );
-                        let details_popup_owner = owner_window;
-                        root.attach_details_column_menu_popup_observer(Rc::new(
-                            move |request, actions, cx| {
-                                let entries = request
-                                    .entries
-                                    .into_iter()
-                                    .map(|entry| match entry {
-                                        explorer_ui::DetailsColumnMenuPopupEntry::Item {
-                                            label,
-                                            checked,
-                                            enabled,
-                                            activation,
-                                        } => crate::shell::OwnedPopupMenuEntry::Item(
-                                            crate::shell::OwnedPopupMenuItem {
+                        // Linux keeps the in-window GPUI column menu; the native popup is Win32-only.
+                        #[cfg(windows)]
+                        {
+                            let details_popup_owner = owner_window;
+                            root.attach_details_column_menu_popup_observer(Rc::new(
+                                move |request, actions, cx| {
+                                    let entries = request
+                                        .entries
+                                        .into_iter()
+                                        .map(|entry| match entry {
+                                            explorer_ui::DetailsColumnMenuPopupEntry::Item {
                                                 label,
                                                 checked,
                                                 enabled,
-                                                activation: match activation {
-                                                    explorer_ui::DetailsColumnPopupActivation::Terminal => {
-                                                        crate::shell::OwnedPopupActivation::Terminal
-                                                    }
-                                                    explorer_ui::DetailsColumnPopupActivation::PersistentToggle => {
-                                                        crate::shell::OwnedPopupActivation::PersistentToggle
-                                                    }
+                                                activation,
+                                            } => crate::shell::OwnedPopupMenuEntry::Item(
+                                                crate::shell::OwnedPopupMenuItem {
+                                                    label,
+                                                    checked,
+                                                    enabled,
+                                                    activation: match activation {
+                                                        explorer_ui::DetailsColumnPopupActivation::Terminal => {
+                                                            crate::shell::OwnedPopupActivation::Terminal
+                                                        }
+                                                        explorer_ui::DetailsColumnPopupActivation::PersistentToggle => {
+                                                            crate::shell::OwnedPopupActivation::PersistentToggle
+                                                        }
+                                                    },
                                                 },
-                                            },
-                                        ),
-                                        explorer_ui::DetailsColumnMenuPopupEntry::Separator => {
-                                            crate::shell::OwnedPopupMenuEntry::Separator
-                                        }
-                                    })
-                                    .collect::<Vec<_>>();
-                                let owner = details_popup_owner;
-                                let session_id = request.session_id;
-                                let (publisher, event_rx) =
-                                    crate::shell::persistent_popup_session(session_id);
-                                cx.spawn(async move |_this, cx| {
-                                    let (done_tx, done_rx) = mpsc::sync_channel(1);
-                                    cx.background_executor()
-                                        .spawn(async move {
-                                            let selected = crate::shell::show_owned_popup_menu_with_persistence(
-                                                request.owner_window,
-                                                request.screen_x,
-                                                request.screen_y,
-                                                &entries,
-                                                request.dark,
-                                                request.immersive,
-                                                Some(&publisher),
-                                            );
-                                            let _ = done_tx.send(selected);
+                                            ),
+                                            explorer_ui::DetailsColumnMenuPopupEntry::Separator => {
+                                                crate::shell::OwnedPopupMenuEntry::Separator
+                                            }
                                         })
-                                        .detach();
-                                    loop {
-                                        while let Ok(event) = event_rx.try_recv() {
-                                            let _ = owner.update(cx, |root, window, cx| {
-                                                root.apply_details_column_popup_event(
-                                                    event.session_id,
-                                                    event.command_index,
-                                                    event.checked,
-                                                    &actions,
-                                                    window,
-                                                    cx,
+                                        .collect::<Vec<_>>();
+                                    let owner = details_popup_owner;
+                                    let session_id = request.session_id;
+                                    let (publisher, event_rx) =
+                                        crate::shell::persistent_popup_session(session_id);
+                                    cx.spawn(async move |_this, cx| {
+                                        let (done_tx, done_rx) = mpsc::sync_channel(1);
+                                        cx.background_executor()
+                                            .spawn(async move {
+                                                let selected = crate::shell::show_owned_popup_menu_with_persistence(
+                                                    request.owner_window,
+                                                    request.screen_x,
+                                                    request.screen_y,
+                                                    &entries,
+                                                    request.dark,
+                                                    request.immersive,
+                                                    Some(&publisher),
                                                 );
-                                            });
-                                        }
-                                        match done_rx.try_recv() {
-                                            Ok(selected) => {
-                                                while let Ok(event) = event_rx.try_recv() {
-                                                    let _ = owner.update(cx, |root, window, cx| {
-                                                        root.apply_details_column_popup_event(
-                                                            event.session_id,
-                                                            event.command_index,
-                                                            event.checked,
-                                                            &actions,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }
-                                                match selected {
-                                                    Ok(Some(index)) => {
-                                                        if let Some(action) = actions.get(index).cloned()
-                                                            && !matches!(
-                                                                action,
-                                                                explorer_ui::actions::ExplorerAction::ToggleDetailsColumn(_)
-                                                            )
-                                                        {
-                                                            let _ = owner.update(cx, |root, window, cx| {
-                                                                root.dispatch_details_column_popup_action(
-                                                                    action, window, cx,
-                                                                );
-                                                            });
+                                                let _ = done_tx.send(selected);
+                                            })
+                                            .detach();
+                                        loop {
+                                            while let Ok(event) = event_rx.try_recv() {
+                                                let _ = owner.update(cx, |root, window, cx| {
+                                                    root.apply_details_column_popup_event(
+                                                        event.session_id,
+                                                        event.command_index,
+                                                        event.checked,
+                                                        &actions,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                            match done_rx.try_recv() {
+                                                Ok(selected) => {
+                                                    while let Ok(event) = event_rx.try_recv() {
+                                                        let _ = owner.update(cx, |root, window, cx| {
+                                                            root.apply_details_column_popup_event(
+                                                                event.session_id,
+                                                                event.command_index,
+                                                                event.checked,
+                                                                &actions,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                    match selected {
+                                                        Ok(Some(index)) => {
+                                                            if let Some(action) = actions.get(index).cloned()
+                                                                && !matches!(
+                                                                    action,
+                                                                    explorer_ui::actions::ExplorerAction::ToggleDetailsColumn(_)
+                                                                )
+                                                            {
+                                                                let _ = owner.update(cx, |root, window, cx| {
+                                                                    root.dispatch_details_column_popup_action(
+                                                                        action, window, cx,
+                                                                    );
+                                                                });
+                                                            }
+                                                        }
+                                                        Ok(None) => {}
+                                                        Err(error) => {
+                                                            tracing::warn!(%error, "Details column popup failed");
                                                         }
                                                     }
-                                                    Ok(None) => {}
-                                                    Err(error) => {
-                                                        tracing::warn!(%error, "Details column popup failed");
-                                                    }
+                                                    let _ = owner.update(cx, |root, _, _| {
+                                                        root.finish_details_column_popup_session(session_id);
+                                                    });
+                                                    break;
                                                 }
-                                                let _ = owner.update(cx, |root, _, _| {
-                                                    root.finish_details_column_popup_session(session_id);
-                                                });
-                                                break;
-                                            }
-                                            Err(mpsc::TryRecvError::Empty) => {
-                                                cx.background_executor()
-                                                    .timer(Duration::from_millis(4))
-                                                    .await;
-                                            }
-                                            Err(mpsc::TryRecvError::Disconnected) => {
-                                                let _ = owner.update(cx, |root, _, _| {
-                                                    root.finish_details_column_popup_session(session_id);
-                                                });
-                                                break;
+                                                Err(mpsc::TryRecvError::Empty) => {
+                                                    cx.background_executor()
+                                                        .timer(Duration::from_millis(4))
+                                                        .await;
+                                                }
+                                                Err(mpsc::TryRecvError::Disconnected) => {
+                                                    let _ = owner.update(cx, |root, _, _| {
+                                                        root.finish_details_column_popup_session(session_id);
+                                                    });
+                                                    break;
+                                                }
                                             }
                                         }
-                                    }
-                                })
-                                .detach();
-                                true
-                            },
-                        ));
+                                    })
+                                    .detach();
+                                    true
+                                },
+                            ));
+                        }
                         root.attach_remote_symlink_window_observer(Rc::new(
                             move |update, cx| match update {
                                 explorer_ui::remote_symlink_window::RemoteSymlinkWindowUpdateV1::Open(snapshot) => {
@@ -6467,9 +6471,16 @@ fn fixture_tokens(fixture: Option<&VisualFixtureConfig>) -> UiTokens {
     }
 }
 
+/// The broker isolates in-process Shell extensions, which only exist on Windows. Elsewhere a
+/// missing broker is not a degraded state, so the preview pane must not report it.
+const BROKER_HOSTS_SHELL_EXTENSIONS: bool = cfg!(windows);
+
 fn broker_ui_health(
     client: &explorer_extension_broker::BrokerClient,
 ) -> explorer_ui::state::BrokerUiHealth {
+    if !BROKER_HOSTS_SHELL_EXTENSIONS {
+        return explorer_ui::state::BrokerUiHealth::Healthy;
+    }
     match client.verify() {
         Ok(()) => explorer_ui::state::BrokerUiHealth::Healthy,
         Err(explorer_extension_broker::BrokerClientError::Unavailable) => {
@@ -6492,7 +6503,7 @@ fn broker_ui_health(
 fn configured_broker_ui_health(
     client: &explorer_extension_broker::BrokerClient,
 ) -> explorer_ui::state::BrokerUiHealth {
-    if client.is_available() {
+    if !BROKER_HOSTS_SHELL_EXTENSIONS || client.is_available() {
         explorer_ui::state::BrokerUiHealth::Healthy
     } else {
         explorer_ui::state::BrokerUiHealth::Unavailable

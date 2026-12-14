@@ -386,5 +386,6 @@ file-row-deleting = 削除中
 menu-open-with = プログラムから開く
 menu-open-with-set-default = 選択したアプリを常に使う
 menu-open-in-terminal = 端末で開く
+menu-close-lock-owners = ロックしているプロセスをすべて閉じる
 menu-extract-here = ここに展開
 menu-open-with-none = 使用できるアプリがありません
