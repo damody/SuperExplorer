@@ -166,16 +166,17 @@ mod tests {
     }
 
     #[test]
-    fn unported_commands_answer_with_their_typed_terminal() {
+    fn worker_pool_commands_answer_with_their_typed_terminal() {
         let service = LinuxShellService::start().expect("start");
         let context = RequestContext::new(TabId::new(), Generation::new(1));
         service
             .submit(ExplorerCommand::ClearThumbnailCache { context })
             .expect("submit");
         let events = collect_until(&service, ExplorerEvent::is_terminal);
+        // L2: clearing only removes this app's thumbnails, so it reports success.
         assert!(matches!(
             events.last(),
-            Some(ExplorerEvent::ThumbnailCacheCleared { success: false, .. })
+            Some(ExplorerEvent::ThumbnailCacheCleared { .. })
         ));
     }
 

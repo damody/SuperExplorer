@@ -508,6 +508,8 @@ pub const M1_SEARCH_INPUT_MODE: PlaceholderInputMode = PlaceholderInputMode::Edi
 
 pub type ActionCallback = Rc<dyn Fn(&ExplorerAction, &mut Window, &mut App)>;
 
+mod linux_menu;
+
 /// Cheap render-only state handles. Reducer ownership remains in `ExplorerRoot`; component clones
 /// share one immutable frame snapshot and therefore cannot copy a directory or selection set.
 pub type WindowChromeViewModel = Arc<AppViewState>;
@@ -1312,6 +1314,7 @@ impl RenderOnce for ExplorerWindow {
                             &self.state,
                             self.preview_texture,
                             self.preview_thumbnail_failed,
+                            side_pane_text_preview(self.column_preview_content.as_ref()),
                             self.on_action.clone(),
                         ))
                     }),
@@ -1408,6 +1411,16 @@ impl RenderOnce for ExplorerWindow {
                     f32::from(window.bounds().size.width),
                     f32::from(window.bounds().size.height),
                     self.on_action.clone(),
+                ))
+            })
+            .when_some(self.state.linux_context_menu().cloned(), |element, menu| {
+                element.child(linux_menu::linux_context_menu(
+                    &self.tokens,
+                    self.state.catalog(),
+                    &menu,
+                    f32::from(window.bounds().size.width),
+                    f32::from(window.bounds().size.height),
+                    self.on_action.as_ref(),
                 ))
             })
             .when_some(about_dialog_info, |element, info| {
@@ -8264,11 +8277,22 @@ fn details_side_pane(tokens: UiTokens, state: &AppViewState) -> impl IntoElement
         .child(size)
 }
 
+/// Built-in text preview shown in the side pane where no Shell preview handler exists (Linux).
+fn side_pane_text_preview(
+    content: Option<&crate::preview_content::PreviewContent>,
+) -> Option<String> {
+    match content {
+        Some(crate::preview_content::PreviewContent::Text { text, .. }) => Some(text.clone()),
+        _ => None,
+    }
+}
+
 fn preview_side_pane(
     tokens: UiTokens,
     state: &AppViewState,
     preview_texture: Option<Arc<RenderImage>>,
     preview_failed: bool,
+    preview_text: Option<String>,
     on_action: Option<ActionCallback>,
 ) -> impl IntoElement {
     let colors = tokens.theme.colors;
@@ -8287,11 +8311,13 @@ fn preview_side_pane(
     let message = match (selected_count, selected.is_some(), preview_failed) {
         (0, _, _) => catalog.t("status-preview-select-one"),
         (1, true, true) => catalog.t("status-preview-failed"),
-        (1, true, false) if preview_texture.is_none() => catalog.t("status-preview-loading"),
+        (1, true, false) if preview_texture.is_none() && preview_text.is_none() => {
+            catalog.t("status-preview-loading")
+        }
         (1, false, _) => catalog.t("status-preview-item-failed"),
         (_, _, _) => catalog.t("status-preview-select-single"),
     };
-    let has_texture = preview_texture.is_some();
+    let has_texture = preview_texture.is_some() || preview_text.is_some();
     let broker_message = state.broker_health().message();
     let selected_kind = selected
         .map(|entry| crate::formatting::localized_entry_type(entry, catalog))
@@ -8327,6 +8353,20 @@ fn preview_side_pane(
                     .min_h(px(crate::layout::feature::PREVIEW_IMAGE_MIN_HEIGHT.value()))
                     .overflow_hidden()
                     .child(img(texture).size_full().object_fit(ObjectFit::Contain)),
+            )
+        })
+        .when_some(preview_text, |pane, text| {
+            pane.child(
+                div()
+                    .id("preview-plain-text")
+                    .role(Role::Document)
+                    .w_full()
+                    .flex_1()
+                    .overflow_hidden()
+                    .text_size(px(13.0))
+                    .line_height(px(18.0))
+                    .text_color(colors.text_primary.to_gpui())
+                    .child(text),
             )
         })
         .when_some(selected, |pane, entry| {

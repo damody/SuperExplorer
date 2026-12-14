@@ -456,6 +456,13 @@ fn samples(fx: &Fixture) -> Vec<ExplorerAction> {
             row_index: fx.folder_row,
         },
         A::ShowRemoteBackgroundProperties,
+        A::ToggleLinuxOpenWithMenu,
+        A::ToggleLinuxOpenWithSetDefault,
+        A::OpenSelectedWith {
+            desktop_id: "org.example.Viewer.desktop".to_owned(),
+        },
+        A::OpenTerminalHere,
+        A::ExtractSelectedHere,
         A::ToggleNewMenu,
         A::MoveNewMenuFocus { direction: 1 },
         A::CreateNewItem { index: 0 },
@@ -1020,6 +1027,11 @@ fn setup_for(action: &ExplorerAction) -> Setup {
         | A::CreateRemoteSymlink
         | A::CreateRemoteSymlinkToFolder { .. }
         | A::ShowRemoteBackgroundProperties
+        | A::ToggleLinuxOpenWithMenu
+        | A::ToggleLinuxOpenWithSetDefault
+        | A::OpenSelectedWith { .. }
+        | A::OpenTerminalHere
+        | A::ExtractSelectedHere
         | A::ToggleNewMenu
         | A::RecycleDeleteSelected
         | A::CreateShortcutSelected

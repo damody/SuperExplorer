@@ -381,3 +381,10 @@ desktop-repair-timeout-message = SuperExplorer non ha risposto entro cinque seco
 
 menu-open-file-location = Open file location
 file-row-deleting = Eliminazione in corso
+
+# Linux GPUI context menu (L2)
+menu-open-with = Open with
+menu-open-with-set-default = Always use the selected app
+menu-open-in-terminal = Open in Terminal
+menu-extract-here = Extract here
+menu-open-with-none = No applications found

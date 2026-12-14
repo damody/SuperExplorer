@@ -40,6 +40,7 @@ mod file_ops;
 mod fs_enum;
 mod icons;
 mod lock_owners;
+mod media_workers;
 mod mounts;
 mod namespace;
 mod open_with;
@@ -53,5 +54,9 @@ mod watch;
 
 pub use errors::UNSUPPORTED_ON_LINUX_OPERATION_PREFIX;
 pub use fs_enum::{filesystem_item_id, local_file_entry};
-pub use open_with::{open_default, open_default_detached};
+pub use open_with::{
+    OpenWithApp, open_default, open_default_detached, open_terminal, open_with,
+    open_with_candidates, set_default_app,
+};
 pub use service::LinuxShellService;
+pub use thumbnails::load_thumbnail_blocking;

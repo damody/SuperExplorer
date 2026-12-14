@@ -496,6 +496,29 @@ fn action_for_host_context_command(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn open_paths_with(
+    desktop_id: &str,
+    paths: &[std::path::PathBuf],
+    set_default: bool,
+) -> Result<(), String> {
+    let first = paths.first().ok_or_else(|| "no local items".to_owned())?;
+    if set_default {
+        explorer_freedesktop::shell::set_default_app(first, desktop_id)
+            .map_err(|error| error.technical_detail)?;
+    }
+    explorer_freedesktop::shell::open_with(desktop_id, paths).map_err(|error| error.technical_detail)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_paths_with(
+    _desktop_id: &str,
+    _paths: &[std::path::PathBuf],
+    _set_default: bool,
+) -> Result<(), String> {
+    Err("Open with is provided by the Windows Shell menu".to_owned())
+}
+
 fn remote_context_menu_command_dismisses(action: &ExplorerAction) -> bool {
     matches!(
         action,
@@ -515,6 +538,9 @@ fn remote_context_menu_command_dismisses(action: &ExplorerAction) -> bool {
             | ExplorerAction::CopySelectedPaths
             | ExplorerAction::AddSelectedToBookmarks
             | ExplorerAction::ShowPropertiesSelected
+            | ExplorerAction::CompressSelectedToZip
+            | ExplorerAction::ExtractSelectedHere
+            | ExplorerAction::OpenNavigationInNewTab { .. }
     )
 }
 
@@ -2371,7 +2397,7 @@ impl ExplorerRoot {
 
     fn restore_menu_input_if_closed(&mut self) {
         if !self.state.context_menu_pending()
-            && self.state.remote_context_menu().is_none()
+            && !self.state.app_context_menu_open()
             && self.state.navigation_fallback_context_menu().is_none()
         {
             self.menu_input_guard.take();
@@ -2506,6 +2532,11 @@ impl ExplorerRoot {
     /// during composition; workers cannot reach this UI-owned object.
     pub fn attach_extension_ui_pump(&mut self, pump: Box<dyn ExtensionUiPumpPortV1>) {
         self.extension_ui_pump = Some(pump);
+    }
+
+    /// Draws local file context menus in-window instead of asking the platform Shell (Linux).
+    pub fn enable_in_window_local_context_menus(&mut self) {
+        self.state.set_in_window_local_context_menus(true);
     }
 
     pub fn attach_command_prompt_launcher(&mut self, launcher: CommandPromptLauncher) {
@@ -7003,9 +7034,16 @@ impl ExplorerRoot {
         let tab = self.state.tabs().active_tab();
         let epoch = format!("{:?}:{:?}", tab.id, tab.generation);
         let entry = entry.filter(|entry| {
-            self.state.effective_view_mode() == explorer_model::ViewMode::Columns
+            let column_preview = self.state.effective_view_mode()
+                == explorer_model::ViewMode::Columns
                 && self.state.column_preview_open()
-                && self.state.preview_target_matches(&entry.id)
+                && self.state.preview_target_matches(&entry.id);
+            // Without Shell preview handlers (Linux) the side pane uses the same built-in text
+            // reader as the column preview.
+            let side_text_preview = self.state.in_window_local_context_menus()
+                && self.state.view_settings().preview_pane
+                && preview_content::plain_text(&entry.location);
+            column_preview || side_text_preview
         });
         self.preview_content.synchronize(entry, &epoch);
     }
@@ -7092,7 +7130,8 @@ impl ExplorerRoot {
                 explorer_model::PreviewEligibility::Unsupported
             }
             Some(entry)
-                if self.state.effective_view_mode() == explorer_model::ViewMode::Columns
+                if (self.state.effective_view_mode() == explorer_model::ViewMode::Columns
+                    || self.state.in_window_local_context_menus())
                     && preview_content::plain_text(&entry.location) =>
             {
                 explorer_model::PreviewEligibility::Unsupported
@@ -8212,6 +8251,9 @@ impl ExplorerRoot {
             self.state.close_remote_context_menu();
             cx.notify();
         }
+        if self.handle_linux_context_menu_action(&action, cx) {
+            return;
+        }
         if action == ExplorerAction::CloseNavigationFallbackContextMenu {
             self.state.close_navigation_fallback_context_menu();
             self.restore_menu_input_if_closed();
@@ -8242,9 +8284,7 @@ impl ExplorerRoot {
             self.present_bookmark_delete_window(id, cx);
             return;
         }
-        if self.state.remote_context_menu().is_some()
-            && remote_context_menu_command_dismisses(&action)
-        {
+        if self.state.app_context_menu_open() && remote_context_menu_command_dismisses(&action) {
             self.state.close_remote_context_menu();
             cx.notify();
         }
@@ -10365,6 +10405,9 @@ impl ExplorerRoot {
                 if self.state.open_remote_properties() {
                     let _ = self.present_remote_properties_window(cx);
                 }
+            } else if self.state.open_local_unix_properties() {
+                // No Shell property sheet (Linux): the Unix permission dialog shared with SFTP/ADB.
+                let _ = self.present_remote_properties_window(cx);
             } else {
                 let (owner_window, _, _) =
                     chrome::context_menu_coordinates(gpui::point(px(0.0), px(0.0)), window);
@@ -10383,6 +10426,7 @@ impl ExplorerRoot {
             action,
             ExplorerAction::UndoCurrentFolder
                 | ExplorerAction::CompressSelectedToZip
+                | ExplorerAction::ExtractSelectedHere
                 | ExplorerAction::RestoreSelected
                 | ExplorerAction::EmptyRecycleBin
         ) {
@@ -10392,6 +10436,9 @@ impl ExplorerRoot {
                 ExplorerAction::UndoCurrentFolder => self.state.begin_undo_request(owner_window),
                 ExplorerAction::CompressSelectedToZip => {
                     self.state.begin_compress_to_zip_request(owner_window)
+                }
+                ExplorerAction::ExtractSelectedHere => {
+                    self.state.begin_extract_here_request(owner_window)
                 }
                 ExplorerAction::RestoreSelected => self.state.begin_restore_request(owner_window),
                 ExplorerAction::EmptyRecycleBin => {
@@ -11172,6 +11219,62 @@ impl ExplorerRoot {
             }
             _ => {}
         }
+    }
+
+    /// Linux GPUI context-menu commands that need the captured menu target. Returns `true` when
+    /// the action was fully handled here.
+    fn handle_linux_context_menu_action(
+        &mut self,
+        action: &ExplorerAction,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match action {
+            ExplorerAction::ToggleLinuxOpenWithMenu => {
+                let _ = self.state.toggle_linux_open_with();
+            }
+            ExplorerAction::ToggleLinuxOpenWithSetDefault => {
+                let _ = self.state.toggle_linux_open_with_set_default();
+            }
+            ExplorerAction::OpenSelectedWith { desktop_id } => {
+                let paths = self.state.linux_open_with_paths();
+                let set_default = self
+                    .state
+                    .linux_context_menu()
+                    .is_some_and(|menu| menu.set_default);
+                self.state.close_remote_context_menu();
+                let result = open_paths_with(desktop_id, &paths, set_default);
+                interaction_log::record_ui_interaction(
+                    "open_with",
+                    &format!(
+                        "app={desktop_id} items={} set_default={set_default} result={}",
+                        paths.len(),
+                        if result.is_ok() { "launched" } else { "failed" }
+                    ),
+                );
+                if let Err(error) = result {
+                    tracing::warn!(%error, desktop_id, "open with failed");
+                }
+            }
+            ExplorerAction::OpenTerminalHere => {
+                let directory = self
+                    .state
+                    .linux_context_menu()
+                    .and_then(|menu| menu.terminal_directory.clone());
+                self.state.close_remote_context_menu();
+                let result = self
+                    .command_prompt_launcher
+                    .as_ref()
+                    .ok_or_else(|| "terminal launcher is unavailable".to_owned())
+                    .and_then(|launcher| launcher(directory));
+                if let Err(error) = result {
+                    tracing::warn!(%error, "open in terminal failed");
+                }
+            }
+            _ => return false,
+        }
+        self.restore_menu_input_if_closed();
+        cx.notify();
+        true
     }
 
     fn try_launch_command_prompt(&mut self, input: &str, cx: &mut Context<Self>) -> bool {
@@ -12085,7 +12188,7 @@ impl Render for ExplorerRoot {
                     );
                     return;
                 }
-                if this.state.remote_context_menu().is_some() && event.keystroke.key == "escape" {
+                if this.state.app_context_menu_open() && event.keystroke.key == "escape" {
                     cx.stop_propagation();
                     this.handle_action(
                         ExplorerAction::CloseRemoteContextMenu,
@@ -12348,7 +12451,7 @@ impl Render for ExplorerRoot {
                         }
                         return;
                     }
-                    if this.state.remote_context_menu().is_some() {
+                    if this.state.app_context_menu_open() {
                         this.handle_action(
                             ExplorerAction::CloseRemoteContextMenu,
                             ActionSource::Keyboard,

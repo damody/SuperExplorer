@@ -150,6 +150,8 @@ impl Render for RemotePropertiesWindow {
                 remote.public_authority.as_deref().unwrap_or("remote"),
                 remote.components.join("/")
             ),
+            // Local Linux items reuse this Unix permission dialog.
+            explorer_model::LocationDescriptor::FileSystem(path) => path.display().to_string(),
             _ => catalog.t("dialog-unavailable"),
         };
         let type_name = entry.metadata.type_display.clone().unwrap_or_else(|| {

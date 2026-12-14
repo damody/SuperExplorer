@@ -1,41 +1,22 @@
-//! Default-application launching. TODO(L2): Open With list and `mimeapps.list` defaults.
+//! Default-application launching, "Open with" choices, and `mimeapps.list` defaults. The
+//! freedesktop logic lives in `explorer_freedesktop::shell`; this module adapts it to the service.
 
-use std::{
-    io,
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::{io, path::Path};
 
 use explorer_common::ExplorerError;
 use explorer_model::{ExplorerEvent, ItemDescriptor, OperationTerminal, RequestContext};
 
 use crate::{errors::unsupported, service::ServiceContext};
 
-fn quiet(command: &mut Command) -> &mut Command {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-}
-
-/// Opens `path` with its default application: `gio open`, falling back to `xdg-open`.
-/// Waits for the launcher (not the application) so failures are reported.
+/// Opens `path` with its default application (`mimeapps.list` → `.desktop` launch), falling back
+/// to `gio open` and `xdg-open` when no desktop entry handles the type.
 ///
 /// # Errors
 ///
-/// Returns the last launcher error when neither launcher succeeds.
+/// Returns the launch error when neither the default application nor the fallbacks start.
 pub fn open_default(path: &Path) -> io::Result<()> {
-    let mut last_error = io::Error::new(io::ErrorKind::NotFound, "no launcher available");
-    for (program, args) in [("gio", &["open"][..]), ("xdg-open", &[][..])] {
-        match quiet(Command::new(program).args(args).arg(path)).status() {
-            Ok(status) if status.success() => return Ok(()),
-            Ok(status) => {
-                last_error = io::Error::other(format!("{program} exited with {status}"));
-            }
-            Err(error) => last_error = error,
-        }
-    }
-    Err(last_error)
+    explorer_freedesktop::shell::open_default(path)
+        .map_err(|error| io::Error::other(error.technical_detail))
 }
 
 /// Fire-and-forget variant for callers on the UI thread; the launcher is reaped on a thread.
@@ -44,14 +25,13 @@ pub fn open_default(path: &Path) -> io::Result<()> {
 ///
 /// Returns the spawn error of `xdg-open` when it cannot be started.
 pub fn open_default_detached(path: &Path) -> io::Result<()> {
-    let mut child = quiet(Command::new("xdg-open").arg(path)).spawn()?;
-    std::thread::Builder::new()
-        .name("xdg-open-reaper".to_owned())
-        .spawn(move || {
-            let _ = child.wait();
-        })?;
-    Ok(())
+    // Desktop-entry launches already detach and reap the child on a thread.
+    open_default(path)
 }
+
+pub use explorer_freedesktop::shell::{
+    OpenWithApp, open_terminal, open_with, open_with_candidates, set_default_app,
+};
 
 pub(crate) fn open_item(
     service: &ServiceContext,

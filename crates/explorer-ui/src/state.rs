@@ -1122,6 +1122,9 @@ pub struct AppViewState {
     bookmark_toolbar_context_menu: Option<BookmarkToolbarContextMenuState>,
     bookmark_context_menu: Option<BookmarkContextMenuState>,
     remote_context_menu: Option<RemoteContextMenuState>,
+    linux_context_menu: Option<LinuxContextMenuState>,
+    /// Local file menus are drawn in-window (Linux) instead of by the platform Shell.
+    in_window_local_context_menus: bool,
     navigation_fallback_context_menu: Option<NavigationFallbackMenuState>,
     remote_properties: Option<RemotePropertiesState>,
     expanded_bookmark_folders: HashSet<explorer_model::BookmarkFolderId>,
@@ -1750,6 +1753,8 @@ impl AppViewState {
             bookmark_toolbar_context_menu: None,
             bookmark_context_menu: None,
             remote_context_menu: None,
+            linux_context_menu: None,
+            in_window_local_context_menus: false,
             navigation_fallback_context_menu: None,
             remote_properties: None,
             expanded_bookmark_folders: HashSet::new(),
@@ -5843,6 +5848,12 @@ impl AppViewState {
 
     pub(crate) fn close_remote_context_menu(&mut self) {
         self.remote_context_menu = None;
+        self.linux_context_menu = None;
+    }
+
+    /// Any in-window (GPUI) file context menu is open: remote providers or local Linux files.
+    pub(crate) const fn app_context_menu_open(&self) -> bool {
+        self.remote_context_menu.is_some() || self.linux_context_menu.is_some()
     }
 
     pub(crate) const fn navigation_fallback_context_menu(
@@ -8509,6 +8520,14 @@ impl AppViewState {
             self.pending_context_extended_verbs = false;
             return None;
         }
+        let linux_row = matches!(target, explorer_model::ShellContextMenuTarget::Items { .. })
+            .then(|| self.focused_row_index())
+            .flatten();
+        if self.open_linux_context_menu(&target, client_x, client_y, linux_row) {
+            self.pending_context_hit = None;
+            self.pending_context_extended_verbs = false;
+            return None;
+        }
         let close_lock_owners = matches!(
             &target,
             explorer_model::ShellContextMenuTarget::Items { items, .. }
@@ -8529,7 +8548,12 @@ impl AppViewState {
             } else {
                 explorer_model::ContextMenuColorScheme::Light
             },
-            immersive_native_context_menus: tab.view.settings.immersive_native_context_menus,
+            immersive_native_context_menus: self
+                .tabs
+                .active_tab()
+                .view
+                .settings
+                .immersive_native_context_menus,
             paste_available: self.paste_available(),
             open_file_location: self.can_open_focused_file_location(),
             close_lock_owners,
@@ -8631,6 +8655,17 @@ impl AppViewState {
         std::hash::Hash::hash(&location, &mut hasher);
         let id =
             ShellItemId::from_provider_bytes(std::hash::Hasher::finish(&hasher).to_le_bytes())?;
+        if self.in_window_local_context_menus
+            && let Some(path) = location.path()
+        {
+            self.open_linux_navigation_context_menu(
+                location.clone(),
+                path.to_path_buf(),
+                client_x,
+                client_y,
+            );
+            return None;
+        }
         let request = explorer_model::ContextMenuRequest {
             target: explorer_model::ShellContextMenuTarget::Items {
                 parent: location.clone(),
@@ -10180,6 +10215,9 @@ fn widest_file_size_label_width(
             .map(move |bytes| estimated_text_width(&crate::format_file_size(bytes, locale)) + 16.0),
     )
 }
+
+pub(crate) mod linux_menu;
+pub(crate) use linux_menu::LinuxContextMenuState;
 
 #[cfg(test)]
 mod size_label_width_tests {

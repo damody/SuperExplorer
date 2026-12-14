@@ -2,6 +2,7 @@
 //! and open-with requests into freedesktop lookups and owned results.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use explorer_common::{ExplorerError, ExplorerErrorKind};
@@ -37,6 +38,27 @@ fn icon_error(operation: &'static str, detail: impl Into<String>) -> ExplorerErr
     )
 }
 
+/// Rows that share one icon (all folders, all files of one extension) are requested through
+/// placeholder paths built by the UI (`C:\__super_explorer_folder_base__`,
+/// `C:\__super_explorer_base__.<ext>`); they never exist on disk.
+enum SharedIcon {
+    Folder,
+    Named(String),
+}
+
+fn shared_icon_sentinel(path: &Path) -> Option<SharedIcon> {
+    let raw = path.to_str()?;
+    let name = raw.rsplit('\\').next()?;
+    if !raw.contains('\\') || path.exists() {
+        return None;
+    }
+    if name == "__super_explorer_folder_base__" {
+        return Some(SharedIcon::Folder);
+    }
+    name.strip_prefix("__super_explorer_base__")
+        .map(|rest| SharedIcon::Named(format!("file{rest}")))
+}
+
 /// Resolves and rasterizes the icon for a Shell icon key.
 ///
 /// # Errors
@@ -47,6 +69,17 @@ pub fn load_shell_icon(key: &ShellIconKey) -> Result<ShellIconPayload, ExplorerE
     let scale = display_scale(key.dpi);
     let appearance = Appearance::from(key.theme);
     let (resolved, fallback) = match &key.location {
+        LocationDescriptor::FileSystem(path) if let Some(sentinel) = shared_icon_sentinel(path) => {
+            let resolved = match sentinel {
+                SharedIcon::Folder => {
+                    icons::icon_for_names(&["folder".to_owned()], size, scale, appearance)
+                }
+                SharedIcon::Named(name) => {
+                    icons::icon_for_name(&name, false, size, scale, appearance)
+                }
+            };
+            (resolved, None)
+        }
         LocationDescriptor::FileSystem(path) => {
             match icons::icon_for_path(path, size, scale, appearance) {
                 Some(resolved) => (Some(resolved), None),
@@ -226,6 +259,26 @@ pub fn clear_thumbnail_cache() -> bool {
     thumbnail::clear_cache(true).is_ok()
 }
 
+/// Installed applications, rescanned at most every few seconds. Menus ask for candidates on the
+/// UI thread, so repeated right-clicks must not re-parse every `.desktop` file.
+fn installed_applications() -> Arc<Vec<DesktopEntry>> {
+    const MAX_AGE: Duration = Duration::from_secs(5);
+    type Cache = Mutex<Option<(Instant, Arc<Vec<DesktopEntry>>)>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let mut cache = CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((loaded, apps)) = cache.as_ref()
+        && loaded.elapsed() < MAX_AGE
+    {
+        return Arc::clone(apps);
+    }
+    let apps = Arc::new(desktop_entry::scan_applications());
+    *cache = Some((Instant::now(), Arc::clone(&apps)));
+    apps
+}
+
 /// One "Open with" choice.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenWithApp {
@@ -248,7 +301,7 @@ pub fn open_with_candidates(paths: &[PathBuf]) -> Vec<OpenWithApp> {
     let Some(first) = paths.first() else {
         return Vec::new();
     };
-    let apps = desktop_entry::scan_applications();
+    let apps = installed_applications();
     let associations = Associations::load();
     let chain = mime_chain(first);
     let default_id = associations
@@ -279,9 +332,10 @@ pub fn open_with_candidates(paths: &[PathBuf]) -> Vec<OpenWithApp> {
 }
 
 fn find_app(desktop_id: &str) -> Option<DesktopEntry> {
-    desktop_entry::scan_applications()
-        .into_iter()
+    installed_applications()
+        .iter()
         .find(|entry| entry.id == desktop_id)
+        .cloned()
 }
 
 fn open_error(detail: impl Into<String>) -> ExplorerError {
@@ -311,7 +365,7 @@ pub fn open_with(desktop_id: &str, paths: &[PathBuf]) -> Result<(), ExplorerErro
 ///
 /// Returns an error when neither the default application nor the fallbacks can start.
 pub fn open_default(path: &Path) -> Result<(), ExplorerError> {
-    let apps = desktop_entry::scan_applications();
+    let apps = installed_applications();
     let chain = mime_chain(path);
     if let Some(entry) = Associations::load().default_app(&chain, &apps)
         && launch::launch(entry, &[path.to_path_buf()]).is_ok()
@@ -363,6 +417,23 @@ mod tests {
 
     fn context() -> RequestContext {
         RequestContext::new(TabId::new(), explorer_model::Generation::new(1))
+    }
+
+    #[test]
+    fn shared_icon_placeholders_map_to_folder_and_extension_icons() {
+        assert!(matches!(
+            shared_icon_sentinel(Path::new(r"C:\__super_explorer_folder_base__")),
+            Some(SharedIcon::Folder)
+        ));
+        assert!(matches!(
+            shared_icon_sentinel(Path::new(r"C:\__super_explorer_base__.png")),
+            Some(SharedIcon::Named(name)) if name == "file.png"
+        ));
+        assert!(matches!(
+            shared_icon_sentinel(Path::new(r"C:\__super_explorer_base__.")),
+            Some(SharedIcon::Named(name)) if name == "file."
+        ));
+        assert!(shared_icon_sentinel(Path::new("/tmp/a.png")).is_none());
     }
 
     #[test]

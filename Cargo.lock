@@ -2314,10 +2314,12 @@ dependencies = [
  "chrono",
  "crossbeam-channel",
  "explorer-common",
+ "explorer-freedesktop",
  "explorer-model",
  "notify",
  "tempfile",
  "tracing",
+ "zip",
 ]
 
 [[package]]
@@ -2361,6 +2363,7 @@ dependencies = [
  "explorer-automation",
  "explorer-common",
  "explorer-extension-ui-api",
+ "explorer-freedesktop",
  "explorer-i18n",
  "explorer-jobs",
  "explorer-model",

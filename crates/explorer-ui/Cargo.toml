@@ -30,6 +30,9 @@ abi_stable.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+explorer-freedesktop = { path = "../explorer-freedesktop" }
+
 [dev-dependencies]
 explorer-test-support = { path = "../explorer-test-support" }
 tempfile.workspace = true

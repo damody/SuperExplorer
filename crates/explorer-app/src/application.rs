@@ -6253,6 +6253,8 @@ fn create_explorer_root(
     root.configure_bookmarks(bookmarks);
     root.configure_extension_desired_states(&extension_desired_states);
     root.configure_broker_health(broker_health, broker_retry);
+    #[cfg(target_os = "linux")]
+    root.enable_in_window_local_context_menus();
     root.attach_command_prompt_launcher(Arc::new(|working_directory| {
         crate::shell::launch_command_prompt(working_directory.as_deref())
             .map_err(|error| format!("Unable to open Command Prompt: {error}"))

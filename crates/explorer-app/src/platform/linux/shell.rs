@@ -124,34 +124,30 @@ pub fn open_default_detached(descriptor: LocationDescriptor) -> Result<(), Explo
     })
 }
 
-/// Opens a terminal emulator in `working_directory`. TODO(L2): honour the desktop's default
-/// terminal (gsettings / `$TERMINAL`); `x-terminal-emulator` is the Debian alternative.
+/// freedesktop thumbnail (shared `~/.cache/thumbnails`, image crate, system `.thumbnailer`) for
+/// requests the trusted in-process raster decoder declined. Blocks the calling worker thread.
+pub fn load_thumbnail_blocking(
+    context: &explorer_model::RequestContext,
+    key: &explorer_model::ThumbnailRequestKey,
+    location: &LocationDescriptor,
+    cache_only: bool,
+) -> explorer_model::ThumbnailTerminal {
+    explorer_shell_linux::load_thumbnail_blocking(context, key, location, cache_only)
+}
+
+/// Opens the desktop's terminal (gsettings default terminal, `x-terminal-emulator`, then common
+/// emulators) in `working_directory`, or the home folder when none is given.
 ///
 /// # Errors
 ///
-/// Returns the spawn error when no terminal emulator can be started.
+/// Returns an error when no terminal emulator can be started.
 pub fn launch_command_prompt(working_directory: Option<&Path>) -> std::io::Result<()> {
-    let mut last_error = std::io::Error::new(std::io::ErrorKind::NotFound, "no terminal found");
-    for program in ["x-terminal-emulator", "gnome-terminal", "konsole", "xterm"] {
-        let mut command = std::process::Command::new(program);
-        if let Some(directory) = working_directory {
-            command.current_dir(directory);
-        }
-        command
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        match command.spawn() {
-            Ok(mut child) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                return Ok(());
-            }
-            Err(error) => last_error = error,
-        }
-    }
-    Err(last_error)
+    let directory = working_directory
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("/"));
+    explorer_shell_linux::open_terminal(&directory)
+        .map_err(|error| std::io::Error::other(error.technical_detail))
 }
 
 // ---------------------------------------------------------------------------------------------

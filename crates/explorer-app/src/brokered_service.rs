@@ -110,6 +110,10 @@ pub struct BrokeredExplorerService {
         explorer_model::RequestContext,
         explorer_model::ContextMenuRequest,
     )>,
+    #[cfg_attr(
+        not(windows),
+        expect(dead_code, reason = "Linux answers PreviewHost in the platform shell")
+    )]
     preview_sender: SyncSender<(
         explorer_model::RequestContext,
         explorer_model::PreviewHostCommand,
@@ -2078,6 +2082,14 @@ impl BrokeredExplorerService {
                     context.cancellation.is_cancelled()
                 })
                 .unwrap_or_else(|| {
+                    // Linux has no Shell thumbnail providers to isolate in the broker worker;
+                    // the freedesktop thumbnailers run in-process on this worker thread.
+                    #[cfg(target_os = "linux")]
+                    {
+                        let _ = &broker;
+                        crate::shell::load_thumbnail_blocking(&context, &key, &location, cache_only)
+                    }
+                    #[cfg(not(target_os = "linux"))]
                     broker
                         .load_thumbnail(&key, &location, cache_only)
                         .unwrap_or(explorer_model::ThumbnailTerminal::Fallback(
@@ -2512,6 +2524,14 @@ impl ExplorerService for BrokeredExplorerService {
                 location,
                 cache_only,
             } => self.submit_thumbnail(context, key, location, cache_only),
+            // Windows preview handlers have no Linux counterpart; the platform shell answers
+            // Unsupported and the UI keeps its trusted bitmap/text preview (L2).
+            #[cfg(not(windows))]
+            ExplorerCommand::PreviewHost { context, command } => ExplorerService::submit(
+                self.shell.as_ref(),
+                ExplorerCommand::PreviewHost { context, command },
+            ),
+            #[cfg(windows)]
             ExplorerCommand::PreviewHost { context, command } => self
                 .preview_sender
                 .try_send((context, command))
