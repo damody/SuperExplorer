@@ -4935,6 +4935,8 @@ impl ApplicationLifecycle {
         gpui::Application::with_platform(platform)
             .with_assets(crate::branding::AppAssets)
             .run(move |cx| {
+                #[cfg(target_os = "linux")]
+                crate::shell::desktop_transfer::install(cx);
                 if visual_fixture.is_some() {
                     cx.set_global(explorer_ui::diagnostics::RegionDiagnosticsRecorder::default());
                 }
