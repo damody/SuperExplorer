@@ -946,7 +946,7 @@ mod tests {
             "manifest_version": 1,
             "package": { "id": id, "version": version },
             "publisher": { "id": "example.publisher", "display_name": "Example Publisher", "contacts": [{ "kind": "email", "value": "support@example.invalid", "purposes": ["support"] }] },
-            "sdk": { "bundle_id": "dev.20260802", "target": "x86_64-pc-windows-msvc", "abi_schema": 1, "gpui": false, "ui_abi_fingerprint": null },
+            "sdk": { "bundle_id": "dev.20260802", "target": crate::package_validation::HOST_TARGET_V1, "abi_schema": 1, "gpui": false, "ui_abi_fingerprint": null },
             "rust": [], "lua": [], "skins": [], "locales": [], "tools": [], "features": [],
             "dependencies": dependencies.into_iter().map(|(package_id, version_requirement, optional)| json!({ "package_id": package_id, "version_requirement": version_requirement, "optional": optional })).collect::<Vec<_>>(),
             "payloads": [], "signature": { "kind": "unsigned" }, "data_version": 1

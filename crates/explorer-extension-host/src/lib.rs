@@ -226,7 +226,8 @@ pub enum SinglePluginLoadErrorV1 {
     PathMustBeAbsolute,
     #[error("plugin DLL path does not name an existing file")]
     PathDoesNotExist,
-    #[error("plugin path must name a .dll file")]
+    #[cfg_attr(windows, error("plugin path must name a .dll file"))]
+    #[cfg_attr(not(windows), error("plugin path must name a .so file"))]
     PathMustBeDll,
     #[error("plugin callback is blocked by recovered Safe Mode incident")]
     BlockedBySafeMode,
@@ -1854,7 +1855,7 @@ mod tests {
                     "contacts": [{ "kind": "email", "value": "support@example.invalid", "purposes": ["support"] }]
                 },
                 "sdk": {
-                    "bundle_id": "dev.20260802", "target": "x86_64-pc-windows-msvc",
+                    "bundle_id": "dev.20260802", "target": crate::package_validation::HOST_TARGET_V1,
                     "abi_schema": 1, "gpui": false, "ui_abi_fingerprint": null
                 },
                 "rust": [], "lua": [], "skins": [], "locales": [], "tools": [], "features": [],
@@ -1879,7 +1880,7 @@ mod tests {
                     "contacts": [{ "kind": "email", "value": "support@example.invalid", "purposes": ["support"] }]
                 },
                 "sdk": {
-                    "bundle_id": "dev.20260802", "target": "x86_64-pc-windows-msvc",
+                    "bundle_id": "dev.20260802", "target": crate::package_validation::HOST_TARGET_V1,
                     "abi_schema": 1, "gpui": false, "ui_abi_fingerprint": null
                 },
                 "rust": [], "lua": [], "skins": [], "locales": [], "tools": [],
@@ -2110,7 +2111,7 @@ mod tests {
                 "contacts": [{ "kind": "email", "value": "support@example.invalid", "purposes": ["support"] }]
             },
             "sdk": {
-                "bundle_id": "dev.20260802", "target": "x86_64-pc-windows-msvc",
+                "bundle_id": "dev.20260802", "target": crate::package_validation::HOST_TARGET_V1,
                 "abi_schema": 1, "gpui": false, "ui_abi_fingerprint": null
             },
             "rust": [], "lua": [], "skins": [], "locales": [], "tools": [], "features": [],

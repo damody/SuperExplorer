@@ -6,6 +6,7 @@
 #   scripts/linux/package.sh              # release build, tarball and .deb
 #   scripts/linux/package.sh --no-build   # reuse target/release/SuperExplorer
 #   scripts/linux/package.sh --no-deb     # tarball only
+#   scripts/linux/package.sh --no-plugins # skip scripts/linux/build-plugins.sh
 #
 # The release build runs under the shared heavy lock (docs/UBUNTU_SUPPORT_PLAN.md §5).
 set -euo pipefail
@@ -16,11 +17,13 @@ cd "$root"
 heavy_lock="${SUPEREXPLORER_HEAVY_LOCK:-/home/damody/work/.heavy.lock}"
 build=1
 make_deb=1
+plugins=1
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --no-build) build=0; shift ;;
         --no-deb) make_deb=0; shift ;;
-        -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+        --no-plugins) plugins=0; shift ;;
+        -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
         *) echo "package.sh: unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -42,6 +45,9 @@ fi
 if [[ $build -eq 1 ]]; then
     flock -o "$heavy_lock" systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 \
         cargo build --release -p explorer-app --bin SuperExplorer
+fi
+if [[ $plugins -eq 1 ]]; then
+    "$root/scripts/linux/build-plugins.sh"
 fi
 [[ -x "$binary" ]] || { echo "package.sh: missing $binary (build first or drop --no-build)" >&2; exit 1; }
 

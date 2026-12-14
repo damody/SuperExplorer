@@ -1,0 +1,13 @@
+[package]
+name = "superexplorer-linux-sepack"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+publish = false
+description = "Packs an SDK plugin project and its Linux .so into a local-developer .sepack."
+
+[dependencies]
+serde_json = "=1.0.151"
+sha2 = "0.10"
+
+[workspace]

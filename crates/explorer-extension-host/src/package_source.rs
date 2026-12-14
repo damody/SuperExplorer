@@ -163,11 +163,24 @@ pub(crate) fn extension_host_storage_root_v1() -> Result<PathBuf, SePackImportEr
     Ok(PathBuf::from(path?).join("RustGpuiExplorer/extensions/v1"))
 }
 
+/// Linux/Unix: the XDG data directory (`$XDG_DATA_HOME`, else `~/.local/share`), matching the
+/// Windows `LocalAppData` placement: `superexplorer/extensions/v1`. A relative `XDG_DATA_HOME` is
+/// ignored as the XDG Base Directory specification requires.
 #[cfg(not(windows))]
 pub(crate) fn extension_host_storage_root_v1() -> Result<PathBuf, SePackImportErrorV1> {
-    Err(SePackImportErrorV1::InvalidArchive {
-        reason: "extension packages require Windows",
-    })
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".local/share"))
+        })
+        .ok_or(SePackImportErrorV1::InvalidArchive {
+            reason: "no XDG data directory (HOME is unset)",
+        })?;
+    Ok(data_home.join("superexplorer/extensions/v1"))
 }
 
 /// Resolves the host-owned local-developer portion of extension storage.
@@ -638,7 +651,7 @@ mod tests {
                 "contacts": [{ "kind": "email", "value": "support@example.invalid", "purposes": ["support"] }]
             },
             "sdk": {
-                "bundle_id": "dev.20260802", "target": "x86_64-pc-windows-msvc",
+                "bundle_id": "dev.20260802", "target": crate::package_validation::HOST_TARGET_V1,
                 "abi_schema": 1, "gpui": false, "ui_abi_fingerprint": null
             },
             "rust": [], "lua": [], "skins": [], "locales": [], "tools": [],
