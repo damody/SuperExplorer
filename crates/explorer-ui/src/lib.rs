@@ -309,6 +309,62 @@ impl DirectoryFactsDemandV1 {
     }
 }
 
+/// Resumes a per-render walk over the active listing. Rows already walked under the same `key`
+/// are skipped while the listing has only grown by appends; any other change restarts at row 0.
+#[derive(Debug)]
+struct SnapshotScanCursor<K> {
+    recorded: Option<(K, explorer_model::SnapshotAppendMark)>,
+}
+
+impl<K> Default for SnapshotScanCursor<K> {
+    fn default() -> Self {
+        Self { recorded: None }
+    }
+}
+
+impl<K: PartialEq> SnapshotScanCursor<K> {
+    fn resume(&self, key: &K, snapshot: &explorer_model::DirectorySnapshot) -> usize {
+        self.recorded
+            .as_ref()
+            .filter(|(recorded, _)| recorded == key)
+            .and_then(|(_, mark)| snapshot.appended_since(mark))
+            .unwrap_or(0)
+    }
+
+    fn record(&mut self, key: K, mark: explorer_model::SnapshotAppendMark) {
+        self.recorded = Some((key, mark));
+    }
+}
+
+/// Everything besides the listing that decides which folder-size requests a walk submits. The
+/// request set only grows during a walk, so a smaller set afterwards means a retry, cancel or
+/// refresh made old rows eligible again.
+#[derive(Debug, PartialEq)]
+struct FolderSizeScanKeyV1 {
+    tab_id: explorer_model::TabId,
+    generation: explorer_model::Generation,
+    require_directory_facts: bool,
+    descriptor_enabled: bool,
+    has_visuals: bool,
+    deleting_items: Vec<explorer_model::ItemDescriptor>,
+    requested: usize,
+}
+
+/// Everything besides the listing that decides which Code lines requests a walk over the whole
+/// listing submits. Folder rows are walked every time because their admission follows folder-size
+/// results; file rows only once while this key holds.
+#[derive(Debug, PartialEq)]
+struct CodeLinesScanKeyV1 {
+    tab_id: explorer_model::TabId,
+    generation: explorer_model::Generation,
+    directory_runtime_available: bool,
+    directory_facts_demand: DirectoryFactsDemandV1,
+    deleting_items: Vec<explorer_model::ItemDescriptor>,
+    /// Per runtime: configuration, extension enabled, column demanded.
+    columns: Vec<(code_lines_column::CodeLinesColumnConfigV1, bool, bool)>,
+    requested: usize,
+}
+
 fn prime_top_icon_range(
     item_count: usize,
     scroll_offset: f32,
@@ -1651,6 +1707,7 @@ pub struct ExplorerRoot {
         explorer_model::ShellItemId,
         bool,
     )>,
+    folder_size_scan: SnapshotScanCursor<FolderSizeScanKeyV1>,
     folder_size_context: Option<explorer_model::RequestContext>,
     folder_size_location: Option<explorer_model::LocationDescriptor>,
     folder_size_display_override: Option<folder_size_column::FolderSizeDisplayMode>,
@@ -1663,6 +1720,9 @@ pub struct ExplorerRoot {
         explorer_model::Generation,
         explorer_model::ShellItemId,
     )>,
+    code_lines_scan: SnapshotScanCursor<CodeLinesScanKeyV1>,
+    /// Indices of folder rows among the rows `code_lines_scan` has walked.
+    code_lines_scan_folders: Vec<usize>,
     code_lines_display_override: Option<code_lines_column::CodeLinesDisplayMode>,
     size_map_runtime: Option<size_map_view::SizeMapRuntimeHandleV1>,
     size_map_visuals: Option<size_map_view::SizeMapVisualsV1>,
@@ -2517,6 +2577,7 @@ impl ExplorerRoot {
             visual_column_descriptor_enabled: false,
             folder_size_visuals: None,
             folder_size_requested: HashSet::new(),
+            folder_size_scan: SnapshotScanCursor::default(),
             folder_size_context: None,
             folder_size_location: None,
             folder_size_display_override: None,
@@ -2524,6 +2585,8 @@ impl ExplorerRoot {
             code_lines_visuals: Vec::new(),
             code_lines_location: None,
             code_lines_requested: HashSet::new(),
+            code_lines_scan: SnapshotScanCursor::default(),
+            code_lines_scan_folders: Vec::new(),
             code_lines_display_override: None,
             size_map_runtime: None,
             size_map_visuals: None,
@@ -3912,22 +3975,47 @@ impl ExplorerRoot {
         if !self.visual_column_descriptor_enabled && !require_directory_facts {
             return;
         }
+        let deleting_items = self.state.deleting_items();
+        let mut scan_key = FolderSizeScanKeyV1 {
+            tab_id,
+            generation,
+            require_directory_facts,
+            descriptor_enabled: self.visual_column_descriptor_enabled,
+            has_visuals: self.folder_size_visuals.is_some(),
+            deleting_items,
+            requested: self.folder_size_requested.len(),
+        };
+        let Some((start, mark)) =
+            self.state
+                .tabs()
+                .active_tab()
+                .visible_snapshot()
+                .map(|snapshot| {
+                    (
+                        self.folder_size_scan.resume(&scan_key, snapshot),
+                        snapshot.append_mark(),
+                    )
+                })
+        else {
+            return;
+        };
+        let new_entries = &entries[start.min(entries.len())..];
         if let Some(visuals) = self.folder_size_visuals.as_mut() {
             visuals.begin_context(&request_context);
             visuals.activate_location(self.folder_size_location.as_ref());
             visuals.hydrate_items(
-                entries
+                new_entries
                     .iter()
                     .filter(|entry| entry.is_container)
                     .map(|entry| entry.id.clone()),
             );
         }
-        let deleting_items = self.state.deleting_items();
+        let deleting_items = &scan_key.deleting_items;
         let visuals = self.folder_size_visuals.as_ref();
-        let requests = entries
+        let requests = new_entries
             .iter()
             .filter(|entry| {
-                !state::deletion_contains_item(&deleting_items, &entry.id, &entry.location)
+                !state::deletion_contains_item(deleting_items, &entry.id, &entry.location)
             })
             .filter(|entry| {
                 entry.is_container
@@ -3965,6 +4053,8 @@ impl ExplorerRoot {
                 _ => None,
             })
             .collect::<Vec<_>>();
+        scan_key.requested = self.folder_size_requested.len();
+        self.folder_size_scan.record(scan_key, mark);
         if !requests.is_empty() {
             runtime.submit_folder_size_requests(requests);
         }
@@ -4201,25 +4291,77 @@ impl ExplorerRoot {
         let directory_runtime_available = self.visual_column_runtime.is_some();
         let directory_facts_demand =
             DirectoryFactsDemandV1::from_settings(&self.state.view_settings());
-        let deleting_items = self.state.deleting_items();
+        let settings = self.state.view_settings();
+        let columns = self
+            .code_lines_runtimes
+            .iter()
+            .map(|runtime| {
+                let config = runtime.config();
+                let enabled = self.state.extension_enabled(&config.option_package_id);
+                // A whole-listing column nobody can see or sort by computes nothing until shown.
+                let demanded = runtime.visible_entries_only()
+                    || settings.details_column_visible(&config.descriptor.id)
+                    || settings.sort.column == config.descriptor.id;
+                (config, enabled, demanded)
+            })
+            .collect::<Vec<_>>();
+        let mut scan_key = CodeLinesScanKeyV1 {
+            tab_id,
+            generation,
+            directory_runtime_available,
+            directory_facts_demand,
+            deleting_items: self.state.deleting_items(),
+            columns,
+            requested: self.code_lines_requested.len(),
+        };
+        let (start, mark) =
+            self.state
+                .tabs()
+                .active_tab()
+                .visible_snapshot()
+                .map_or((0, None), |snapshot| {
+                    (
+                        self.code_lines_scan.resume(&scan_key, snapshot),
+                        Some(snapshot.append_mark()),
+                    )
+                });
+        let start = start.min(entries.len());
+        if start == 0 {
+            self.code_lines_scan_folders.clear();
+        }
+        let walked_folders = self.code_lines_scan_folders.len();
+        self.code_lines_scan_folders.extend(
+            entries[start..]
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.is_container)
+                .map(|(offset, _)| start + offset),
+        );
+        let listing_walk = self.code_lines_scan_folders[..walked_folders]
+            .iter()
+            .map(|index| &entries[*index])
+            .chain(entries[start..].iter())
+            .collect::<Vec<_>>();
+        let deleting_items = &scan_key.deleting_items;
         for index in 0..self.code_lines_runtimes.len() {
             let runtime = Arc::clone(&self.code_lines_runtimes[index]);
-            let config = runtime.config();
-            if !self.state.extension_enabled(&config.option_package_id) {
+            let (config, enabled, demanded) = &scan_key.columns[index];
+            if !*enabled || !*demanded {
                 continue;
             }
-            let column_id = config.descriptor.id;
+            let column_id = config.descriptor.id.clone();
+            let folder_admission = config.folder_admission;
             let mut requests = Vec::new();
             let requested_entries = if runtime.visible_entries_only() {
-                realized_entries
+                realized_entries.iter().collect::<Vec<_>>()
             } else {
-                &entries
+                listing_walk.clone()
             };
             for entry in requested_entries {
                 if !runtime.supports_entry(entry) {
                     continue;
                 }
-                if state::deletion_contains_item(&deleting_items, &entry.id, &entry.location) {
+                if state::deletion_contains_item(deleting_items, &entry.id, &entry.location) {
                     continue;
                 }
                 let explorer_model::LocationDescriptor::FileSystem(path) = &entry.location else {
@@ -4227,7 +4369,7 @@ impl ExplorerRoot {
                 };
                 let admission = folder_admission_for_entry(
                     entry.is_container,
-                    config.folder_admission,
+                    folder_admission,
                     self.folder_size_visuals
                         .as_ref()
                         .and_then(|visuals| visuals.values.get(&entry.id)),
@@ -4268,6 +4410,10 @@ impl ExplorerRoot {
             if !requests.is_empty() {
                 runtime.submit_code_lines_requests(requests);
             }
+        }
+        scan_key.requested = self.code_lines_requested.len();
+        if let Some(mark) = mark {
+            self.code_lines_scan.record(scan_key, mark);
         }
     }
 
@@ -5081,6 +5227,7 @@ impl ExplorerRoot {
             visual_column_descriptor_enabled: false,
             folder_size_visuals: None,
             folder_size_requested: HashSet::new(),
+            folder_size_scan: SnapshotScanCursor::default(),
             folder_size_context: None,
             folder_size_location: None,
             folder_size_display_override: None,
@@ -5088,6 +5235,8 @@ impl ExplorerRoot {
             code_lines_visuals: Vec::new(),
             code_lines_location: None,
             code_lines_requested: HashSet::new(),
+            code_lines_scan: SnapshotScanCursor::default(),
+            code_lines_scan_folders: Vec::new(),
             code_lines_display_override: None,
             size_map_runtime: None,
             size_map_visuals: None,
@@ -5214,6 +5363,7 @@ impl ExplorerRoot {
             visual_column_descriptor_enabled: false,
             folder_size_visuals: None,
             folder_size_requested: HashSet::new(),
+            folder_size_scan: SnapshotScanCursor::default(),
             folder_size_context: None,
             folder_size_location: None,
             folder_size_display_override: None,
@@ -5221,6 +5371,8 @@ impl ExplorerRoot {
             code_lines_visuals: Vec::new(),
             code_lines_location: None,
             code_lines_requested: HashSet::new(),
+            code_lines_scan: SnapshotScanCursor::default(),
+            code_lines_scan_folders: Vec::new(),
             code_lines_display_override: None,
             size_map_runtime: None,
             size_map_visuals: None,
@@ -13246,6 +13398,214 @@ mod tests {
         root.folder_size_requested.clear();
         root.submit_folder_size_requests();
         assert_eq!(runtime.requests.lock().unwrap().len(), first.len());
+    }
+
+    /// Seeds the visual fixture as a listing that is still loading, so later batches append.
+    fn seed_loading_visual_tab(
+        root: &mut ExplorerRoot,
+        title: &str,
+    ) -> explorer_model::RequestContext {
+        let command = root.state.begin_active_location_load().unwrap();
+        let context = command.context().cloned().unwrap();
+        root.state
+            .apply_service_event(explorer_model::ExplorerEvent::LocationResolved {
+                context: context.clone(),
+                metadata: explorer_model::LocationMetadata {
+                    descriptor: explorer_model::LocationDescriptor::file_system(
+                        r"C:\VisualFixture",
+                    ),
+                    display_title: title.to_owned(),
+                    can_go_up: true,
+                    can_write: true,
+                },
+            });
+        root.state
+            .apply_service_event(explorer_model::ExplorerEvent::DirectoryBatch {
+                context: context.clone(),
+                entries: super::visual_entries(title),
+            });
+        context
+    }
+
+    fn append_visual_rows(
+        root: &mut ExplorerRoot,
+        context: &explorer_model::RequestContext,
+        rows: &[(u8, &str, bool)],
+    ) {
+        let entries = rows
+            .iter()
+            .map(|(identity, name, is_container)| explorer_model::FileEntry {
+                id: explorer_model::ShellItemId::from_provider_bytes([*identity]).unwrap(),
+                location: explorer_model::LocationDescriptor::file_system(format!(
+                    r"C:\VisualFixture\{name}"
+                )),
+                display_name: (*name).to_owned(),
+                is_container: *is_container,
+                metadata: explorer_model::FileEntryMetadata::default(),
+            })
+            .collect();
+        root.state
+            .apply_service_event(explorer_model::ExplorerEvent::DirectoryBatch {
+                context: context.clone(),
+                entries,
+            });
+    }
+
+    fn requested_names<T>(requests: &[T], path: impl Fn(&T) -> std::path::PathBuf) -> Vec<String> {
+        let mut names = requests
+            .iter()
+            .map(|request| {
+                let path = path(request).to_string_lossy().into_owned();
+                path.rsplit(['\\', '/']).next().unwrap().to_owned()
+            })
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn folder_size_walk_covers_appended_rows_once_and_rewalks_after_requests_drop() {
+        let runtime = Arc::new(RecordingDirectoryFactsRuntimeV1::default());
+        let mut root = ExplorerRoot::default();
+        let context = seed_loading_visual_tab(&mut root, "Walk");
+        root.attach_directory_facts_runtime(runtime.clone());
+        if !root
+            .state
+            .details_column_visible(explorer_model::ColumnId::FileCount)
+        {
+            root.state
+                .toggle_details_column(explorer_model::ColumnId::FileCount);
+        }
+        let path = |request: &super::folder_size_column::FolderSizeRequestV1| request.path.clone();
+        root.submit_folder_size_requests();
+        assert_eq!(
+            requested_names(&runtime.requests.lock().unwrap(), path),
+            ["Archive", "Walk folder"]
+        );
+
+        runtime.requests.lock().unwrap().clear();
+        append_visual_rows(
+            &mut root,
+            &context,
+            &[(9, "Later", true), (10, "later.txt", false)],
+        );
+        root.submit_folder_size_requests();
+        root.submit_folder_size_requests();
+        assert_eq!(
+            requested_names(&runtime.requests.lock().unwrap(), path),
+            ["Later"]
+        );
+
+        // A retry or cancel drops a request; the next walk starts over and finds it again.
+        runtime.requests.lock().unwrap().clear();
+        root.folder_size_requested
+            .retain(|(_, _, item_id, _)| item_id.provider_bytes() != [4]);
+        root.submit_folder_size_requests();
+        assert_eq!(
+            requested_names(&runtime.requests.lock().unwrap(), path),
+            ["Archive"]
+        );
+
+        // Renaming a walked row is a rewrite, so the walk restarts and requests it again.
+        runtime.requests.lock().unwrap().clear();
+        root.folder_size_requested.clear();
+        root.submit_folder_size_requests();
+        runtime.requests.lock().unwrap().clear();
+        root.folder_size_requested
+            .retain(|(_, _, item_id, _)| item_id.provider_bytes() != [1]);
+        let requested_before = root.folder_size_requested.len();
+        append_visual_rows(&mut root, &context, &[(1, "Walk folder renamed", true)]);
+        root.folder_size_requested.insert((
+            root.state.tabs().active_tab().id,
+            root.state.tabs().active_tab().generation,
+            explorer_model::ShellItemId::from_provider_bytes([200]).unwrap(),
+            true,
+        ));
+        assert_eq!(root.folder_size_requested.len(), requested_before + 1);
+        root.submit_folder_size_requests();
+        assert_eq!(
+            requested_names(&runtime.requests.lock().unwrap(), path),
+            ["Walk folder renamed"]
+        );
+    }
+
+    #[test]
+    fn code_lines_walk_covers_appended_files_once_and_skips_a_hidden_column() {
+        let runtime = Arc::new(RecordingCodeLinesRuntimeV1::default());
+        let mut root = ExplorerRoot::default();
+        let context = seed_loading_visual_tab(&mut root, "Lines");
+        root.attach_code_lines_runtime(runtime.clone());
+        let column = super::code_lines_column::CodeLinesColumnConfigV1::default()
+            .descriptor
+            .id;
+        let path = |request: &super::code_lines_column::CodeLinesRequestV1| request.path.clone();
+        let entries = root
+            .state
+            .tabs()
+            .active_tab()
+            .visible_snapshot()
+            .unwrap()
+            .shared_entries();
+        root.submit_code_lines_requests(&entries);
+        // Folders wait for directory facts under the default admission policy.
+        assert_eq!(
+            requested_names(&runtime.requests.lock().unwrap(), path),
+            ["Lines notes.txt", "專案摘要.docx"]
+        );
+
+        runtime.requests.lock().unwrap().clear();
+        append_visual_rows(
+            &mut root,
+            &context,
+            &[(9, "later.rs", false), (10, "Later", true)],
+        );
+        root.submit_code_lines_requests(&entries);
+        root.submit_code_lines_requests(&entries);
+        assert_eq!(
+            requested_names(&runtime.requests.lock().unwrap(), path),
+            ["later.rs"]
+        );
+
+        // A refresh clears values and requests; every row is requested again.
+        runtime.requests.lock().unwrap().clear();
+        root.invalidate_background_columns_for_user_refresh();
+        root.submit_code_lines_requests(&entries);
+        assert_eq!(runtime.requests.lock().unwrap().len(), 3);
+
+        // Hidden and not sorted by: nothing is computed until the column is shown again.
+        runtime.requests.lock().unwrap().clear();
+        root.invalidate_background_columns_for_user_refresh();
+        hide_details_column_if_visible(&mut root.state, column.clone());
+        root.submit_code_lines_requests(&entries);
+        assert!(runtime.requests.lock().unwrap().is_empty());
+        root.state.toggle_details_column(column);
+        root.submit_code_lines_requests(&entries);
+        assert_eq!(runtime.requests.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn code_lines_hydration_does_not_pin_the_listing() {
+        let runtime = Arc::new(RecordingCodeLinesRuntimeV1::default());
+        let mut root = ExplorerRoot::default();
+        seed_active_visual_tab(&mut root.state, "Pin", true, false);
+        root.attach_code_lines_runtime(runtime);
+        let tab = root.state.tabs().active_tab();
+        let context = explorer_model::RequestContext::new(tab.id, tab.generation);
+        let owners = |root: &ExplorerRoot| {
+            Arc::strong_count(
+                &root
+                    .state
+                    .tabs()
+                    .active_tab()
+                    .visible_snapshot()
+                    .unwrap()
+                    .shared_entries(),
+            )
+        };
+        let before = owners(&root);
+        root.begin_code_lines_contexts(context);
+        // Another owner would make every incoming batch copy all rows.
+        assert_eq!(owners(&root), before);
     }
 
     fn insert_completed_folder_aggregates(root: &mut ExplorerRoot) {

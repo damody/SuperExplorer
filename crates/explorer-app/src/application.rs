@@ -2199,13 +2199,45 @@ enum BatchDetailsColumnModeV1 {
 
 #[derive(Default)]
 struct PendingCodeLinesWorkV1 {
-    requests: Option<Vec<explorer_ui::code_lines_column::CodeLinesRequestV1>>,
+    requests: Option<QueuedCodeLinesRequestsV1>,
     invalidated_directories: Vec<PathBuf>,
     /// The generation currently being processed or queued. Incremental
     /// requests for this same visible folder append instead of cancelling
     /// earlier files that have not reached the provider yet.
     active: Option<(explorer_model::TabId, explorer_model::Generation)>,
     stopped: bool,
+}
+
+/// Requests waiting for the worker, with an index of their identities. The worker takes them all
+/// at once, so on a large folder the queue grows by every UI batch while it is busy; the index keeps
+/// each append from rescanning the whole queue.
+#[derive(Default)]
+struct QueuedCodeLinesRequestsV1 {
+    requests: Vec<explorer_ui::code_lines_column::CodeLinesRequestV1>,
+    identities: HashSet<(explorer_model::ShellItemId, PathBuf)>,
+}
+
+impl QueuedCodeLinesRequestsV1 {
+    fn new(requests: Vec<explorer_ui::code_lines_column::CodeLinesRequestV1>) -> Self {
+        let identities = requests
+            .iter()
+            .map(|request| (request.item_id.clone(), request.path.clone()))
+            .collect();
+        Self {
+            requests,
+            identities,
+        }
+    }
+
+    /// Appends unless the same item and path are already waiting.
+    fn push(&mut self, request: explorer_ui::code_lines_column::CodeLinesRequestV1) {
+        if self
+            .identities
+            .insert((request.item_id.clone(), request.path.clone()))
+        {
+            self.requests.push(request);
+        }
+    }
 }
 
 impl ApplicationCodeLinesRuntimeV1 {
@@ -2284,7 +2316,11 @@ impl ApplicationCodeLinesRuntimeV1 {
                             return;
                         }
                         (
-                            state.requests.take().unwrap_or_default(),
+                            state
+                                .requests
+                                .take()
+                                .map(|queued| queued.requests)
+                                .unwrap_or_default(),
                             std::mem::take(&mut state.invalidated_directories),
                             worker_epoch.load(Ordering::Acquire),
                         )
@@ -3293,17 +3329,11 @@ impl explorer_ui::code_lines_column::CodeLinesRuntimePortV1 for ApplicationCodeL
         if state.active != Some(active) {
             self.request_epoch.fetch_add(1, Ordering::AcqRel);
             state.active = Some(active);
-            state.requests = Some(requests);
+            state.requests = Some(QueuedCodeLinesRequestsV1::new(requests));
         } else {
-            let queued = state.requests.get_or_insert_with(Vec::new);
+            let queued = state.requests.get_or_insert_with(Default::default);
             for request in requests {
-                if request.context.tab_id == active.0
-                    && request.context.generation == active.1
-                    && !queued.iter().any(|queued_request| {
-                        queued_request.item_id == request.item_id
-                            && queued_request.path == request.path
-                    })
-                {
+                if request.context.tab_id == active.0 && request.context.generation == active.1 {
                     queued.push(request);
                 }
             }
@@ -7801,7 +7831,7 @@ mod tests {
                 while state.requests.is_none() {
                     state = ready.wait(state).unwrap();
                 }
-                state.requests.take().unwrap()
+                state.requests.take().unwrap().requests
             };
             blocked_tx.send(()).unwrap();
             partition_code_lines_cache_hits(&worker_cache, requests)
@@ -7857,6 +7887,43 @@ mod tests {
         let state = runtime.pending.0.lock().unwrap();
         assert!(state.requests.is_none());
         assert_eq!(state.invalidated_directories.len(), 1);
+    }
+
+    #[test]
+    fn queued_code_lines_requests_drop_only_identical_waiting_work() {
+        let context = RequestContext::new(TabId::new(), Generation::new(1));
+        let request =
+            |identity: u8, path: &str| explorer_ui::code_lines_column::CodeLinesRequestV1 {
+                context: context.clone(),
+                item_id: ShellItemId::from_provider_bytes([identity]).unwrap(),
+                path: PathBuf::from(path),
+            };
+        let mut queued = super::QueuedCodeLinesRequestsV1::new(vec![request(1, "a.rs")]);
+        queued.push(request(1, "a.rs"));
+        queued.push(request(1, "moved/a.rs"));
+        queued.push(request(2, "b.rs"));
+        queued.push(request(2, "b.rs"));
+        assert_eq!(
+            queued
+                .requests
+                .iter()
+                .map(|request| request.path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["a.rs", "moved/a.rs", "b.rs"]
+        );
+
+        // Once the worker has taken the queue, the same work may be queued again.
+        let mut state = super::PendingCodeLinesWorkV1 {
+            requests: Some(queued),
+            ..Default::default()
+        };
+        let taken = state.requests.take().unwrap().requests;
+        assert_eq!(taken.len(), 3);
+        state
+            .requests
+            .get_or_insert_with(Default::default)
+            .push(request(1, "a.rs"));
+        assert_eq!(state.requests.unwrap().requests.len(), 1);
     }
 
     #[test]

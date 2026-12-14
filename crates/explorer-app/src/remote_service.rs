@@ -1235,6 +1235,15 @@ mod linux_login {
         let Some((username, password)) = result else {
             return Ok(None);
         };
+        resolve_login(&username, password, suggested_user).map(Some)
+    }
+
+    /// A blank user name means the suggested one (the address's `user@` or the saved profile).
+    pub(super) fn resolve_login(
+        username: &str,
+        password: String,
+        suggested_user: &str,
+    ) -> Result<(String, String), String> {
         let username = if username.trim().is_empty() {
             suggested_user.trim().to_owned()
         } else {
@@ -1243,7 +1252,14 @@ mod linux_login {
         if username.is_empty() || password.is_empty() {
             return Err("Username and password are required.".to_owned());
         }
-        Ok(Some((username, password)))
+        Ok((username, password))
+    }
+
+    /// `zenity --forms` prints every field, empty ones included, joined by [`SEPARATOR`].
+    pub(super) fn parse_forms_output(text: &str) -> Option<(String, String)> {
+        text.trim_end_matches('\n')
+            .split_once(SEPARATOR)
+            .map(|(user, password)| (user.to_owned(), password.to_owned()))
     }
 
     /// `None`: tool missing. `Some(None)`: the user cancelled.
@@ -1270,11 +1286,7 @@ mod linux_login {
             return Some(None);
         }
         let text = String::from_utf8(output.stdout).ok()?;
-        Some(
-            text.trim_end_matches('\n')
-                .split_once(SEPARATOR)
-                .map(|(user, password)| (user.to_owned(), password.to_owned())),
-        )
+        Some(parse_forms_output(&text))
     }
 
     #[allow(clippy::option_option, reason = "distinguishes a missing tool from a cancel")]
@@ -5099,5 +5111,30 @@ mod tests {
         );
         assert_eq!(domain_credential_host("TERMSRV/office-pc"), None);
         assert_eq!(domain_credential_host("MicrosoftAccount:target=user"), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_login_blank_user_name_takes_the_suggested_one() {
+        use super::linux_login::{parse_forms_output, resolve_login};
+        // A blank first field still yields both fields.
+        let (user, password) = parse_forms_output("\u{1f}se-test\n").unwrap();
+        assert_eq!((user.as_str(), password.as_str()), ("", "se-test"));
+        assert_eq!(
+            resolve_login(&user, password, "se"),
+            Ok(("se".to_owned(), "se-test".to_owned()))
+        );
+        assert_eq!(
+            resolve_login("  other ", "pw".to_owned(), "se"),
+            Ok(("other".to_owned(), "pw".to_owned()))
+        );
+        assert!(resolve_login("", "pw".to_owned(), " ").is_err());
+        assert!(resolve_login("se", String::new(), "se").is_err());
+        // A password may contain anything but the separator, including trailing spaces.
+        assert_eq!(
+            parse_forms_output("u\u{1f}p w \n"),
+            Some(("u".to_owned(), "p w ".to_owned()))
+        );
+        assert_eq!(parse_forms_output("no separator\n"), None);
     }
 }
