@@ -52,7 +52,7 @@ fn cargo_exposes_the_renamed_binary_to_integration_tests() {
     let binary = Path::new(env!("CARGO_BIN_EXE_SuperExplorer"));
     assert_eq!(
         binary.file_name().and_then(|name| name.to_str()),
-        Some("SuperExplorer.exe")
+        Some(format!("SuperExplorer{}", std::env::consts::EXE_SUFFIX).as_str())
     );
 }
 

@@ -12,7 +12,7 @@ use explorer_common::RoadmapLimits;
 use explorer_model::{Bookmarks, SessionStoreError};
 use serde::{Deserialize, Serialize};
 
-const BOOKMARK_DIRECTORY: &str = "RustGpuiExplorer\\bookmarks\\v1";
+const BOOKMARK_DIRECTORY: [&str; 3] = ["RustGpuiExplorer", "bookmarks", "v1"];
 const CURRENT_FILE: &str = "bookmarks.json";
 const BACKUP_FILE: &str = "bookmarks.last-known-good.json";
 const TEMP_FILE: &str = "bookmarks.pending.json";
@@ -67,7 +67,7 @@ impl WindowsBookmarkStore {
             SessionStoreError::Unavailable("LOCALAPPDATA is not available".to_owned())
         })?;
         Ok(Self::at_root(
-            PathBuf::from(local).join(BOOKMARK_DIRECTORY),
+            PathBuf::from(local).join(BOOKMARK_DIRECTORY.iter().collect::<PathBuf>()),
             limits,
         ))
     }

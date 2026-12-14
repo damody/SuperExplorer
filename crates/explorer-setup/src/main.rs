@@ -1,5 +1,5 @@
 //! `SuperExplorer` installer. The installer is Windows-only (self-extracting payload,
-//! registry, services); Linux packaging is a `.deb` / tarball (see docs/UBUNTU_SUPPORT_PLAN.md, L4).
+//! registry, services); Linux packaging is a `.deb` / tarball (see `docs/UBUNTU_SUPPORT_PLAN.md`, L4).
 
 #[cfg(windows)]
 mod setup_windows;

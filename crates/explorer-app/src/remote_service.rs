@@ -4521,6 +4521,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn remote_copy_immediately_pastes_through_internal_clipboard_to_local_folder() {
         let _clipboard_guard = REMOTE_FILE_CLIPBOARD_TEST_LOCK.lock().unwrap();
         let mut providers = RemoteProviderRegistry::default();
@@ -4566,6 +4567,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn adb_clipboard_pastes_to_sftp_and_other_registered_virtual_providers() {
         let _clipboard_guard = REMOTE_FILE_CLIPBOARD_TEST_LOCK.lock().unwrap();
         for provider_id in ["sftp", "archive"] {
@@ -4667,6 +4669,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn failed_virtual_upload_keeps_copy_clipboard_and_cleans_staging() {
         let _clipboard_guard = REMOTE_FILE_CLIPBOARD_TEST_LOCK.lock().unwrap();
         let observations = Arc::new(Mutex::new(Vec::new()));

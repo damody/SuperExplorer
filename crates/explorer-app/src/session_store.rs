@@ -14,7 +14,7 @@ use explorer_model::{
     SessionStore, SessionStoreError,
 };
 
-const STATE_DIRECTORY: &str = "RustGpuiExplorer\\state\\v1";
+const STATE_DIRECTORY: [&str; 3] = ["RustGpuiExplorer", "state", "v1"];
 const CURRENT_FILE: &str = "session.json";
 const BACKUP_FILE: &str = "session.last-known-good.json";
 const TEMP_FILE: &str = "session.pending.json";
@@ -39,7 +39,7 @@ impl WindowsSessionStore {
             SessionStoreError::Unavailable("LOCALAPPDATA is not available".to_owned())
         })?;
         Ok(Self::at_root(
-            PathBuf::from(local).join(STATE_DIRECTORY),
+            PathBuf::from(local).join(STATE_DIRECTORY.iter().collect::<PathBuf>()),
             limits,
         ))
     }

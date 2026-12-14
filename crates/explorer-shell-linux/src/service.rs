@@ -107,3 +107,89 @@ impl ExplorerService for LinuxShellService {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use explorer_model::{Generation, LocationDescriptor, TabId};
+
+    use super::*;
+
+    fn collect_until(
+        service: &LinuxShellService,
+        done: impl Fn(&ExplorerEvent) -> bool,
+    ) -> Vec<ExplorerEvent> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut events = Vec::new();
+        while Instant::now() < deadline {
+            match service.try_recv().expect("service alive") {
+                Some(event) => {
+                    let finished = done(&event);
+                    events.push(event);
+                    if finished {
+                        return events;
+                    }
+                }
+                None => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        panic!("no terminal event within 5s: {events:?}");
+    }
+
+    #[test]
+    fn navigate_streams_resolution_batches_and_one_terminal() {
+        let root = tempfile::tempdir().expect("temp dir");
+        for index in 0..300 {
+            std::fs::write(root.path().join(format!("file-{index}.txt")), b"x").expect("write");
+        }
+        let service = LinuxShellService::start().expect("start");
+        let context = RequestContext::new(TabId::new(), Generation::new(1));
+        service
+            .submit(ExplorerCommand::Navigate {
+                context,
+                location: LocationDescriptor::file_system(root.path()),
+            })
+            .expect("submit");
+        let events = collect_until(&service, |event| {
+            matches!(event, ExplorerEvent::DirectoryFinished { .. })
+        });
+        assert!(matches!(events[0], ExplorerEvent::LocationResolved { .. }));
+        let listed = events
+            .iter()
+            .map(|event| match event {
+                ExplorerEvent::DirectoryBatch { entries, .. } => entries.len(),
+                _ => 0,
+            })
+            .sum::<usize>();
+        assert_eq!(listed, 300);
+    }
+
+    #[test]
+    fn unported_commands_answer_with_their_typed_terminal() {
+        let service = LinuxShellService::start().expect("start");
+        let context = RequestContext::new(TabId::new(), Generation::new(1));
+        service
+            .submit(ExplorerCommand::ClearThumbnailCache { context })
+            .expect("submit");
+        let events = collect_until(&service, ExplorerEvent::is_terminal);
+        assert!(matches!(
+            events.last(),
+            Some(ExplorerEvent::ThumbnailCacheCleared { success: false, .. })
+        ));
+    }
+
+    #[test]
+    fn missing_folder_fails_navigation_without_panicking() {
+        let service = LinuxShellService::start().expect("start");
+        let context = RequestContext::new(TabId::new(), Generation::new(1));
+        service
+            .submit(ExplorerCommand::Navigate {
+                context,
+                location: LocationDescriptor::file_system("/nonexistent/superexplorer-l0"),
+            })
+            .expect("submit");
+        let events = collect_until(&service, ExplorerEvent::is_terminal);
+        assert!(matches!(events.last(), Some(ExplorerEvent::Failed { .. })));
+    }
+}

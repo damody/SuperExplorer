@@ -62,15 +62,29 @@ const fn runs_on_worker(command: &ExplorerCommand) -> bool {
 }
 
 fn run(command: &ExplorerCommand, context: RequestContext, service: &Arc<ServiceContext>) {
+    tracing::trace!(request_id = ?context.request_id, "shell-linux request started");
     let result = route(command, &context, service);
     service.unregister(context.request_id);
+    tracing::trace!(
+        request_id = ?context.request_id,
+        ok = result.is_ok(),
+        "shell-linux request finished"
+    );
     if let Err(error) = result {
-        let severity = if error.kind == ExplorerErrorKind::Cancellation {
-            ErrorSeverity::Warning
+        if error
+            .technical_detail
+            .starts_with(crate::errors::UNSUPPORTED_ON_LINUX_OPERATION_PREFIX)
+        {
+            // Icon/thumbnail requests arrive per row; unported subsystems must not flood the log.
+            tracing::debug!(operation = %error.operation, "command not yet supported on Linux");
         } else {
-            ErrorSeverity::Error
-        };
-        record_process_error(severity, "shell-linux", &error.operation, &error, Some(file!()));
+            let severity = if error.kind == ExplorerErrorKind::Cancellation {
+                ErrorSeverity::Warning
+            } else {
+                ErrorSeverity::Error
+            };
+            record_process_error(severity, "shell-linux", &error.operation, &error, Some(file!()));
+        }
         service.publish(terminal_failure(command, context, error));
     }
 }

@@ -5616,6 +5616,9 @@ impl ExplorerRoot {
                             };
                             integrated = integrated.saturating_add(1);
                             if !this.accepts_presentation_event(&event) {
+                                // A rejected terminal still ends its wait: default-app opens
+                                // finish with OperationFinished outside the Operation Center.
+                                this.busy.observe_event(&event);
                                 this.service_qos.observations_mut().record_stale_result();
                                 tracing::debug!(
                                     context = ?event.context(),
@@ -16364,6 +16367,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_integrated_image_preview_publishes_a_fitted_texture_and_drops_stale_pixels() {
         use crate::column_view::{
             ColumnHandlerPhase, ColumnPreviewRoute, column_handler_phase, integrated_preview_frame,
@@ -16507,6 +16511,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_selection_change_drops_stale_image_and_skips_offline_hydration() {
         let (mut root, entries) = preview_fixture_root();
         root.state
@@ -16753,6 +16758,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_preview_handler_bounds_follow_resize_and_dpi_and_accelerators_stay_scoped() {
         let (mut root, entries) = preview_fixture_root();
         let service = Arc::new(RecordingService::default());
@@ -16860,6 +16866,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_preview_handler_unloads_for_toggle_selection_tab_and_mode_and_recovers_after_timeout()
     {
         let (mut root, entries) = preview_fixture_root();
@@ -18050,6 +18057,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn navigation_drive_cache_misses_are_reloaded_once_and_failures_do_not_spin() {
         let service = Arc::new(RecordingService::default());
         let mut root = ExplorerRoot {

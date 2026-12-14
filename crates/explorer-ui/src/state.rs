@@ -3758,7 +3758,9 @@ impl AppViewState {
             .filter(|(_, extension)| is_mft_related_plugin(extension.package_id))
             .map(|(index, _)| index)
             .collect();
-        let draft = self.folder_options.as_mut().expect("draft remains open");
+        let Some(draft) = self.folder_options.as_mut() else {
+            return;
+        };
         for index in related {
             if let Some(flag) = draft.extension_enabled.get_mut(index) {
                 *flag = enabled;
@@ -10283,7 +10285,11 @@ fn recent_visits_path() -> Option<std::path::PathBuf> {
         return None;
     }
     explorer_common::paths::local_app_data().map(|root| {
-        std::path::PathBuf::from(root).join("RustGpuiExplorer\\history\\v1\\visits.json")
+        std::path::PathBuf::from(root).join(
+            ["RustGpuiExplorer", "history", "v1", "visits.json"]
+                .iter()
+                .collect::<std::path::PathBuf>(),
+        )
     })
 }
 
@@ -10393,7 +10399,13 @@ fn run_log_path() -> Option<std::path::PathBuf> {
         return None;
     }
     explorer_common::paths::local_app_data()
-        .map(|root| std::path::PathBuf::from(root).join("RustGpuiExplorer\\history\\v1\\runs.json"))
+        .map(|root| {
+            std::path::PathBuf::from(root).join(
+                ["RustGpuiExplorer", "history", "v1", "runs.json"]
+                    .iter()
+                    .collect::<std::path::PathBuf>(),
+            )
+        })
 }
 
 fn load_run_log() -> Vec<RunRecord> {
@@ -14689,6 +14701,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn default_state_has_real_tab_availability_and_token_values() {
         let mut state = AppViewState::default();
         assert_eq!(state.current_theme(), ThemeMode::Light);
@@ -16125,6 +16138,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_executable_drop_uses_ancestor_target_and_never_queues_copy() {
         use explorer_model::ExplorerCommand;
         let mut fixture = ancestor_column_fixture();
@@ -16156,6 +16170,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn left_drag_external_drop_routes_background_and_folder_to_typed_request() {
         let mut state = state_with_rows();
         state.queue_external_drop(
@@ -16226,6 +16241,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn left_drag_external_drop_rejects_self_descendant_and_same_parent_move_targets() {
         let mut state = state_with_rows();
         state.queue_external_drop(
@@ -16266,6 +16282,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn right_drag_requires_terminal_choice_and_rejects_changed_target_generation() {
         let mut state = state_with_rows();
         let allowed = explorer_model::TransferEffects {
@@ -16928,6 +16945,7 @@ mod tests {
         clippy::too_many_lines,
         reason = "one transactional navigation scenario covers Back success, Forward failure, and Up routing"
     )]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn back_forward_and_up_create_real_commands_and_commit_only_on_success() {
         let mut state = AppViewState::with_initial_location(explorer_model::HistoryEntry::new(
             explorer_model::LocationDescriptor::file_system(r"C:\fixture\A"),
@@ -17864,6 +17882,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn rows_create_folder_navigation_or_default_file_open_commands() {
         let mut current = state_with_rows();
         let command = current
@@ -18148,6 +18167,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn deleting_items_match_descendants_and_case_without_matching_sibling_prefixes() {
         use explorer_model::{ItemDescriptor, LocationDescriptor, ShellItemId};
         let deleting = vec![ItemDescriptor {
@@ -19583,6 +19603,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_preference_survives_unsupported_locations_and_alt_p_is_independent() {
         let mut local = AppViewState::default();
         local.set_drive_kind('C', explorer_model::DriveKind::Fixed);
@@ -19624,6 +19645,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_folder_click_navigates_without_treating_ancestors_as_the_current_folder() {
         let mut state = AppViewState::default();
         state.set_drive_kind('C', explorer_model::DriveKind::Fixed);
@@ -19654,6 +19676,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_archive_navigation_keeps_columns_and_previews_members_read_only() {
         use explorer_model::{
             DirectorySnapshot, DirectoryState, ExplorerCommand, ExplorerEvent, LocationDescriptor,
@@ -19783,6 +19806,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_file_open_uses_the_selected_item_and_default_application() {
         let mut state = state_with_rows();
         state.set_drive_kind('C', explorer_model::DriveKind::Fixed);
@@ -19832,6 +19856,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_reveals_the_active_folder_when_entering_a_deep_path() {
         let mut state = AppViewState::with_initial_location(explorer_model::HistoryEntry::new(
             explorer_model::LocationDescriptor::file_system(r"C:\a\b\c\d\e\f"),
@@ -19856,6 +19881,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_horizontal_navigation_uses_the_measured_file_surface() {
         let mut state = AppViewState::with_initial_location(explorer_model::HistoryEntry::new(
             explorer_model::LocationDescriptor::file_system(r"C:\a\b\c\d"),
@@ -20011,6 +20037,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_width_drag_clamps_one_column_and_cancels_when_stale() {
         let widths = |state: &AppViewState| {
             state
@@ -20245,6 +20272,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_vertical_offsets_clamp_to_each_columns_rows() {
         let mut state = prepared_column_scroll_state();
         let row = crate::column_view::COLUMN_ROW_HEIGHT;
@@ -20372,6 +20400,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_large_directory_materializes_only_the_visible_window() {
         const ENTRY_COUNT: usize = 100_000;
         const VIEWPORT: f32 = 240.0;
@@ -20722,6 +20751,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_vertical_navigation_reveals_the_focused_row() {
         let mut state = prepared_column_scroll_state();
         let row = crate::column_view::COLUMN_ROW_HEIGHT;
@@ -20806,6 +20836,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_preview_routes_image_folder_offline_and_multiple_without_false_loading() {
         let mut state = state_with_rows();
         state.set_drive_kind('C', explorer_model::DriveKind::Fixed);
@@ -20928,6 +20959,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_preview_tab_order_follows_the_integrated_preview_and_leaves_the_ordinary_pane_alone()
     {
         use crate::focus::{FocusDirection, FocusSurface};
@@ -21092,6 +21124,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_shift_ctrl_keyboard_and_clear_share_selection_preview_and_commands() {
         let mut state = AppViewState::with_initial_location(explorer_model::HistoryEntry::new(
             explorer_model::LocationDescriptor::file_system(r"C:\letters"),
@@ -21187,6 +21220,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_shift_and_ctrl_arrows_keep_selection_in_the_active_column() {
         let beta = explorer_model::LocationDescriptor::file_system(r"C:\alpha\beta");
         let alpha = explorer_model::LocationDescriptor::file_system(r"C:\alpha");
@@ -21336,6 +21370,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_ancestor_selection_keeps_parent_and_survives_tab_and_truncation() {
         let beta = explorer_model::LocationDescriptor::file_system(r"C:\alpha\beta");
         let alpha = explorer_model::LocationDescriptor::file_system(r"C:\alpha");
@@ -21594,6 +21629,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_clicked_folder_remains_the_f2_target_after_child_load() {
         for native_identity in [false, true] {
             let mut fixture = ancestor_column_fixture();
@@ -21692,6 +21728,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_vertical_scrollbar_drags_only_its_column_and_cancels_when_stale() {
         let mut fixture = ancestor_column_fixture();
         let state = &mut fixture.state;
@@ -21753,6 +21790,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_ancestor_commands_use_that_column_instead_of_the_rightmost_selection() {
         let mut fixture = ancestor_column_fixture();
         let state = &mut fixture.state;
@@ -21906,6 +21944,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_drag_open_and_drop_use_the_ancestor_identity() {
         let mut fixture = ancestor_column_fixture();
         let state = &mut fixture.state;
@@ -22031,6 +22070,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_paste_and_drop_use_the_selected_folder_not_the_rightmost_column() {
         let mut fixture = ancestor_column_fixture();
         let state = &mut fixture.state;
@@ -22123,6 +22163,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn cross_column_hover_drop_moves_the_child_file_into_the_ancestor_sibling() {
         let mut fixture = ancestor_column_fixture();
         let state = &mut fixture.state;
@@ -22213,6 +22254,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_refresh_reloads_ancestors_and_drops_a_missing_branch_child() {
         let mut fixture = ancestor_column_fixture();
         let state = &mut fixture.state;
@@ -22396,6 +22438,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_empty_current_folder_keeps_parent_and_does_not_look_ready() {
         let alpha = explorer_model::LocationDescriptor::file_system(r"C:\alpha");
         let mut state = AppViewState::with_initial_location(explorer_model::HistoryEntry::new(
@@ -22492,6 +22535,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_empty_ancestor_is_not_ready_when_cache_has_rows() {
         let mut state = AppViewState::with_initial_location(explorer_model::HistoryEntry::new(
             explorer_model::LocationDescriptor::file_system(r"C:\alpha"),
@@ -22538,6 +22582,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_loading_partial_keeps_rows_and_loading_status() {
         let location = explorer_model::LocationDescriptor::file_system(r"C:\alpha");
         let mut state = AppViewState::with_initial_location(explorer_model::HistoryEntry::new(
@@ -22597,6 +22642,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_error_with_previous_rows_is_not_an_empty_folder() {
         let location = explorer_model::LocationDescriptor::file_system(r"C:\alpha");
         let mut state = AppViewState::with_initial_location(explorer_model::HistoryEntry::new(
@@ -22680,6 +22726,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_error_without_rows_is_not_ready_and_parent_stays_usable() {
         let alpha = explorer_model::LocationDescriptor::file_system(r"C:\alpha");
         let mut state = AppViewState::with_initial_location(explorer_model::HistoryEntry::new(
@@ -22716,6 +22763,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_refresh_after_removed_folder_does_not_revive_descendants() {
         let gamma = explorer_model::LocationDescriptor::file_system(r"C:\alpha\beta\gamma");
         let alpha = explorer_model::LocationDescriptor::file_system(r"C:\alpha");
@@ -22849,6 +22897,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_auxiliary_loads_follow_the_visible_strip_until_one_terminal() {
         let mut state = AppViewState::with_initial_location(explorer_model::HistoryEntry::new(
             explorer_model::LocationDescriptor::file_system(r"C:\a\b\c\d\e\f"),
@@ -23046,6 +23095,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_inactive_terminal_preserves_the_active_tab_branch() {
         let parent = explorer_model::LocationDescriptor::file_system(r"C:\a");
         let current = explorer_model::LocationDescriptor::file_system(r"C:\a\b");
@@ -23164,6 +23214,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_tab_loads_survive_switch_close_and_details() {
         let mut state = AppViewState::with_initial_location(explorer_model::HistoryEntry::new(
             explorer_model::LocationDescriptor::file_system(r"C:\a\b\c\d\e\f"),
@@ -23300,6 +23351,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_cycle_identity_event_keeps_the_ancestor() {
         let mut state = AppViewState::with_initial_location(explorer_model::HistoryEntry::new(
             explorer_model::LocationDescriptor::file_system(r"C:\a\b"),
@@ -23598,6 +23650,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_stale_cycle_reply_does_not_navigate_after_intent_changes() {
         let mut kept = arm_column_cycle(1);
         assert_eq!(
@@ -24044,6 +24097,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_creation_uses_the_active_column_unfiltered_snapshot() {
         let beta = explorer_model::LocationDescriptor::file_system(r"C:\alpha\beta");
         let alpha = explorer_model::LocationDescriptor::file_system(r"C:\alpha");
@@ -24163,6 +24217,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_columns_command_stays_disabled_on_unsupported_locations() {
         let mut state = AppViewState::default();
         state.set_drive_kind('C', explorer_model::DriveKind::Fixed);
@@ -24472,6 +24527,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_every_level_uses_the_filtered_sorted_order() {
         const HIDDEN: u32 = 0x2;
         const SYSTEM: u32 = 0x4;
@@ -25724,6 +25780,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn successful_delete_invalidates_the_source_parent_even_before_watcher_delivery() {
         let mut state = AppViewState::default();
         let parent = explorer_model::LocationDescriptor::file_system(r"C:\fixture");

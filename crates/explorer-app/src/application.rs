@@ -4798,12 +4798,7 @@ impl ApplicationLifecycle {
         } else {
             configured_initial_location(initial_path)?
         };
-        let fallback_location = initial_location.clone().unwrap_or_else(|| {
-            explorer_model::HistoryEntry::new(
-                explorer_model::LocationDescriptor::file_system(r"C:\"),
-                "This PC",
-            )
-        });
+        let fallback_location = initial_location.clone().unwrap_or_else(default_fallback_location);
         let mut session_window_id = explorer_model::PersistedWindowId::generate();
         let (restored_tabs, restored_placement) = if let Some(window_id) = restore_window_id {
             if visual_fixture.is_none() {
@@ -6519,6 +6514,9 @@ fn explorer_root(
             restored,
         )
     } else {
+        // AppViewState's built-in default is `C:\`; Linux opens the home folder instead.
+        #[cfg(not(windows))]
+        let initial_location = initial_location.or_else(|| Some(default_fallback_location()));
         match initial_location {
             Some(initial) => ExplorerRoot::with_service_drag_threshold_and_initial_location(
                 tokens,
@@ -6805,12 +6803,7 @@ fn load_session_restore(
             placement,
         };
     }
-    let fallback = configured.unwrap_or_else(|| {
-        explorer_model::HistoryEntry::new(
-            explorer_model::LocationDescriptor::file_system(r"C:\"),
-            "This PC",
-        )
-    });
+    let fallback = configured.unwrap_or_else(default_fallback_location);
     let windows = plan
         .windows
         .iter()
@@ -6840,6 +6833,28 @@ fn load_session_window(
         .iter()
         .find(|window| window.window_id == window_id)?;
     plan_session_window(persisted, fallback)
+}
+
+
+/// Location used when neither the command line nor the saved session names one.
+#[cfg(windows)]
+fn default_fallback_location() -> explorer_model::HistoryEntry {
+    explorer_model::HistoryEntry::new(
+        explorer_model::LocationDescriptor::file_system(r"C:\"),
+        "This PC",
+    )
+}
+
+/// Location used when neither the command line nor the saved session names one.
+#[cfg(not(windows))]
+fn default_fallback_location() -> explorer_model::HistoryEntry {
+    let home = std::env::var_os("HOME")
+        .filter(|home| std::path::Path::new(home).is_absolute())
+        .map_or_else(|| "/".to_owned(), |home| home.to_string_lossy().into_owned());
+    let title = std::path::Path::new(&home)
+        .file_name()
+        .map_or_else(|| home.clone(), |name| name.to_string_lossy().into_owned());
+    explorer_model::HistoryEntry::new(explorer_model::LocationDescriptor::file_system(home), title)
 }
 
 const fn should_restore_saved_tabs(configured: Option<&explorer_model::HistoryEntry>) -> bool {
@@ -9292,6 +9307,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn folder_size_batch_preserves_visible_order_and_one_view_generation() {
         let first = RequestContext::new(TabId::new(), Generation::new(1));
         let second = RequestContext::new(TabId::new(), Generation::new(2));
@@ -9337,6 +9353,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn focused_folder_size_generation_is_claimed_before_earlier_directories() {
         let tab = TabId::new();
         let drive = RequestContext::new(tab, Generation::new(1));
@@ -9375,6 +9392,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn enqueueing_a_focused_folder_preempts_in_flight_drive_scans() {
         let tab = TabId::new();
         let drive = RequestContext::new(tab, Generation::new(1));
