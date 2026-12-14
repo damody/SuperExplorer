@@ -315,3 +315,5 @@ status-paste-unsupported = Nem illeszthető be: a vágólap nem tartalmaz támog
 status-paste-orphaned = Nem illeszthető be: a fájlok forrásalkalmazása bezárult, ezért a vágólap már nem tartalmazza őket. Másolja át őket újra.
 status-paste-modal = Nem illeszthető be: először zárja be az aktív párbeszédablakot.
 status-paste-focus = Ide nem illeszthetők be fájlok: először fókuszáljon a célhely fájllistájára.
+status-mount-ejected = { $name } kiadva, biztonságosan eltávolítható.
+status-mount-eject-failed = { $name } nem adható ki: { $reason }

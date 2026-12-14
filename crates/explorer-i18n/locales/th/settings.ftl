@@ -146,3 +146,6 @@ settings-cache-inspector-close = ปิด
 settings-cache-inspector-empty = แคชนี้ว่างเปล่า
 settings-cache-inspector-count = { $count } รูปภาพ
 settings-cache-inspector-truncated = กำลังแสดง { $count } รูปภาพแรก
+settings-search-engine-plocate = ดัชนี plocate
+settings-search-engine-unsupported-plocate = ไม่ได้ติดตั้ง plocate หรือฐานข้อมูลของมัน
+settings-search-engine-unsupported-mft-linux = ดัชนี MFT มีเฉพาะในโวลุ่ม NTFS ของ Windows

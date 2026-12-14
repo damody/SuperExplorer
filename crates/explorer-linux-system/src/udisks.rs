@@ -5,6 +5,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 use zbus::{
@@ -64,7 +65,13 @@ pub fn unmount(target: &UnmountTarget, action: UnmountAction) -> Result<UnmountM
                     } else {
                         "power-off"
                     };
-                    let _ = run(&["udisksctl".into(), detach.into(), "-b".into(), device]);
+                    let _ = run(&[
+                        "udisksctl".into(),
+                        detach.into(),
+                        "--no-user-interaction".into(),
+                        "-b".into(),
+                        device,
+                    ]);
                 }
                 return Ok(UnmountMethod::Command(command.join(" ")));
             }
@@ -83,6 +90,7 @@ pub fn fallback_commands(target: &UnmountTarget) -> Vec<Vec<String>> {
         commands.push(vec![
             "udisksctl".into(),
             "unmount".into(),
+            "--no-user-interaction".into(),
             "-b".into(),
             device,
         ]);
@@ -101,28 +109,49 @@ pub fn fallback_commands(target: &UnmountTarget) -> Vec<Vec<String>> {
     commands
 }
 
+/// Longest a fallback command may run; a hung FUSE daemon or network share must not
+/// keep the caller waiting forever.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+
 fn run(command: &[String]) -> Result<(), String> {
     let Some((program, arguments)) = command.split_first() else {
         return Err("empty command".into());
     };
-    let output = Command::new(program)
+    let mut child = Command::new(program)
         .args(arguments)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|error| format!("{program}: {error}"))?;
-    if output.status.success() {
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() > COMMAND_TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{}: timed out", command.join(" ")));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(error) => return Err(format!("{program}: {error}")),
+        }
+    };
+    if status.success() {
         Ok(())
     } else {
-        Err(format!(
-            "{}: {}",
-            command.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
+        }
+        Err(format!("{}: {}", command.join(" "), stderr.trim()))
     }
 }
 
+/// Every call is non-interactive: an unmount from the file manager must never pop a
+/// polkit password dialog; it fails instead and the error is shown.
 fn no_options() -> HashMap<&'static str, Value<'static>> {
-    HashMap::new()
+    HashMap::from([("auth.no_user_interaction", Value::Bool(true))])
 }
 
 fn udisks_unmount(device: &Path, action: UnmountAction) -> Result<(), String> {
@@ -141,7 +170,12 @@ fn udisks_unmount(device: &Path, action: UnmountAction) -> Result<(), String> {
     if action == UnmountAction::Unmount {
         return Ok(());
     }
-    eject_block(&connection, &block)
+    // The filesystem is unmounted and safe to remove; detaching the drive is best effort
+    // (a loop device set up by `udisksctl loop-setup` usually auto-clears anyway).
+    if let Err(error) = eject_block(&connection, &block) {
+        tracing::info!(%error, device = %device.display(), "unmounted; eject step skipped");
+    }
+    Ok(())
 }
 
 fn eject_block(connection: &Connection, block: &OwnedObjectPath) -> Result<(), String> {
@@ -248,7 +282,16 @@ mod tests {
             fs_type: "vfat".into(),
         };
         let commands = fallback_commands(&target);
-        assert_eq!(commands[0], ["udisksctl", "unmount", "-b", "/dev/sdb1"]);
+        assert_eq!(
+            commands[0],
+            [
+                "udisksctl",
+                "unmount",
+                "--no-user-interaction",
+                "-b",
+                "/dev/sdb1"
+            ]
+        );
         assert_eq!(commands[1], ["gio", "mount", "-u", "/media/u/USB"]);
         assert_eq!(commands.last().unwrap(), &["umount", "/media/u/USB"]);
     }

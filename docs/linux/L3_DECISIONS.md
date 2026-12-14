@@ -21,3 +21,35 @@
 
 ## explorer-search 的跨平台修正
 - `LazyIndex::cached_entries` 的子路徑前綴寫死 `\`，Linux 上兩個測試失敗；改成 `std::path::MAIN_SEPARATOR`（Windows 結果不變）。
+
+## 第二階段接線決策
+
+- **Navigate 命名空間根**（`explorer-shell-linux/src/mounts.rs`）：`fs_enum::navigate` 開頭先問
+  `mounts::navigate_namespace`。`shell:MyComputerFolder` 列出 XDG 資料夾＋可見掛載（含容量）；該分頁登記到
+  mountinfo `POLLPRI` 監看，掛載表一變就送 `DirectoryDelta::Overflow` 讓 UI 重新整理（插拔隨身碟即時反映）。
+  `shell:Downloads` 等轉成對應的 XDG 路徑再列舉；`shell:Libraries`、圖庫等回「這個位置在 Linux 上不提供」；
+  `shell:RecycleBinFolder` 交 L1。標題依 `LC_ALL`/`LC_MESSAGES`/`LANG` 選 Fluent 語系（服務端拿不到 UI 語系設定）。
+- **搜尋引擎**：不新增 `SearchEnginePreference` 變體（會牽動 Windows 的設定序列化與窮舉 match）。Linux 上
+  「Everything」那一格由 plocate 承擔，設定視窗在 Linux 顯示為「plocate 索引」；沒裝 plocate 或資料庫時停用並說明。
+  MFT 在 Linux 顯示「MFT 索引只存在於 Windows 的 NTFS 磁碟區」。plocate 結果以 `SearchBackend::LocalIndex` 回報。
+- **StartSearch / DiscoverLockOwners / CloseLockOwners** 加入 `dispatch::runs_on_worker`，在 request 執行緒跑。
+- **資料夾大小**：`platform/linux/mft_query.rs` 的 `query_folders_batch` 改用 `FolderSizeIndex::shared()`，
+  `directory_count` 加 1（MFT 聚合含資料夾本身，UI 會減 1）。讀不到的子資料夾當作 `du` 以一般使用者執行的結果，
+  回報為精確值（`partial=false`）；若標 partial，UI 會重試後改走同樣讀不到的遞迴掃描，最後什麼都不顯示。
+  狀態列在 Linux 顯示「Folder size: inotify index」。
+- **主題**：gpui_linux 已直接追 portal `color-scheme`。portal 回「無偏好」時（非 GNOME 桌面、portal 缺席）由
+  app 背景執行緒每 3 秒讀 `theme::detect()`（gsettings `color-scheme`、`gtk-theme` 名稱）寫入
+  `explorer_ui::theme::set_platform_dark_hint`，`windows_dark_from_appearance` 取「GPUI 深色 或 平台提示」。
+  Windows 不設這個提示，行為不變。高對比：portal `contrast`=1 或 gsettings `a11y.interface high-contrast`
+  → 套 Windows「高對比黑／白」配色。
+- **快速存取首次匯入**：`snapshot_windows_explorer_pinned_folders` 在 Linux 匯入 GTK bookmarks（仍存在的資料夾）。
+- **導覽窗格**：不改 Windows 的樹建構；Linux 對同一棵樹做後處理（`navigation_pane_linux.rs`）：拿掉圖庫、OneDrive、
+  媒體櫃、網路、WSL、磁碟代號列；桌面／下載…改指 XDG 路徑（停用或不存在就不列）；「此電腦」下加每個掛載點
+  （`/` 顯示「檔案系統」）。掛載資訊 2 秒快取、不做 `statvfs`（死掉的網路掛載不會卡住繪製）。
+- **退出**：可卸載的掛載列右側顯示 ⏏；點擊 → `ExplorerAction::EjectNavigationMount` → 背景執行
+  `udisks::unmount(Eject)`，結果用狀態提示顯示。所有 UDisks2 呼叫帶 `auth.no_user_interaction=true`、
+  `udisksctl` 帶 `--no-user-interaction`、外部指令 20 秒逾時：檔案管理員的卸載永遠不跳 polkit 密碼視窗，
+  需要授權時直接失敗並顯示原因。卸載成功後的退出／斷電／刪 loop 為盡力而為，失敗不影響「已可安全移除」。
+- **內容視窗**：Linux 沒有 Shell 屬性頁，本機單一項目的「內容」改開既有的 POSIX 權限視窗（原本給 SFTP/ADB 用），
+  rwx 勾選經 `FileOperationKind::SetUnixMode`（L1 的檔案操作）套用；另顯示擁有者、群組、symlink 目標
+  （目標不存在標示「不存在」）、非擁有者時提示「只有擁有者可以變更這些權限」。

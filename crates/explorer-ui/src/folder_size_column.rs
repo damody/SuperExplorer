@@ -148,6 +148,9 @@ impl FolderSizeBackendStatusV1 {
             (Self::Idle, _) => return None,
             (Self::HostCache, false) => "Folder size: Host cache",
             (Self::HostCache, true) => "Folder size: Host cache...",
+            // Linux serves the same slot from the inotify folder index.
+            (Self::MftService, false) if cfg!(target_os = "linux") => "Folder size: inotify index",
+            (Self::MftService, true) if cfg!(target_os = "linux") => "Folder size: inotify index...",
             (Self::MftService, false) => "Folder size: MFT service",
             (Self::MftService, true) => "Folder size: MFT service...",
             (Self::MftUnavailable, _) => "Folder size: MFT unavailable",
@@ -1009,7 +1012,11 @@ mod tests {
     fn backend_status_labels_include_active_work() {
         assert_eq!(
             FolderSizeBackendStatusV1::MftService.label(true),
-            Some("Folder size: MFT service...")
+            Some(if cfg!(target_os = "linux") {
+                "Folder size: inotify index..."
+            } else {
+                "Folder size: MFT service..."
+            })
         );
         assert_eq!(
             FolderSizeBackendStatusV1::MftUnavailable.label(true),

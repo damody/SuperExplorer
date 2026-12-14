@@ -92,3 +92,6 @@ settings-search-engine-unsupported-file-enumeration = This location is not a loc
 settings-search-engine-pick-supported = Choose an available search engine before applying
 settings-enable-mft = Enable MFT
 settings-search-engine-unsupported-mft-disabled = MFT is turned off
+settings-search-engine-plocate = plocate index
+settings-search-engine-unsupported-plocate = plocate or its database is not installed
+settings-search-engine-unsupported-mft-linux = MFT indexes exist only on Windows NTFS volumes

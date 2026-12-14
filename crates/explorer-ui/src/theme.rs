@@ -1,5 +1,21 @@
 //! Typed semantic colors shared by every Explorer UI surface.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Platform dark-mode hint for desktops the GPUI platform cannot read directly
+/// (Linux without a portal color-scheme preference). Never set on Windows.
+static PLATFORM_DARK_HINT: AtomicBool = AtomicBool::new(false);
+
+/// Records the platform's own dark-mode reading; the next frame applies it.
+pub fn set_platform_dark_hint(dark: bool) {
+    PLATFORM_DARK_HINT.store(dark, Ordering::Relaxed);
+}
+
+/// Last platform dark-mode hint (`false` when no platform monitor runs).
+pub fn platform_dark_hint() -> bool {
+    PLATFORM_DARK_HINT.load(Ordering::Relaxed)
+}
+
 /// An sRGB color with an explicit alpha channel.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rgba8 {

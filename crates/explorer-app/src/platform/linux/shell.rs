@@ -18,7 +18,7 @@ use explorer_model::{
     CancellationToken, ClipboardMode, DragEffect, ExplorerCommand, ExplorerEvent, ExplorerService,
     ExplorerServiceError, ItemDescriptor, LocationDescriptor, LockOwner,
     LockOwnerDiscoveryRequest, LockOwnerDiscoveryTerminal, PersistedQuickAccessPin,
-    SearchEngineAvailability, SearchEngineFacts, ShellNewItemDescriptor,
+    SearchEngineAvailability, ShellNewItemDescriptor,
 };
 use explorer_shell_linux::LinuxShellService;
 
@@ -275,7 +275,7 @@ pub fn show_owned_popup_menu_with_persistence(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Lock owners. TODO(L3): `/proc/*/fd`, `/proc/*/cwd`, `/proc/*/maps`.
+// Lock owners: `/proc/*/fd`, `/proc/*/cwd`, `/proc/*/maps` (explorer-linux-system).
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CurrentDirectoryOwnerMatch {
@@ -291,33 +291,71 @@ pub enum CurrentDirectoryOwnerBatchTerminal {
     Unavailable(ExplorerError),
 }
 
+/// Processes holding each directory (cwd, open files, or maps inside it).
 pub fn discover_current_directory_owners_read_only(
-    _resources: &[PathBuf],
-    _is_cancelled: &(dyn Fn() -> bool + Sync),
-    _deadline: Option<Instant>,
+    resources: &[PathBuf],
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+    deadline: Option<Instant>,
 ) -> CurrentDirectoryOwnerBatchTerminal {
-    CurrentDirectoryOwnerBatchTerminal::Unavailable(unsupported("discover lock owners", "L3"))
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(10));
+    let mut matches = Vec::new();
+    for (resource_index, resource) in resources.iter().enumerate() {
+        match explorer_linux_system::lock_owners::discover(
+            std::slice::from_ref(resource),
+            deadline,
+            &|| is_cancelled(),
+        ) {
+            Some(owners) => {
+                if !owners.is_empty() {
+                    matches.push(CurrentDirectoryOwnerMatch {
+                        resource_index,
+                        owners,
+                    });
+                }
+            }
+            None if is_cancelled() => return CurrentDirectoryOwnerBatchTerminal::Cancelled,
+            None => return CurrentDirectoryOwnerBatchTerminal::DeadlineElapsed,
+        }
+    }
+    CurrentDirectoryOwnerBatchTerminal::Complete(matches)
 }
 
+/// Discover-only `/proc` scan used by the extension composition root. No process-control
+/// operation is reachable through this function.
 pub fn discover_lock_owners_read_only(
-    _request: &LockOwnerDiscoveryRequest,
-    _cancellation: &CancellationToken,
+    request: &LockOwnerDiscoveryRequest,
+    cancellation: &CancellationToken,
 ) -> LockOwnerDiscoveryTerminal {
-    LockOwnerDiscoveryTerminal::Failed(unsupported("discover lock owners", "L3"))
+    let paths: Vec<PathBuf> = request
+        .resources
+        .iter()
+        .filter_map(|resource| resource.path().map(ToOwned::to_owned))
+        .collect();
+    if paths.is_empty() {
+        return LockOwnerDiscoveryTerminal::Empty;
+    }
+    match explorer_linux_system::lock_owners::discover(
+        &paths,
+        Instant::now() + Duration::from_secs(10),
+        &|| cancellation.is_cancelled(),
+    ) {
+        Some(owners) if owners.is_empty() => LockOwnerDiscoveryTerminal::Empty,
+        Some(owners) => LockOwnerDiscoveryTerminal::Ready(owners),
+        None if cancellation.is_cancelled() => LockOwnerDiscoveryTerminal::Cancelled,
+        None => LockOwnerDiscoveryTerminal::DeadlineElapsed,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Search, folder index, caches.
 
-/// MFT and Everything do not exist on Linux; file enumeration works for local paths.
-/// TODO(L3): optional `plocate`.
+/// MFT does not exist on Linux; the Everything slot is plocate (when installed with a
+/// database); file enumeration works for local paths.
 pub fn probe_search_engine_availability(location: &LocationDescriptor) -> SearchEngineAvailability {
-    SearchEngineAvailability::from_facts(SearchEngineFacts {
-        has_local_filesystem_path: location.path().is_some(),
-        everything_available: false,
-        mft_index_available: false,
-    })
-    .for_location(location)
+    explorer_linux_system::search::engine_availability(
+        location,
+        explorer_linux_system::search::plocate_available().is_some(),
+    )
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -416,11 +454,22 @@ pub fn registered_shell_new_items_in_worker() -> Vec<ShellNewItemDescriptor> {
     Vec::new()
 }
 
-/// TODO(L3): import GTK bookmarks (`~/.config/gtk-3.0/bookmarks`) into Quick Access.
+/// First-launch Quick Access seed: the GTK bookmarks (`~/.config/gtk-3.0/bookmarks`) that
+/// Nautilus and the GTK file chooser share, keeping only folders that still exist.
 ///
 /// # Errors
 ///
-/// Never fails on Linux; there are no File Explorer pins to import.
+/// Never fails; an unreadable bookmarks file imports nothing.
 pub fn snapshot_windows_explorer_pinned_folders() -> Result<Vec<PersistedQuickAccessPin>, String> {
-    Ok(Vec::new())
+    let home = explorer_linux_system::xdg_dirs::home_dir();
+    Ok(explorer_linux_system::bookmarks::load(&home)
+        .into_iter()
+        .filter(|bookmark| bookmark.path.is_dir())
+        .zip(0_u32..)
+        .map(|(bookmark, order)| PersistedQuickAccessPin {
+            location: LocationDescriptor::file_system(bookmark.path),
+            display_name: bookmark.label,
+            order,
+        })
+        .collect())
 }

@@ -246,3 +246,5 @@ chrome-show-proportional-bar = Proportionale Leiste anzeigen
 chrome-show-comment-blank-detail = Kommentare und Leerzeilen anzeigen
 chrome-tab-strip-vscroll = Vertikale Bildlaufleiste der Registerkartenleiste
 chrome-new-bookmark-toolbar-folder = Neuer Ordner in der Lesezeichen-Symbolleiste
+nav-file-system = Dateisystem
+nav-eject = Auswerfen

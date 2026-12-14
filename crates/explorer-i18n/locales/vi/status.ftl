@@ -315,3 +315,5 @@ status-paste-unsupported = Không thể dán: khay nhớ tạm không chứa t�
 status-paste-orphaned = Không thể dán: ứng dụng đã sao chép các tệp đã đóng nên khay nhớ tạm không còn giữ chúng. Hãy sao chép lại.
 status-paste-modal = Không thể dán: hãy đóng hộp thoại đang hoạt động trước.
 status-paste-focus = Không thể dán tệp vào đây: hãy đặt tiêu điểm vào danh sách tệp đích trước.
+status-mount-ejected = Đã đẩy { $name } ra, có thể tháo an toàn.
+status-mount-eject-failed = Không thể đẩy { $name } ra: { $reason }

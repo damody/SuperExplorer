@@ -246,3 +246,5 @@ chrome-auto-size-column = 自动调整此列宽度
 chrome-auto-size-all-columns = 自动调整所有列宽度
 chrome-show-proportional-bar = 显示比例条
 chrome-show-comment-blank-detail = 显示注释与空行明细
+nav-file-system = 文件系统
+nav-eject = 弹出

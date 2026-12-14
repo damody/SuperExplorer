@@ -6808,6 +6808,23 @@ fn folder_options_search_engine_group(
     catalog: Catalog,
     on_action: Option<ActionCallback>,
 ) -> impl IntoElement {
+    /// Label and unavailable-hint keys for the index engine slot: Everything on
+    /// Windows, plocate on Linux (the preference value is shared).
+    #[cfg(target_os = "linux")]
+    const SEARCH_INDEX_ENGINE_KEYS: (&str, &str) = (
+        "settings-search-engine-plocate",
+        "settings-search-engine-unsupported-plocate",
+    );
+    #[cfg(not(target_os = "linux"))]
+    const SEARCH_INDEX_ENGINE_KEYS: (&str, &str) = (
+        "settings-search-engine-everything",
+        "settings-search-engine-unsupported-everything",
+    );
+    /// MFT exists only on Windows; Linux says so instead of blaming the location.
+    #[cfg(target_os = "linux")]
+    const SEARCH_MFT_UNSUPPORTED_KEY: &str = "settings-search-engine-unsupported-mft-linux";
+    #[cfg(not(target_os = "linux"))]
+    const SEARCH_MFT_UNSUPPORTED_KEY: &str = "settings-search-engine-unsupported-mft";
     let label = catalog.t("settings-search-engine");
     div()
         .id("folder-options-search-engine")
@@ -6826,8 +6843,8 @@ fn folder_options_search_engine_group(
         )
         .child(folder_option_search_engine_radio(
             "folder-option-search-engine-everything",
-            catalog.t("settings-search-engine-everything"),
-            catalog.t("settings-search-engine-unsupported-everything"),
+            catalog.t(SEARCH_INDEX_ENGINE_KEYS.0),
+            catalog.t(SEARCH_INDEX_ENGINE_KEYS.1),
             selected == explorer_model::SearchEnginePreference::Everything,
             availability
                 .support(explorer_model::SearchEnginePreference::Everything)
@@ -6842,7 +6859,7 @@ fn folder_options_search_engine_group(
             "folder-option-search-engine-mft",
             catalog.t("settings-search-engine-mft"),
             catalog.t(if mft_enabled {
-                "settings-search-engine-unsupported-mft"
+                SEARCH_MFT_UNSUPPORTED_KEY
             } else {
                 "settings-search-engine-unsupported-mft-disabled"
             }),
@@ -13045,6 +13062,10 @@ fn navigation_item_row(
     let toggle_callback = on_action.clone();
     let context_location = item.location.clone();
     let context_callback = on_action.clone();
+    let eject_target = (available && crate::navigation_pane::is_ejectable_mount(&item))
+        .then(|| on_action.clone().zip(item.location.clone()))
+        .flatten();
+    let eject_selector = format!("navigation-eject-{}", item.id);
     let row = div()
         .id(row_element_id)
         .debug_selector({
@@ -13157,7 +13178,32 @@ fn navigation_item_row(
                 ExplorerIcon::Pin,
                 tokens,
             )))
-        });
+        })
+        .when_some(eject_target, |element, (callback, location)| {
+                element.child(
+                    div()
+                        .id(format!("navigation-eject-{index}"))
+                        .debug_selector(move || eject_selector.clone())
+                        .role(Role::Button)
+                        .aria_label(catalog.t("nav-eject"))
+                        .flex_none()
+                        .px(px(4.0))
+                        .rounded(px(3.0))
+                        .text_color(colors.text_secondary.to_gpui())
+                        .hover(move |style| style.bg(colors.control_hover.to_gpui()))
+                        .child("⏏")
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            callback(
+                                &ExplorerAction::EjectNavigationMount {
+                                    location: location.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        }),
+                )
+            });
     row.when_some(
         available.then_some(()).zip(on_action).zip(location),
         |element, (((), callback), location)| {

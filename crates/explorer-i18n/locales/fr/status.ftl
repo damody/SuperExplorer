@@ -315,3 +315,5 @@ status-paste-unsupported = Collage impossible : le presse-papiers ne contient au
 status-paste-orphaned = Collage impossible : l’application d’où proviennent les fichiers a été fermée, le presse-papiers ne les contient donc plus. Copiez-les à nouveau.
 status-paste-modal = Collage impossible : fermez d’abord la boîte de dialogue active.
 status-paste-focus = Impossible de coller des fichiers ici : placez d’abord le focus sur la liste de fichiers de destination.
+status-mount-ejected = { $name } a été éjecté et peut être retiré en toute sécurité.
+status-mount-eject-failed = Impossible d'éjecter { $name } : { $reason }

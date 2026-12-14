@@ -232,6 +232,10 @@ pub enum ExplorerAction {
     ToggleNavigationNode {
         location: explorer_model::LocationDescriptor,
     },
+    /// Unmounts and ejects a removable/network mount shown in the Linux navigation pane.
+    EjectNavigationMount {
+        location: explorer_model::LocationDescriptor,
+    },
     ShowNavigationContextMenu {
         location: Option<explorer_model::LocationDescriptor>,
         owner_window: u64,
@@ -895,6 +899,7 @@ impl ExplorerAction {
             Self::ActivateBreadcrumbChild { .. } => "ActivateBreadcrumbChild",
             Self::ActivateNavigationItem { .. } => "ActivateNavigationItem",
             Self::ToggleNavigationNode { .. } => "ToggleNavigationNode",
+            Self::EjectNavigationMount { .. } => "EjectNavigationMount",
             Self::ShowNavigationContextMenu { .. } => "ShowNavigationContextMenu",
             Self::CloseNavigationFallbackContextMenu => "CloseNavigationFallbackContextMenu",
             Self::OpenNavigationInNewTab { .. } => "OpenNavigationInNewTab",
@@ -1763,6 +1768,7 @@ fn action_available(state: &AppViewState, action: &ExplorerAction) -> bool {
         | ExplorerAction::ActivateBreadcrumbChild { .. } => true,
         ExplorerAction::ActivateNavigationItem { .. }
         | ExplorerAction::ToggleNavigationNode { .. }
+        | ExplorerAction::EjectNavigationMount { .. }
         | ExplorerAction::ShowNavigationContextMenu { .. }
         | ExplorerAction::CloseNavigationFallbackContextMenu
         | ExplorerAction::OpenNavigationInNewTab { .. } => true,
@@ -2233,6 +2239,10 @@ fn apply_action(state: &mut AppViewState, action: ExplorerAction) -> FocusSurfac
         ExplorerAction::ToggleNavigationNode { location } => {
             state.set_navigation_focus(location.clone());
             let _ = state.toggle_navigation_node(location);
+            state.focus(FocusSurface::NavigationPane);
+            FocusSurface::NavigationPane
+        }
+        ExplorerAction::EjectNavigationMount { .. } => {
             state.focus(FocusSurface::NavigationPane);
             FocusSurface::NavigationPane
         }

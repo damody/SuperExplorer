@@ -146,3 +146,6 @@ settings-cache-inspector-close = Zamknij
 settings-cache-inspector-empty = Ta pamięć podręczna jest pusta
 settings-cache-inspector-count = Obrazy: { $count }
 settings-cache-inspector-truncated = Pokazano pierwsze obrazy: { $count }
+settings-search-engine-plocate = Indeks plocate
+settings-search-engine-unsupported-plocate = plocate lub jego baza danych nie jest zainstalowana
+settings-search-engine-unsupported-mft-linux = Indeksy MFT istnieją tylko na woluminach NTFS systemu Windows

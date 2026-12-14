@@ -246,3 +246,5 @@ chrome-show-proportional-bar = Arányos sáv megjelenítése
 chrome-show-comment-blank-detail = Megjegyzések és üres sorok megjelenítése
 chrome-tab-strip-vscroll = Lapsáv függőleges görgetősávja
 chrome-new-bookmark-toolbar-folder = Új könyvjelzősáv-mappa
+nav-file-system = Fájlrendszer
+nav-eject = Kiadás

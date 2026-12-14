@@ -42,8 +42,8 @@ pub fn engine_availability(
 }
 
 /// Localization ids explaining why an engine is disabled on Linux.
-pub const LOCATE_UNSUPPORTED_HINT: &str = "settings-search-engine-linux-plocate";
-pub const MFT_UNSUPPORTED_HINT: &str = "settings-search-engine-linux-mft";
+pub const LOCATE_UNSUPPORTED_HINT: &str = "settings-search-engine-unsupported-plocate";
+pub const MFT_UNSUPPORTED_HINT: &str = "settings-search-engine-unsupported-mft-linux";
 
 /// Finds `program` on `PATH`.
 pub fn find_on_path(program: &str) -> Option<PathBuf> {
