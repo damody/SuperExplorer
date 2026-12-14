@@ -12,5 +12,6 @@ pub mod launch;
 pub mod mime;
 pub mod mimeapps;
 pub mod raster;
+pub mod shell;
 pub mod thumbnail;
 pub mod xdg;

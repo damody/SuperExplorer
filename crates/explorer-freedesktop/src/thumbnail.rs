@@ -1203,8 +1203,9 @@ fn remove_dir_if_present(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Deletes `fail/superexplorer`; with `only_ours == false` also every `*.png` file directly in
-/// the size bucket directories under `cache_root`.
+/// Deletes `fail/superexplorer` and the shared-cache thumbnails this application wrote
+/// (`Software=SuperExplorer`); with `only_ours == false` every `*.png` file directly in the size
+/// bucket directories under `cache_root`, including other applications' thumbnails.
 ///
 /// # Errors
 ///
@@ -1212,9 +1213,6 @@ fn remove_dir_if_present(dir: &Path) -> io::Result<()> {
 pub fn clear_cache_in(cache_root: &Path, only_ours: bool) -> io::Result<()> {
     let thumbnails = thumbnails_dir(cache_root);
     remove_dir_if_present(&thumbnails.join("fail").join(FAIL_APP))?;
-    if only_ours {
-        return Ok(());
-    }
     for bucket in ThumbnailSize::ALL {
         let entries = match fs::read_dir(thumbnails.join(bucket.dir_name())) {
             Ok(entries) => entries,
@@ -1224,7 +1222,15 @@ pub fn clear_cache_in(cache_root: &Path, only_ours: bool) -> io::Result<()> {
         for entry in entries {
             let entry = entry?;
             let path = entry.path();
-            if entry.file_type()?.is_file() && path.extension() == Some(OsStr::new("png")) {
+            let ours = || {
+                read_small_file(&path)
+                    .and_then(|bytes| png_text_chunks(&bytes))
+                    .is_some_and(|text| text.get("Software").map(String::as_str) == Some(SOFTWARE))
+            };
+            if entry.file_type()?.is_file()
+                && path.extension() == Some(OsStr::new("png"))
+                && (!only_ours || ours())
+            {
                 match fs::remove_file(&path) {
                     Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                     _ => {}
@@ -1716,12 +1722,17 @@ mod tests {
         let other_app = cache.join("thumbnails/fail/gnome-thumbnail-factory");
         fs::create_dir_all(&other_app).unwrap();
 
+        // A thumbnail written by another application (no Software=SuperExplorer).
+        let foreign = cache.join("thumbnails/large/foreign.png");
+        write_png(&foreign, 4, 4);
+
         clear_cache_in(&cache, true).unwrap();
         assert!(!cache.join("thumbnails/fail/superexplorer").exists());
-        assert!(read_cached_in(&cache, &source, ThumbnailSize::Large).is_some());
+        assert!(read_cached_in(&cache, &source, ThumbnailSize::Large).is_none());
+        assert!(foreign.exists(), "other applications' thumbnails survive");
 
         clear_cache_in(&cache, false).unwrap();
-        assert!(read_cached_in(&cache, &source, ThumbnailSize::Large).is_none());
+        assert!(!foreign.exists());
         assert!(keep.exists());
         assert!(other_app.exists());
         assert!(cache.join("thumbnails/large").is_dir());
