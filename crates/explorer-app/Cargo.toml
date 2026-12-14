@@ -1,12 +1,42 @@
 [package]
 name = "explorer-app"
 version = "0.1.0"
-description = "Windows-only GPUI Explorer application composition root."
+description = "SuperExplorer file manager: GPUI application composition root."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+# Linux .deb (`cargo deb -p explorer-app`, normally through scripts/linux/package.sh). The
+# desktop entry declares inode/directory support but never makes itself the default handler;
+# users opt in with `xdg-mime default superexplorer.desktop inode/directory`.
+[package.metadata.deb]
+name = "superexplorer"
+maintainer = "damody <t1238142000@gmail.com>"
+copyright = "damody"
+extended-description = """\
+SuperExplorer is a GPU-rendered file manager with tabs, a column view, Lua and native \
+extension packages, and SFTP, FTP, ADB and Google Drive folders."""
+section = "utils"
+priority = "optional"
+depends = "$auto, xdg-utils"
+recommends = "gnome-keyring | kwalletmanager, adb, 7zip | p7zip-full"
+suggests = "plocate"
+assets = [
+    ["target/release/SuperExplorer", "usr/bin/superexplorer", "755"],
+    ["../../packaging/linux/superexplorer.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/linux/io.github.damody.SuperExplorer.metainfo.xml", "usr/share/metainfo/", "644"],
+    ["../../packaging/linux/icons/hicolor/16x16/apps/superexplorer.png", "usr/share/icons/hicolor/16x16/apps/", "644"],
+    ["../../packaging/linux/icons/hicolor/24x24/apps/superexplorer.png", "usr/share/icons/hicolor/24x24/apps/", "644"],
+    ["../../packaging/linux/icons/hicolor/32x32/apps/superexplorer.png", "usr/share/icons/hicolor/32x32/apps/", "644"],
+    ["../../packaging/linux/icons/hicolor/48x48/apps/superexplorer.png", "usr/share/icons/hicolor/48x48/apps/", "644"],
+    ["../../packaging/linux/icons/hicolor/64x64/apps/superexplorer.png", "usr/share/icons/hicolor/64x64/apps/", "644"],
+    ["../../packaging/linux/icons/hicolor/128x128/apps/superexplorer.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+    ["../../packaging/linux/icons/hicolor/256x256/apps/superexplorer.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["../../packaging/linux/icons/hicolor/512x512/apps/superexplorer.png", "usr/share/icons/hicolor/512x512/apps/", "644"],
+    ["../../README.md", "usr/share/doc/superexplorer/README.md", "644"],
+]
 
 [[bin]]
 name = "SuperExplorer"

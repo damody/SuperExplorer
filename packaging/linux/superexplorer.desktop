@@ -1,0 +1,27 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=SuperExplorer
+GenericName=File Manager
+GenericName[zh_TW]=檔案管理員
+GenericName[zh_CN]=文件管理器
+Comment=Browse and manage files with tabs, columns, plugins and remote folders
+Comment[zh_TW]=以分頁、欄位、外掛與遠端資料夾瀏覽和管理檔案
+Comment[zh_CN]=以标签页、列、插件与远程文件夹浏览和管理文件
+Keywords=folder;manager;explore;disk;filesystem;files;sftp;adb;
+Keywords[zh_TW]=資料夾;檔案;總管;磁碟;
+Keywords[zh_CN]=文件夹;文件;资源管理器;磁盘;
+Exec=superexplorer %F
+Icon=superexplorer
+Terminal=false
+StartupNotify=true
+StartupWMClass=superexplorer
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Name[zh_TW]=新增視窗
+Name[zh_CN]=新建窗口
+Exec=superexplorer
