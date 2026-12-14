@@ -1722,6 +1722,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "explorer-linux-fileops"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "explorer-common",
+ "explorer-model",
+ "libc",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "explorer-mft"
 version = "0.1.0"
 dependencies = [
