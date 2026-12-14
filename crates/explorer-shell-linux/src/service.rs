@@ -28,6 +28,11 @@ impl ServiceContext {
         let _ = self.events.send(event);
     }
 
+    /// Sender for long-lived publishers (for example the mount-table watcher).
+    pub(crate) fn event_sender(&self) -> Sender<ExplorerEvent> {
+        self.events.clone()
+    }
+
     pub(crate) fn register(&self, context: &RequestContext) {
         self.active
             .lock()
