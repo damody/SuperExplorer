@@ -24,7 +24,7 @@ mod parser;
 pub use address::{AddressParseError, parse_address};
 pub use engine::{
     BackendDiagnostic, DedupeStore, FallbackConfig, SearchBatch, SearchHit, SearchMetrics,
-    SearchOutcome, SearchRequest, SearchSource, SearchSourceState, search_filesystem,
+    SearchOutcome, SearchRequest, SearchSource, SearchSourceState, matches_path, search_filesystem,
 };
 pub use local_index::{
     LazyIndex, LazyIndexConfig, default_index_path, matches_entry, matches_text,
