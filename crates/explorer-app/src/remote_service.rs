@@ -1191,13 +1191,120 @@ fn prompt_credential_login(
 }
 
 #[cfg(not(windows))]
-fn prompt_sftp_login(_: &str, _: &str) -> Result<Option<(String, String)>, String> {
-    Err("SFTP login is available only on Windows.".to_owned())
+fn prompt_sftp_login(host: &str, suggested_user: &str) -> Result<Option<(String, String)>, String> {
+    linux_login::prompt(
+        "SuperExplorer SFTP Login",
+        &format!("Sign in to {host}"),
+        suggested_user,
+    )
 }
 
 #[cfg(not(windows))]
-fn prompt_ftp_login(_: &str, _: &str, _: &str) -> Result<Option<(String, String)>, String> {
-    Err("FTP login is available only on Windows.".to_owned())
+fn prompt_ftp_login(
+    _host: &str,
+    suggested_user: &str,
+    message: &str,
+) -> Result<Option<(String, String)>, String> {
+    linux_login::prompt("SuperExplorer FTP Login", message, suggested_user)
+}
+
+/// Desktop login prompt standing in for `CredUIPromptForCredentialsW`: `zenity` (GNOME and most
+/// desktops) or `kdialog` (KDE). The password travels over the dialog's stdout pipe only and is
+/// never put on a command line.
+#[cfg(not(windows))]
+mod linux_login {
+    use std::process::{Command, Stdio};
+
+    /// Separates the two `zenity --forms` fields; cannot appear in typed text.
+    const SEPARATOR: char = '\u{1f}';
+
+    pub(super) fn prompt(
+        caption: &str,
+        message: &str,
+        suggested_user: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        let result = if let Some(output) = zenity(caption, message, suggested_user) {
+            output
+        } else if let Some(output) = kdialog(caption, message, suggested_user) {
+            output
+        } else {
+            return Err(
+                "No login dialog is available. Install zenity (or kdialog on KDE).".to_owned(),
+            );
+        };
+        let Some((username, password)) = result else {
+            return Ok(None);
+        };
+        let username = if username.trim().is_empty() {
+            suggested_user.trim().to_owned()
+        } else {
+            username.trim().to_owned()
+        };
+        if username.is_empty() || password.is_empty() {
+            return Err("Username and password are required.".to_owned());
+        }
+        Ok(Some((username, password)))
+    }
+
+    /// `None`: tool missing. `Some(None)`: the user cancelled.
+    #[allow(clippy::option_option, reason = "distinguishes a missing tool from a cancel")]
+    fn zenity(
+        caption: &str,
+        message: &str,
+        suggested_user: &str,
+    ) -> Option<Option<(String, String)>> {
+        let text = if suggested_user.is_empty() {
+            message.to_owned()
+        } else {
+            format!("{message}\n(empty user name: {suggested_user})")
+        };
+        let output = Command::new("zenity")
+            .args(["--forms", "--title", caption, "--text", &text])
+            .args(["--add-entry", "User name", "--add-password", "Password"])
+            .arg(format!("--separator={SEPARATOR}"))
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return Some(None);
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        Some(
+            text.trim_end_matches('\n')
+                .split_once(SEPARATOR)
+                .map(|(user, password)| (user.to_owned(), password.to_owned())),
+        )
+    }
+
+    #[allow(clippy::option_option, reason = "distinguishes a missing tool from a cancel")]
+    fn kdialog(
+        caption: &str,
+        message: &str,
+        suggested_user: &str,
+    ) -> Option<Option<(String, String)>> {
+        let ask = |arguments: &[&str]| {
+            Command::new("kdialog")
+                .args(arguments)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+        };
+        let user = ask(&["--title", caption, "--inputbox", message, suggested_user]).ok()?;
+        if !user.status.success() {
+            return Some(None);
+        }
+        let password = ask(&["--title", caption, "--password", message]).ok()?;
+        if !password.status.success() {
+            return Some(None);
+        }
+        Some(Some((
+            String::from_utf8_lossy(&user.stdout).trim_end().to_owned(),
+            String::from_utf8_lossy(&password.stdout)
+                .trim_end_matches('\n')
+                .to_owned(),
+        )))
+    }
 }
 
 /// Returns true when a `WNetAddConnection2W` result means the supplied credentials were rejected

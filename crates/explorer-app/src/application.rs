@@ -6157,8 +6157,31 @@ fn discover_installed_sepacks() -> Result<Vec<PathBuf>, Error> {
     let Some(parent) = executable.parent() else {
         return Ok(Vec::new());
     };
-    let root = parent.join("plugins");
-    let entries = match fs::read_dir(&root) {
+    let mut archives = Vec::new();
+    for root in installed_plugin_roots(parent) {
+        archives.extend(sepacks_in(&root)?);
+    }
+    archives.sort();
+    archives.dedup();
+    Ok(archives)
+}
+
+/// Windows installs plugins next to the executable. Linux packages follow the FHS:
+/// `/usr/bin/superexplorer` reads `/usr/lib/superexplorer/plugins` (and `~/.local/bin` the
+/// tarball's `~/.local/lib/...`); a `plugins` folder beside the binary still works for
+/// development builds.
+fn installed_plugin_roots(executable_directory: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    #[cfg(not(windows))]
+    if let Some(prefix) = executable_directory.parent() {
+        roots.push(prefix.join("lib/superexplorer/plugins"));
+    }
+    roots.push(executable_directory.join("plugins"));
+    roots
+}
+
+fn sepacks_in(root: &Path) -> Result<Vec<PathBuf>, Error> {
+    let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
@@ -6175,7 +6198,6 @@ fn discover_installed_sepacks() -> Result<Vec<PathBuf>, Error> {
             archives.push(path);
         }
     }
-    archives.sort();
     Ok(archives)
 }
 
@@ -7491,6 +7513,21 @@ mod tests {
         assert!(super::is_sepack_path(Path::new("plugin.sepack")));
         assert!(super::is_sepack_path(Path::new("plugin.SePack")));
         assert!(!super::is_sepack_path(Path::new("plugin.dll")));
+    }
+
+    #[test]
+    fn installed_plugin_roots_follow_the_platform_layout() {
+        let roots = super::installed_plugin_roots(Path::new("/opt/se/bin"));
+        #[cfg(windows)]
+        assert_eq!(roots, vec![Path::new("/opt/se/bin").join("plugins")]);
+        #[cfg(not(windows))]
+        assert_eq!(
+            roots,
+            vec![
+                Path::new("/opt/se/lib/superexplorer/plugins").to_path_buf(),
+                Path::new("/opt/se/bin/plugins").to_path_buf(),
+            ]
+        );
     }
     use explorer_extension_host::{
         ExtensionJobAuthorityV1, ExtensionJobRuntimeRequestV1, ExtensionJobRuntimeV1,

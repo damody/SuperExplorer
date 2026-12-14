@@ -4,7 +4,7 @@
 
 ## 交付內容
 - `crates/explorer-linux-fileops`（新 crate，`#![cfg(unix)]`）：檔案操作引擎、freedesktop Trash、剪貼簿格式、`DataTransfer` 協定邏輯。單元測試 36 項。
-- `explorer-shell-linux`：`ExecuteFileOperation`、`DataTransfer` 接上引擎（在 request worker 上同步執行，取消權杖有效）；垃圾桶命名空間 `shell:RecycleBinFolder`；剪貼簿變更監看 → `ClipboardChanged`。另外匯出 `restore_from_trash`／`empty_trash`／`is_trashed_item` 給右鍵選單（L2/L3）使用。
+- `explorer-shell-linux`：`ExecuteFileOperation`、`DataTransfer` 接上引擎（在 request worker 上同步執行，取消權杖有效）；垃圾桶命名空間 `shell:RecycleBinFolder`（經 L3 的 `LinuxPlace::Trash` 路由）；剪貼簿變更監看 → `ClipboardChanged`。另外匯出 `restore_from_trash`／`empty_trash`／`is_trashed_item` 給右鍵選單（L2/L3）使用。
 - `explorer-app`（Linux）：`platform/linux/desktop_transfer.rs` 在 UI 執行緒代理 GPUI 剪貼簿與拖曳來源；`native_clipboard_sequence`／`read_native_file_clipboard_with_token`／`publish_native_file_clipboard_with_token` 實作。
 - `explorer-model`：Unix 上同一檔案系統（`st_dev`）的拖放預設改為「移動」。
 - gpui-ce fork（`damody/gpui-ce-explorer` main）：

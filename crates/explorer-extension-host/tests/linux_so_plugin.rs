@@ -4,8 +4,8 @@
 //!
 //! ```sh
 //! cargo build --release --manifest-path sdk/fixtures/rust-folder-size-visual-column/Cargo.toml \
-//!     --target-dir target/linux-plugins-build
-//! SUPEREXPLORER_TEST_PLUGIN_DIR=$PWD/target/linux-plugins-build/release \
+//!     --target-dir target/linux-plugins-build --target x86_64-unknown-linux-gnu
+//! SUPEREXPLORER_TEST_PLUGIN_DIR=$PWD/target/linux-plugins-build/x86_64-unknown-linux-gnu/release \
 //!     cargo test -p explorer-extension-host --test linux_so_plugin -- --ignored
 //! ```
 #![cfg(target_os = "linux")]

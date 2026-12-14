@@ -219,11 +219,14 @@ pub(crate) fn navigate(
     location: &LocationDescriptor,
 ) -> Result<(), ExplorerError> {
     const OPERATION: &str = "navigate";
-    if crate::trash::is_trash_location(location) {
-        return crate::trash::navigate(service, context, location);
-    }
     if context.cancellation.is_cancelled() {
         return Err(cancelled(OPERATION));
+    }
+    if !crate::mounts::is_this_pc(location) {
+        crate::mounts::forget_tab(context.tab_id);
+    }
+    if let Some(result) = crate::mounts::navigate_namespace(service, context, location) {
+        return result;
     }
     let path = match require_directory(OPERATION, location) {
         Ok(path) => path,

@@ -125,10 +125,3 @@ pub(crate) fn forget_removed_entries(trash: &Trash, kind: &FileOperationKind) {
         }
     }
 }
-
-/// `shell:RecycleBinFolder` (and its CLSID form), shared with the Windows navigation tree.
-pub(crate) fn is_trash_location(location: &LocationDescriptor) -> bool {
-    matches!(location, LocationDescriptor::ParsingName(name)
-        if name.eq_ignore_ascii_case("shell:RecycleBinFolder")
-            || name.eq_ignore_ascii_case("shell:::{645FF040-5081-101B-9F08-00AA002F954E}"))
-}
