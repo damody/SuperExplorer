@@ -13,6 +13,7 @@ use std::{
 };
 
 use explorer_model::LocationDescriptor;
+use explorer_ui::InterceptedTabEvent;
 use serde::{Deserialize, Serialize};
 
 static IN_PROCESS_QUEUE: OnceLock<Mutex<VecDeque<InterceptedTabRequest>>> = OnceLock::new();
@@ -53,17 +54,22 @@ pub fn forward_tab_to_running_instance(
 
 /// Drains queued tab requests for the GPUI service pump of any window. Linux has no global
 /// main-window handle, so the first pumping window takes them.
-pub fn drain_intercepted_tabs(
-    _window_hwnd: u64,
-) -> Vec<(LocationDescriptor, Option<LocationDescriptor>)> {
-    let mut out = Vec::new();
-    if let Ok(mut queue) = in_process_queue().lock() {
-        while let Some(request) = queue.pop_front() {
-            out.push((request.location, request.selected_item));
-        }
-    }
-    out
+pub fn drain_intercepted_tabs(_window_hwnd: u64) -> Vec<InterceptedTabEvent> {
+    let Ok(mut queue) = in_process_queue().lock() else {
+        return Vec::new();
+    };
+    queue
+        .drain(..)
+        .map(|request| InterceptedTabEvent::Open {
+            request_id: None,
+            location: request.location,
+            select_item: request.selected_item,
+        })
+        .collect()
 }
+
+/// Window activation from another process is not available on Linux, so this is a no-op.
+pub const fn activate_window_for_intercepted_tabs(_window_hwnd: u64) {}
 
 /// Parses a command-line target into a folder and an optional item to select. A file opens
 /// its parent folder with the file selected; an empty target opens the home folder.
