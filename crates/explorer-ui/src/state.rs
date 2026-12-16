@@ -998,6 +998,20 @@ struct PendingCreatedSelection {
     expires: Instant,
 }
 
+/// The tab an intercepted Explorer launch opened, kept so a selection the
+/// launch exposed only after delivery can still reach that tab.
+#[derive(Clone, Debug)]
+struct InterceptedTabRequest {
+    request_id: u64,
+    tab_id: TabId,
+    generation: explorer_model::Generation,
+    location: LocationDescriptor,
+}
+
+/// Late selections arrive within a fraction of a second, so only the newest
+/// few intercepted tabs need to be remembered.
+const INTERCEPTED_TAB_REQUEST_CAPACITY: usize = 16;
+
 #[derive(Clone, Debug)]
 struct PendingLeaveSelection {
     tab_id: TabId,
@@ -1087,6 +1101,7 @@ pub struct AppViewState {
     rename_editor: Option<explorer_model::RenameEditorState>,
     pending_new_folder_rename: Option<PendingNewFolderRename>,
     pending_leave_selection: Option<PendingLeaveSelection>,
+    intercepted_tab_requests: VecDeque<InterceptedTabRequest>,
     pending_created_selection: Option<PendingCreatedSelection>,
     leave_selection_reveal: Option<usize>,
     permanent_delete_confirmation: Option<PermanentDeleteConfirmation>,
@@ -1717,6 +1732,7 @@ impl AppViewState {
             rename_editor: None,
             pending_new_folder_rename: None,
             pending_leave_selection: None,
+            intercepted_tab_requests: VecDeque::new(),
             pending_created_selection: None,
             leave_selection_reveal: None,
             permanent_delete_confirmation: None,
@@ -9907,6 +9923,58 @@ impl AppViewState {
         }
         self.focus(FocusSurface::FileView);
         command
+    }
+
+    /// Remembers the tab [`Self::open_intercepted_tab`] just opened under the
+    /// interceptor's `request_id`.
+    pub fn remember_intercepted_tab(&mut self, request_id: u64, location: LocationDescriptor) {
+        let tab = self.tabs.active_tab();
+        if self.intercepted_tab_requests.len() >= INTERCEPTED_TAB_REQUEST_CAPACITY {
+            self.intercepted_tab_requests.pop_front();
+        }
+        self.intercepted_tab_requests
+            .push_back(InterceptedTabRequest {
+                request_id,
+                tab_id: tab.id,
+                generation: tab.generation,
+                location,
+            });
+    }
+
+    /// Selects `item` in the tab opened for `request_id` when an
+    /// `explorer.exe /select,` launch exposed its selection only after the tab
+    /// was delivered.
+    ///
+    /// Applies only while that tab is active, still on the navigation it was
+    /// opened with, showing `location`, and the user has not selected anything,
+    /// so a late arrival never overrides the user.
+    pub fn apply_late_intercepted_selection(
+        &mut self,
+        request_id: u64,
+        location: &LocationDescriptor,
+        item: LocationDescriptor,
+    ) -> bool {
+        let Some(index) = self
+            .intercepted_tab_requests
+            .iter()
+            .position(|request| request.request_id == request_id)
+        else {
+            return false;
+        };
+        let Some(request) = self.intercepted_tab_requests.remove(index) else {
+            return false;
+        };
+        let tab = self.tabs.active_tab();
+        if tab.id != request.tab_id
+            || tab.generation != request.generation
+            || request.location != *location
+            || !tab.selection.is_empty()
+            || self.pending_leave_selection.is_some()
+        {
+            return false;
+        }
+        self.queue_leave_selection(item);
+        true
     }
 
     pub(crate) fn activate_tab(&mut self, id: TabId) -> bool {
@@ -26360,5 +26428,88 @@ mod tests {
         };
         assert_eq!(context.tab_id, active_id);
         assert_eq!(nav_location, folder);
+    }
+
+    /// Opens an intercepted tab without selection for `C:\fixture` and loads
+    /// its rows `aaa` and `zzz`.
+    fn intercepted_tab_with_rows(
+        request_id: u64,
+    ) -> (AppViewState, explorer_model::LocationDescriptor) {
+        let mut state = AppViewState::with_initial_location(explorer_model::HistoryEntry::new(
+            explorer_model::LocationDescriptor::file_system(r"C:\other"),
+            "other",
+        ));
+        let folder = explorer_model::LocationDescriptor::file_system(r"C:\fixture");
+        let command = state
+            .open_intercepted_tab(folder.clone(), None)
+            .expect("navigation command for intercepted tab");
+        state.remember_intercepted_tab(request_id, folder.clone());
+        let context = command.context().expect("navigation context").clone();
+        assert_eq!(
+            state.apply_service_event(explorer_model::ExplorerEvent::LocationResolved {
+                context: context.clone(),
+                metadata: explorer_model::LocationMetadata {
+                    descriptor: folder.clone(),
+                    display_title: "fixture".to_owned(),
+                    can_go_up: true,
+                    can_write: true,
+                },
+            }),
+            explorer_model::WindowEventOutcome::Applied
+        );
+        assert_eq!(
+            state.apply_service_event(explorer_model::ExplorerEvent::DirectoryBatch {
+                context,
+                entries: vec![
+                    folder_entry(1, "aaa", r"C:\fixture\aaa"),
+                    folder_entry(2, "zzz", r"C:\fixture\zzz"),
+                ],
+            }),
+            explorer_model::WindowEventOutcome::Applied
+        );
+        (state, folder)
+    }
+
+    #[test]
+    fn late_intercepted_selection_selects_item_in_untouched_tab() {
+        let (mut state, folder) = intercepted_tab_with_rows(41);
+        assert!(state.tabs().active_tab().selection.is_empty());
+        let item = explorer_model::LocationDescriptor::file_system(r"C:\fixture\zzz");
+        assert!(state.apply_late_intercepted_selection(41, &folder, item.clone()));
+        assert_eq!(focused_display_name(&state).as_deref(), Some("zzz"));
+        // A request id is used once.
+        assert!(!state.apply_late_intercepted_selection(41, &folder, item));
+    }
+
+    #[test]
+    fn late_intercepted_selection_does_not_override_the_user() {
+        let (mut state, folder) = intercepted_tab_with_rows(42);
+        assert!(state.select_row(0));
+        let item = explorer_model::LocationDescriptor::file_system(r"C:\fixture\zzz");
+        assert!(!state.apply_late_intercepted_selection(42, &folder, item));
+        assert_eq!(focused_display_name(&state).as_deref(), Some("aaa"));
+    }
+
+    #[test]
+    fn late_intercepted_selection_is_dropped_after_tab_moves_on() {
+        let (mut state, folder) = intercepted_tab_with_rows(43);
+        let item = explorer_model::LocationDescriptor::file_system(r"C:\fixture\zzz");
+        // Another folder's selection is not this tab's.
+        let other = explorer_model::LocationDescriptor::file_system(r"C:\elsewhere");
+        assert!(!state.apply_late_intercepted_selection(43, &other, item.clone()));
+
+        let (mut state, folder_again) = intercepted_tab_with_rows(44);
+        assert_eq!(folder, folder_again);
+        let _ = state
+            .begin_active_navigation(
+                explorer_model::LocationDescriptor::file_system(r"C:\fixture\aaa"),
+                false,
+            )
+            .expect("navigation away");
+        assert!(!state.apply_late_intercepted_selection(44, &folder, item.clone()));
+
+        let (mut state, _) = intercepted_tab_with_rows(45);
+        let _ = state.new_tab();
+        assert!(!state.apply_late_intercepted_selection(45, &folder, item));
     }
 }

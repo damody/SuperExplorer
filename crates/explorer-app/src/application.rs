@@ -6262,9 +6262,12 @@ fn create_explorer_root(
         crate::explorer_handoff::handoff_all_windows(tabs, active)
     }));
     let intercept_window_hwnd = gpui_window_hwnd(window);
-    root.attach_intercepted_tab_source(Arc::new(move || {
-        crate::explorer_intercept::drain_intercepted_tabs(intercept_window_hwnd)
-    }));
+    root.attach_intercepted_tab_source(
+        Arc::new(move || crate::explorer_intercept::drain_intercepted_tabs(intercept_window_hwnd)),
+        Arc::new(move || {
+            crate::explorer_intercept::activate_window_for_intercepted_tabs(intercept_window_hwnd);
+        }),
+    );
     if let Some(runtime) = visual_column_runtime {
         if visual_column_extension_loaded {
             root.attach_visual_column_runtime(runtime);

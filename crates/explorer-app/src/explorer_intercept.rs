@@ -29,6 +29,8 @@ use std::{
 };
 
 use explorer_model::LocationDescriptor;
+use explorer_shell_win::InterceptedExplorerEvent;
+use explorer_ui::InterceptedTabEvent;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use windows::{
@@ -51,7 +53,7 @@ const DIRECTORY_SHELL_SUBKEY: &str = r"Software\Classes\Directory\shell";
 const SUPEREXPLORER_VERB_NAME: &str = "SuperExplorerOpen";
 const SUPEREXPLORER_BACKUP_VALUE: &str = "SuperExplorerBackupDefault";
 
-static IN_PROCESS_QUEUE: OnceLock<Mutex<VecDeque<InterceptedTabRequest>>> = OnceLock::new();
+static IN_PROCESS_QUEUE: OnceLock<Mutex<VecDeque<InterceptedTabEvent>>> = OnceLock::new();
 static STOPPED: AtomicBool = AtomicBool::new(false);
 static STARTED: OnceLock<Mutex<bool>> = OnceLock::new();
 /// Serializes verb registration against shutdown so the owner thread cannot
@@ -64,24 +66,50 @@ pub struct InterceptedTabRequest {
     pub selected_item: Option<LocationDescriptor>,
 }
 
-fn in_process_queue() -> &'static Mutex<VecDeque<InterceptedTabRequest>> {
+fn in_process_queue() -> &'static Mutex<VecDeque<InterceptedTabEvent>> {
     IN_PROCESS_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
 /// Enqueues a new tab request inside the running `SuperExplorer` process.
 ///
-/// The window that drains the request opens the tab and brings itself to the
-/// foreground (see [`drain_intercepted_tabs`]), so the activated window is
-/// always the one showing the requested folder.
+/// The window that drains the request opens the tab and then brings itself to
+/// the foreground (see [`activate_window_for_intercepted_tabs`]), so the
+/// activated window is always the one showing the requested folder.
 pub fn enqueue_in_process_tab(
     location: LocationDescriptor,
     selected_item: Option<LocationDescriptor>,
 ) {
-    if let Ok(mut queue) = in_process_queue().lock() {
-        queue.push_back(InterceptedTabRequest {
+    push_in_process_event(InterceptedTabEvent::Open {
+        request_id: None,
+        location,
+        select_item: selected_item,
+    });
+}
+
+/// Enqueues what the live File Explorer interceptor reported: a tab to open,
+/// or the late `/select` target of a tab it already delivered.
+fn enqueue_intercepted_event(event: InterceptedExplorerEvent) {
+    push_in_process_event(match event {
+        InterceptedExplorerEvent::Tab { request_id, tab } => InterceptedTabEvent::Open {
+            request_id: Some(request_id),
+            location: tab.location,
+            select_item: tab.selected_item,
+        },
+        InterceptedExplorerEvent::LateSelection {
+            request_id,
             location,
-            selected_item,
-        });
+            item,
+        } => InterceptedTabEvent::LateSelection {
+            request_id,
+            location,
+            item,
+        },
+    });
+}
+
+fn push_in_process_event(event: InterceptedTabEvent) {
+    if let Ok(mut queue) = in_process_queue().lock() {
+        queue.push_back(event);
     }
 }
 
@@ -116,31 +144,38 @@ pub fn forward_tab_to_running_instance(
 }
 
 /// Drains both in-process and cross-process intercepted tab requests for the GPUI
-/// service pump of the window `window_hwnd`, and brings that window to the
-/// foreground when it takes any request.
+/// service pump of the window `window_hwnd`.
 ///
 /// Every window pumps this source; only the main window drains while it is
-/// alive, so requests do not land in an arbitrary background window.
-pub fn drain_intercepted_tabs(
-    window_hwnd: u64,
-) -> Vec<(LocationDescriptor, Option<LocationDescriptor>)> {
+/// alive, so requests do not land in an arbitrary background window. The
+/// window that took a request activates itself after opening the tabs through
+/// [`activate_window_for_intercepted_tabs`].
+pub fn drain_intercepted_tabs(window_hwnd: u64) -> Vec<InterceptedTabEvent> {
     let main = crate::explorer_handoff::main_hwnd();
     if main != 0 && main != window_hwnd && is_live_window(main) {
         return Vec::new();
     }
     let mut out = Vec::new();
     if let Ok(mut queue) = in_process_queue().lock() {
-        while let Some(request) = queue.pop_front() {
-            out.push((request.location, request.selected_item));
-        }
+        out.extend(queue.drain(..));
     }
     for request in drain_queued_tab_files(&intercept_queue_dir()) {
-        out.push((request.location, request.selected_item));
-    }
-    if !out.is_empty() {
-        crate::win_e_hotkey::activate_hwnd(window_hwnd);
+        out.push(InterceptedTabEvent::Open {
+            request_id: None,
+            location: request.location,
+            select_item: request.selected_item,
+        });
     }
     out
+}
+
+/// Brings `window_hwnd` to the foreground after it opened intercepted tabs.
+///
+/// Runs on a worker thread: lifting the foreground lock joins the input queue
+/// of the foreground thread, usually the `explorer.exe` thread whose window was
+/// just intercepted, and the GPUI thread must never wait on that.
+pub fn activate_window_for_intercepted_tabs(window_hwnd: u64) {
+    crate::win_e_hotkey::activate_hwnd_in_background(window_hwnd);
 }
 
 fn is_live_window(hwnd: u64) -> bool {
@@ -291,9 +326,7 @@ fn intercept_owner_loop() {
         explorer_shell_win::run_live_explorer_interceptor(
             || STOPPED.load(Ordering::Acquire),
             crate::explorer_handoff::is_handoff_in_progress,
-            |tab| {
-                enqueue_in_process_tab(tab.location, tab.selected_item);
-            },
+            enqueue_intercepted_event,
         );
         let _ = unsafe { ReleaseMutex(mutex) };
         if STOPPED.load(Ordering::Acquire) {

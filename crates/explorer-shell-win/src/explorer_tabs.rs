@@ -6,6 +6,7 @@
 )]
 
 use std::{
+    collections::HashMap,
     ffi::{OsString, c_void},
     os::windows::ffi::OsStringExt,
     path::PathBuf,
@@ -41,14 +42,20 @@ use windows::{
             WindowsAndMessaging::{
                 DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, EnumWindows,
                 FindWindowExW, GW_OWNER, GetClassNameW, GetWindow, GetWindowTextW,
-                GetWindowThreadProcessId, IsWindow, IsWindowVisible, MSG, OBJID_WINDOW, PM_REMOVE,
-                PeekMessageW, PostMessageW, SC_CLOSE, SMTO_ABORTIFHUNG, SW_RESTORE,
-                SendMessageTimeoutW, ShowWindow, TranslateMessage, WINEVENT_OUTOFCONTEXT,
-                WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_COMMAND, WM_SYSCOMMAND,
+                GetWindowThreadProcessId, IsWindow, IsWindowVisible, MSG, MWMO_INPUTAVAILABLE,
+                MsgWaitForMultipleObjectsEx, OBJID_WINDOW, PM_REMOVE, PeekMessageW, PostMessageW,
+                QS_ALLINPUT, SC_CLOSE, SMTO_ABORTIFHUNG, SW_HIDE, SW_RESTORE, SW_SHOW,
+                SW_SHOWNOACTIVATE, SendMessageTimeoutW, ShowWindow, ShowWindowAsync,
+                TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
+                WM_COMMAND, WM_SYSCOMMAND,
             },
         },
     },
     core::{BOOL, BSTR, GUID, IUnknown, Interface, PCWSTR},
+};
+
+use crate::explorer_intercept_tracker::{
+    CloseOutcome, InterceptTracker, InterceptedExplorerEvent, MissOutcome, Step,
 };
 
 const SID_S_TOP_LEVEL_BROWSER: GUID = GUID::from_u128(0x4C96BE40_915C_11CF_99D3_00AA004AE837);
@@ -103,10 +110,23 @@ unsafe extern "system" fn explorer_win_event_proc(
     }
 }
 
+/// Fallback scan period for Explorer windows whose `WinEvent` was missed.
+const INTERCEPT_SCAN_INTERVAL: Duration = Duration::from_millis(150);
+/// Wake period while a handoff pauses interception.
+const INTERCEPT_PAUSED_POLL: Duration = Duration::from_millis(80);
+
+/// Intercepts newly opened File Explorer windows until `should_stop`.
+///
+/// Each new window is hidden at once, its location is delivered through
+/// `on_intercepted` as soon as it can be read, and only then is the window
+/// closed. No step blocks this thread on one window: capture retries, the late
+/// `/select` watch and close retries are timed states of an
+/// [`InterceptTracker`], and the thread sleeps in a message wait so the
+/// `WinEvent` hook wakes it the moment a window appears.
 pub fn run_live_explorer_interceptor(
     should_stop: impl Fn() -> bool,
     is_paused: impl Fn() -> bool,
-    mut on_intercepted: impl FnMut(InterceptedExplorerTab),
+    mut on_intercepted: impl FnMut(InterceptedExplorerEvent),
 ) {
     let Ok(_apartment) = crate::sta::ApartmentGuard::initialize() else {
         return;
@@ -124,7 +144,9 @@ pub fn run_live_explorer_interceptor(
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         )
     };
-    let mut ticks_since_scan = 0_u32;
+    let mut tracker = InterceptTracker::default();
+    let mut uia_fallbacks: HashMap<isize, mpsc::Receiver<Option<String>>> = HashMap::new();
+    let mut last_scan: Option<Instant> = None;
     let mut msg = MSG::default();
     while !should_stop() {
         while unsafe { PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -133,28 +155,199 @@ pub fn run_live_explorer_interceptor(
                 DispatchMessageW(&msg);
             }
         }
+        let now = Instant::now();
         if is_paused() {
+            // Windows opened during a handoff belong to the handoff, and a
+            // window still waiting for its location goes back to the user.
+            for hwnd in tracker.release_pending(now) {
+                show_window_again(hwnd);
+            }
+            uia_fallbacks.clear();
             for hwnd in current_explorer_window_hwnds() {
                 ignored_hwnds.insert(hwnd);
             }
             EXPLORER_WINDOW_EVENT_SEEN.store(false, std::sync::atomic::Ordering::Release);
-            thread::sleep(Duration::from_millis(80));
+            advance_intercepted_windows(&mut tracker, &mut uia_fallbacks, &mut on_intercepted);
+            let timeout = tracker
+                .next_due_in(Instant::now())
+                .map_or(INTERCEPT_PAUSED_POLL, |due| due.min(INTERCEPT_PAUSED_POLL));
+            wait_for_messages(timeout);
             continue;
         }
-        ticks_since_scan = ticks_since_scan.saturating_add(1);
         let event_seen =
             EXPLORER_WINDOW_EVENT_SEEN.swap(false, std::sync::atomic::Ordering::AcqRel);
-        if event_seen || ticks_since_scan >= 5 {
-            ticks_since_scan = 0;
-            for tab in intercept_new_explorer_windows_on_sta(&mut ignored_hwnds) {
-                on_intercepted(tab);
+        if event_seen
+            || last_scan.is_none_or(|scan| now.duration_since(scan) >= INTERCEPT_SCAN_INTERVAL)
+        {
+            last_scan = Some(now);
+            ignored_hwnds
+                .retain(|hwnd| unsafe { IsWindow(Some(HWND(*hwnd as *mut c_void))) }.as_bool());
+            for hwnd in current_explorer_window_hwnds() {
+                if ignored_hwnds.insert(hwnd) && tracker.begin(hwnd, now) {
+                    // Hide before reading anything so the window never shows
+                    // through capture; async so a busy Explorer cannot stall us.
+                    let _ = unsafe { ShowWindowAsync(HWND(hwnd as *mut c_void), SW_HIDE) };
+                    tracing::debug!(hwnd, "intercepted Explorer window detected");
+                }
             }
         }
-        thread::sleep(Duration::from_millis(30));
+        advance_intercepted_windows(&mut tracker, &mut uia_fallbacks, &mut on_intercepted);
+        let now = Instant::now();
+        let until_scan = last_scan.map_or(Duration::ZERO, |scan| {
+            INTERCEPT_SCAN_INTERVAL.saturating_sub(now.duration_since(scan))
+        });
+        let timeout = tracker
+            .next_due_in(now)
+            .map_or(until_scan, |due| due.min(until_scan));
+        wait_for_messages(timeout);
+    }
+    for hwnd in tracker.release_pending(Instant::now()) {
+        show_window_again(hwnd);
+    }
+    // Delivered windows get one last close request; nobody will retry it.
+    for hwnd in tracker.tracked_hwnds() {
+        post_close(HWND(hwnd as *mut c_void));
     }
     if !hook.is_invalid() {
         let _ = unsafe { UnhookWinEvent(hook) };
     }
+}
+
+/// Runs every due step of the tracked windows once.
+fn advance_intercepted_windows(
+    tracker: &mut InterceptTracker,
+    uia_fallbacks: &mut HashMap<isize, mpsc::Receiver<Option<String>>>,
+    on_intercepted: &mut impl FnMut(InterceptedExplorerEvent),
+) {
+    let now = Instant::now();
+    for hwnd in tracker.tracked_hwnds() {
+        if !unsafe { IsWindow(Some(HWND(hwnd as *mut c_void))) }.as_bool() {
+            uia_fallbacks.remove(&hwnd);
+            if let Some(detected) = tracker.window_gone(hwnd) {
+                tracing::debug!(
+                    hwnd,
+                    elapsed_ms = detected.elapsed().as_millis(),
+                    "intercepted Explorer window gone"
+                );
+            }
+        }
+    }
+    let mut deliver = |tracker: &InterceptTracker,
+                       hwnd: isize,
+                       events: Vec<InterceptedExplorerEvent>,
+                       source: &'static str| {
+        if events.is_empty() {
+            return;
+        }
+        let elapsed_ms = tracker
+            .detected_at(hwnd)
+            .map_or(0, |detected| detected.elapsed().as_millis());
+        tracing::debug!(
+            hwnd,
+            elapsed_ms,
+            source,
+            "intercepted Explorer window captured"
+        );
+        for event in events {
+            on_intercepted(event);
+        }
+        if let Some(detected) = tracker.detected_at(hwnd) {
+            tracing::debug!(
+                hwnd,
+                elapsed_ms = detected.elapsed().as_millis(),
+                "intercepted Explorer tab delivered"
+            );
+        }
+    };
+    let finished = uia_fallbacks
+        .iter()
+        .filter_map(|(hwnd, receiver)| match receiver.try_recv() {
+            Ok(raw) => Some((*hwnd, raw)),
+            Err(mpsc::TryRecvError::Disconnected) => Some((*hwnd, None)),
+            Err(mpsc::TryRecvError::Empty) => None,
+        })
+        .collect::<Vec<_>>();
+    for (hwnd, raw) in finished {
+        uia_fallbacks.remove(&hwnd);
+        let Some(raw) = raw else {
+            continue;
+        };
+        let entry = location_from_explorer_path(&raw, &window_title(HWND(hwnd as *mut c_void)));
+        let tab = InterceptedExplorerTab {
+            location: entry.location,
+            display_title: entry.display_title,
+            selected_item: None,
+        };
+        let events = tracker.captured(hwnd, vec![tab], true, now);
+        deliver(tracker, hwnd, events, "uia");
+    }
+    for (hwnd, step) in tracker.due(now) {
+        let handle = HWND(hwnd as *mut c_void);
+        if tracker.is_hidden(hwnd) && unsafe { IsWindowVisible(handle) }.as_bool() {
+            // Explorer may show its window again while it finishes opening.
+            let _ = unsafe { ShowWindowAsync(handle, SW_HIDE) };
+        }
+        match step {
+            Step::Capture => {
+                let tabs = collect_intercepted_tabs_for_window(hwnd);
+                if !tabs.is_empty() {
+                    uia_fallbacks.remove(&hwnd);
+                    let events = tracker.captured(hwnd, tabs, false, Instant::now());
+                    deliver(tracker, hwnd, events, "shell");
+                    continue;
+                }
+                match tracker.capture_missed(hwnd, Instant::now()) {
+                    MissOutcome::Retry => {}
+                    MissOutcome::StartUiaFallback => {
+                        // The breadcrumb bar is only laid out for a shown window.
+                        let _ = unsafe {
+                            ShowWindowAsync(HWND(hwnd as *mut c_void), SW_SHOWNOACTIVATE)
+                        };
+                        uia_fallbacks.insert(hwnd, spawn_uia_location_text(hwnd));
+                    }
+                    MissOutcome::GiveUp { restore } => {
+                        uia_fallbacks.remove(&hwnd);
+                        if restore {
+                            show_window_again(hwnd);
+                        }
+                        tracing::debug!(hwnd, "intercepted Explorer window left to Explorer");
+                    }
+                }
+            }
+            Step::PollSelection => {
+                let tabs = collect_intercepted_tabs_for_window(hwnd);
+                if let Some(event) = tracker.selection_polled(hwnd, &tabs, Instant::now()) {
+                    deliver(tracker, hwnd, vec![event], "late-selection");
+                }
+            }
+            Step::PostClose => {
+                post_close(HWND(hwnd as *mut c_void));
+                if let CloseOutcome::TimedOut { restore } =
+                    tracker.close_posted(hwnd, Instant::now())
+                {
+                    if restore {
+                        show_window_again(hwnd);
+                    }
+                    tracing::debug!(hwnd, "intercepted Explorer window ignored close requests");
+                }
+            }
+        }
+    }
+}
+
+/// Shows a window the interceptor hid, so a window it could not take is never
+/// left hidden and unreachable.
+fn show_window_again(hwnd: isize) {
+    let _ = unsafe { ShowWindowAsync(HWND(hwnd as *mut c_void), SW_SHOW) };
+}
+
+/// Sleeps until a message (including an out-of-context `WinEvent`) arrives
+/// or `timeout` passes.
+fn wait_for_messages(timeout: Duration) {
+    // Round up: waking a fraction of a millisecond early would find nothing due
+    // and spin through zero-length waits.
+    let millis = u32::try_from(timeout.as_micros().div_ceil(1000)).unwrap_or(u32::MAX);
+    let _ = unsafe { MsgWaitForMultipleObjectsEx(None, millis, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
 }
 
 pub fn current_explorer_window_hwnds() -> Vec<isize> {
@@ -162,45 +355,6 @@ pub fn current_explorer_window_hwnds() -> Vec<isize> {
         .into_iter()
         .map(|(hwnd, _)| hwnd)
         .collect()
-}
-
-/// Captures newly opened File Explorer windows on an initialized STA thread,
-/// extracts their active location and optional `/select` item, and closes them.
-pub fn intercept_new_explorer_windows_on_sta(
-    ignored_hwnds: &mut std::collections::HashSet<isize>,
-) -> Vec<InterceptedExplorerTab> {
-    ignored_hwnds.retain(|hwnd| unsafe { IsWindow(Some(HWND(*hwnd as *mut c_void))) }.as_bool());
-    let windows = explorer_windows();
-    let mut intercepted = Vec::new();
-    for (parent_hwnd, _) in windows {
-        if ignored_hwnds.contains(&parent_hwnd) {
-            continue;
-        }
-        let mut captured = Vec::new();
-        for _ in 0..6 {
-            captured = collect_intercepted_tabs_for_window(parent_hwnd);
-            if !captured.is_empty() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(35));
-        }
-        if captured.is_empty()
-            && let Some(fallback) = location_from_uia(parent_hwnd)
-        {
-            captured.push(InterceptedExplorerTab {
-                location: fallback.location,
-                display_title: fallback.display_title,
-                selected_item: None,
-            });
-        }
-        if !captured.is_empty() {
-            ignored_hwnds.insert(parent_hwnd);
-            post_close(HWND(parent_hwnd as *mut c_void));
-            win32_close_until_gone(&[parent_hwnd]);
-            intercepted.extend(captured);
-        }
-    }
-    intercepted
 }
 
 pub fn snapshot_open_explorer_windows() -> Result<Vec<ExplorerWindowSnapshot>, String> {
@@ -596,6 +750,15 @@ fn location_from_uia(parent: isize) -> Option<ExplorerTabSnapshot> {
 }
 
 fn uia_location_text(parent: isize) -> Option<String> {
+    spawn_uia_location_text(parent)
+        .recv_timeout(Duration::from_millis(800))
+        .ok()
+        .flatten()
+}
+
+/// Reads the breadcrumb path on its own STA thread; the result arrives on the
+/// returned channel so the caller decides how long to wait.
+fn spawn_uia_location_text(parent: isize) -> mpsc::Receiver<Option<String>> {
     let (sender, receiver) = mpsc::channel();
     let _ = thread::Builder::new()
         .name("explorer-tab-uia".into())
@@ -606,9 +769,6 @@ fn uia_location_text(parent: isize) -> Option<String> {
             let _ = sender.send(path);
         });
     receiver
-        .recv_timeout(Duration::from_millis(800))
-        .ok()
-        .flatten()
 }
 
 fn read_breadcrumb_path(parent: isize) -> Option<String> {

@@ -129,7 +129,42 @@ fn run_hook_until_quit() -> bool {
 /// refused by the foreground lock and only flashes the taskbar button. Joining the
 /// foreground thread's input queue, and as a last resort a synthetic Alt tap,
 /// lifts that lock the same way a user keystroke would.
+///
+/// Must run on the thread that owns `hwnd`. Joining another thread's input
+/// queue can stall the caller on that thread, so callers that must not wait
+/// on another process use [`activate_hwnd_in_background`].
 pub fn activate_hwnd(hwnd: u64) {
+    activate_hwnd_from(hwnd, true);
+}
+
+/// [`activate_hwnd`] on a short-lived worker thread, so only the worker ever
+/// joins the foreground thread's input queue and the window's own (GPUI)
+/// thread never waits on a busy or closing `explorer.exe` thread.
+///
+/// From a worker `SetActiveWindow` and `SetFocus` cannot reach the window,
+/// whose input queue the worker does not share. They are not needed: once
+/// `SetForegroundWindow` succeeds the system activates the window on its own
+/// thread, and the default `WM_ACTIVATE` handling gives it keyboard focus.
+pub fn activate_hwnd_in_background(hwnd: u64) {
+    if hwnd == 0 {
+        return;
+    }
+    let spawned = thread::Builder::new()
+        .name("superexplorer-activate".into())
+        .spawn(move || {
+            let started = std::time::Instant::now();
+            activate_hwnd_from(hwnd, false);
+            tracing::debug!(
+                elapsed_ms = started.elapsed().as_millis(),
+                "intercepted tab window activated"
+            );
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "activation thread failed to start");
+    }
+}
+
+fn activate_hwnd_from(hwnd: u64, on_window_thread: bool) {
     use windows::Win32::{
         System::Threading::AttachThreadInput,
         UI::{
@@ -177,8 +212,10 @@ pub fn activate_hwnd(hwnd: u64) {
     unsafe {
         let _ = BringWindowToTop(handle);
         let _ = SetForegroundWindow(handle);
-        let _ = SetActiveWindow(handle);
-        let _ = SetFocus(Some(handle));
+        if on_window_thread {
+            let _ = SetActiveWindow(handle);
+            let _ = SetFocus(Some(handle));
+        }
     }
     if attached {
         let _ = unsafe { AttachThreadInput(current, foreground_thread, false) };
@@ -337,7 +374,12 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
+/// Runs inside the low-level keyboard hook, which stalls every keystroke on
+/// the desktop until it returns, so it only does constant-time work and hands
+/// the process spawn to a worker thread.
 fn launch_win_e_window() {
+    // Granted here, while the Win+E keystroke is the last input event, so the
+    // foreground right reaches whichever window ends up opening.
     let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
     if crate::explorer_handoff::main_hwnd() != 0 {
         crate::explorer_intercept::enqueue_in_process_tab(
@@ -346,6 +388,12 @@ fn launch_win_e_window() {
         );
         return;
     }
+    let _ = thread::Builder::new()
+        .name("superexplorer-win-e-launch".into())
+        .spawn(spawn_win_e_window);
+}
+
+fn spawn_win_e_window() {
     let Ok(exe) = env::current_exe() else {
         return;
     };

@@ -1571,6 +1571,7 @@ pub struct ExplorerRoot {
     live_window_publisher: Option<LiveWindowPublisher>,
     handoff_to_file_explorer: Option<HandoffToFileExplorer>,
     intercepted_tab_source: Option<InterceptedTabSource>,
+    intercepted_tab_activator: Option<InterceptedTabActivator>,
     closed_window_id: u64,
     restore_closed_window: Option<ClosedWindowRestore>,
     list_closed_windows: Option<ClosedWindowList>,
@@ -1672,13 +1673,28 @@ pub type HandoffToFileExplorer = Arc<
         + Send
         + Sync,
 >;
-pub type InterceptedTabSource = Arc<
-    dyn Fn() -> Vec<(
-            explorer_model::LocationDescriptor,
-            Option<explorer_model::LocationDescriptor>,
-        )> + Send
-        + Sync,
->;
+/// One request drained from an [`InterceptedTabSource`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum InterceptedTabEvent {
+    /// Open `location` in a new tab, optionally selecting `select_item`.
+    /// `request_id` is set when a [`Self::LateSelection`] may follow.
+    Open {
+        request_id: Option<u64>,
+        location: explorer_model::LocationDescriptor,
+        select_item: Option<explorer_model::LocationDescriptor>,
+    },
+    /// Select `item` in the tab opened for `request_id`, if that tab still
+    /// shows `location` and the user has not selected anything there.
+    LateSelection {
+        request_id: u64,
+        location: explorer_model::LocationDescriptor,
+        item: explorer_model::LocationDescriptor,
+    },
+}
+pub type InterceptedTabSource = Arc<dyn Fn() -> Vec<InterceptedTabEvent> + Send + Sync>;
+/// Brings the window that just opened intercepted tabs to the foreground.
+/// Must return at once: it runs on the GPUI thread.
+pub type InterceptedTabActivator = Arc<dyn Fn() + Send + Sync>;
 pub type ClosedWindowRestore = Arc<dyn Fn(u64, Option<u16>) -> bool + Send + Sync>;
 pub type ClosedWindowList = Arc<dyn Fn() -> Vec<state::ClosedWindowRecord> + Send + Sync>;
 
@@ -2449,6 +2465,7 @@ impl ExplorerRoot {
             live_window_publisher: None,
             handoff_to_file_explorer: None,
             intercepted_tab_source: None,
+            intercepted_tab_activator: None,
             closed_window_id: 0,
             restore_closed_window: None,
             list_closed_windows: None,
@@ -4946,6 +4963,7 @@ impl ExplorerRoot {
             live_window_publisher: None,
             handoff_to_file_explorer: None,
             intercepted_tab_source: None,
+            intercepted_tab_activator: None,
             closed_window_id: 0,
             restore_closed_window: None,
             list_closed_windows: None,
@@ -5078,6 +5096,7 @@ impl ExplorerRoot {
             live_window_publisher: None,
             handoff_to_file_explorer: None,
             intercepted_tab_source: None,
+            intercepted_tab_activator: None,
             closed_window_id: 0,
             restore_closed_window: None,
             list_closed_windows: None,
@@ -5237,23 +5256,57 @@ impl ExplorerRoot {
         self.handoff_to_file_explorer = Some(handoff);
     }
 
-    pub fn attach_intercepted_tab_source(&mut self, source: InterceptedTabSource) {
+    /// Attaches the intercepted tab queue and the activation that runs once
+    /// the drained tabs are open, so the window comes forward already showing
+    /// the requested folder.
+    pub fn attach_intercepted_tab_source(
+        &mut self,
+        source: InterceptedTabSource,
+        activator: InterceptedTabActivator,
+    ) {
         self.intercepted_tab_source = Some(source);
+        self.intercepted_tab_activator = Some(activator);
     }
 
     fn pump_intercepted_tabs(&mut self) -> bool {
         let Some(source) = self.intercepted_tab_source.clone() else {
             return false;
         };
-        let requests = source();
-        if requests.is_empty() {
+        let events = source();
+        if events.is_empty() {
             return false;
         }
+        let mut took_request = false;
         let mut opened = false;
-        for (location, select_item) in requests {
-            if let Some(command) = self.state.open_intercepted_tab(location, select_item) {
-                self.submit_command(command);
-                opened = true;
+        let mut selected_late = false;
+        for event in events {
+            match event {
+                InterceptedTabEvent::Open {
+                    request_id,
+                    location,
+                    select_item,
+                } => {
+                    took_request = true;
+                    let command = self
+                        .state
+                        .open_intercepted_tab(location.clone(), select_item);
+                    if let Some(request_id) = request_id {
+                        self.state.remember_intercepted_tab(request_id, location);
+                    }
+                    if let Some(command) = command {
+                        self.submit_command(command);
+                        opened = true;
+                    }
+                }
+                InterceptedTabEvent::LateSelection {
+                    request_id,
+                    location,
+                    item,
+                } => {
+                    selected_late |= self
+                        .state
+                        .apply_late_intercepted_selection(request_id, &location, item);
+                }
             }
         }
         if opened {
@@ -5261,7 +5314,10 @@ impl ExplorerRoot {
             self.publish_live_window();
             self.notify_durable_state();
         }
-        opened
+        if took_request && let Some(activator) = self.intercepted_tab_activator.as_ref() {
+            activator();
+        }
+        opened || selected_late
     }
 
     pub fn attach_closed_window_bridge(
