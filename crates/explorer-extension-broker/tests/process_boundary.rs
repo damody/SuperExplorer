@@ -1,3 +1,5 @@
+// Exercises Windows worker processes, Shell COM and Job Objects.
+#![cfg(windows)]
 #![allow(
     clippy::items_after_statements,
     reason = "Windows process-boundary fixtures keep platform-only imports and helpers beside the tests that own them"

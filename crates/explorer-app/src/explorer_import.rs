@@ -1,8 +1,11 @@
 //! Import open File Explorer windows/tabs into SuperExplorer processes.
 
-#![expect(
-    unsafe_code,
-    reason = "spawning imported SuperExplorer windows must grant foreground rights"
+#![cfg_attr(
+    windows,
+    expect(
+        unsafe_code,
+        reason = "spawning imported SuperExplorer windows must grant foreground rights"
+    )
 )]
 
 use std::{
@@ -13,7 +16,8 @@ use std::{
 use explorer_model::{
     ExplorerWindowState, HistoryEntry, LocationDescriptor, SessionStore, TabState,
 };
-use explorer_shell_win::{ExplorerWindowSnapshot, snapshot_open_explorer_windows};
+#[cfg(windows)]
+use crate::shell::{ExplorerWindowSnapshot, snapshot_open_explorer_windows};
 use serde::{Deserialize, Serialize};
 
 pub const INITIAL_TABS_ENV: &str = "SUPEREXPLORER_INITIAL_TABS";
@@ -22,6 +26,7 @@ pub const WIN_E_ENV: &str = "SUPEREXPLORER_WIN_E";
 pub const IMPORT_PATH_PREFIX_ENV: &str = "SUPEREXPLORER_IMPORT_PATH_PREFIX";
 pub const RESTORE_WINDOW_ID_ENV: &str = "SUPEREXPLORER_RESTORE_WINDOW_ID";
 pub const RESTORE_TAB_INDEX_ENV: &str = "SUPEREXPLORER_RESTORE_TAB_INDEX";
+#[cfg(windows)]
 const ENV_PAYLOAD_SOFT_LIMIT: usize = 24 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -136,6 +141,17 @@ pub fn consume_launch_import(first_ordinary_process: bool) -> LaunchImport {
     if saved_session_has_windows() {
         return LaunchImport::ordinary(None, 0);
     }
+    import_open_file_explorer_windows()
+}
+
+/// Linux has no File Explorer windows to import.
+#[cfg(not(windows))]
+fn import_open_file_explorer_windows() -> LaunchImport {
+    LaunchImport::ordinary(None, 0)
+}
+
+#[cfg(windows)]
+fn import_open_file_explorer_windows() -> LaunchImport {
     match snapshot_open_explorer_windows() {
         Ok(windows) => {
             let windows = windows
@@ -163,7 +179,7 @@ pub fn consume_launch_import(first_ordinary_process: bool) -> LaunchImport {
                 this_window.is_some(),
             );
             imported_hwnds.extend(spawn_extra_windows(&windows[1..1 + extra]));
-            explorer_shell_win::close_explorer_windows(&imported_hwnds);
+            crate::shell::close_explorer_windows(&imported_hwnds);
             LaunchImport::ordinary(this_window, imported_hwnds.len())
         }
         Err(error) => {
@@ -215,10 +231,12 @@ pub fn spawn_restored_window(
         .stderr(Stdio::null());
     // SAFETY: the pid is an integer; the call only grants foreground permission
     // to the imported SuperExplorer window.
+    #[cfg(windows)]
     let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX) };
     let child = command
         .spawn()
         .map_err(|error| format!("spawn SuperExplorer: {error}"))?;
+    #[cfg(windows)]
     let _ =
         unsafe { windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id()) };
     drop(child);
@@ -232,6 +250,7 @@ pub fn this_pc_entry() -> HistoryEntry {
     )
 }
 
+#[cfg(windows)]
 fn window_allowed_for_import(window: &ExplorerWindowSnapshot) -> bool {
     let Ok(prefix) = env::var(IMPORT_PATH_PREFIX_ENV) else {
         return true;
@@ -272,6 +291,7 @@ fn read_initial_tabs_file() -> Option<ImportedTabsPayload> {
     payload
 }
 
+#[cfg(windows)]
 fn spawn_extra_windows(windows: &[ExplorerWindowSnapshot]) -> Vec<isize> {
     let Ok(exe) = env::current_exe() else {
         return Vec::new();
@@ -294,6 +314,7 @@ fn spawn_extra_windows(windows: &[ExplorerWindowSnapshot]) -> Vec<isize> {
     imported
 }
 
+#[cfg(windows)]
 fn spawn_imported_window(
     exe: &std::path::Path,
     payload: &ImportedTabsPayload,
@@ -324,16 +345,19 @@ fn spawn_imported_window(
     }
     // SAFETY: ASFW_ANY / the child pid are integers; the call only grants
     // foreground permission for the imported SuperExplorer window.
+    #[cfg(windows)]
     let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX) };
     let child = command
         .spawn()
         .map_err(|error| format!("spawn SuperExplorer: {error}"))?;
+    #[cfg(windows)]
     let _ =
         unsafe { windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id()) };
     drop(child);
     Ok(())
 }
 
+#[cfg(windows)]
 fn payload_from_snapshot(window: &ExplorerWindowSnapshot) -> Option<ImportedTabsPayload> {
     if window.tabs.is_empty() {
         return None;
@@ -351,6 +375,7 @@ fn payload_from_snapshot(window: &ExplorerWindowSnapshot) -> Option<ImportedTabs
     })
 }
 
+#[cfg(windows)]
 fn window_from_snapshot(window: &ExplorerWindowSnapshot) -> Option<ExplorerWindowState> {
     window_from_payload(&payload_from_snapshot(window)?)
 }
@@ -375,10 +400,11 @@ fn window_from_payload(payload: &ImportedTabsPayload) -> Option<ExplorerWindowSt
     ExplorerWindowState::from_restored_tabs(tabs, active_id, fallback).ok()
 }
 
-#[cfg(test)]
+// File Explorer import fixtures need live Explorer windows.
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use explorer_shell_win::ExplorerTabSnapshot;
+    use crate::shell::ExplorerTabSnapshot;
 
     #[test]
     fn startup_window_budget_caps_session_restore_beside_file_explorer_import() {
@@ -564,7 +590,7 @@ mod tests {
     #[test]
     #[ignore = "opens live File Explorer windows; run explicitly when Explorer is healthy"]
     fn live_isolated_round_trip_under_prefix() {
-        use explorer_shell_win::{
+        use crate::shell::{
             ExplorerHandoffWindow, close_explorer_windows, open_file_explorer_windows,
         };
         use std::{
@@ -786,7 +812,7 @@ mod tests {
             .filter(|window| window_under_prefix(window, prefix))
             .map(|window| window.hwnd)
             .collect::<Vec<_>>();
-        explorer_shell_win::close_explorer_windows(&hwnds);
+        crate::shell::close_explorer_windows(&hwnds);
     }
 
     fn matching_exe_count(exe: &std::path::Path) -> usize {

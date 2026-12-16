@@ -232,6 +232,10 @@ pub enum ExplorerAction {
     ToggleNavigationNode {
         location: explorer_model::LocationDescriptor,
     },
+    /// Unmounts and ejects a removable/network mount shown in the Linux navigation pane.
+    EjectNavigationMount {
+        location: explorer_model::LocationDescriptor,
+    },
     ShowNavigationContextMenu {
         location: Option<explorer_model::LocationDescriptor>,
         owner_window: u64,
@@ -341,6 +345,18 @@ pub enum ExplorerAction {
         row_index: usize,
     },
     ShowRemoteBackgroundProperties,
+    /// Linux GPUI context menu: show or hide the "Open with" application list.
+    ToggleLinuxOpenWithMenu,
+    /// Linux GPUI context menu: make the next "Open with" choice the default application.
+    ToggleLinuxOpenWithSetDefault,
+    /// Opens the context-menu target with a specific `.desktop` application (Linux).
+    OpenSelectedWith {
+        desktop_id: String,
+    },
+    /// Opens a terminal in the context-menu folder (Linux).
+    OpenTerminalHere,
+    /// Extracts each selected archive into a sibling folder (Linux).
+    ExtractSelectedHere,
     ToggleNewMenu,
     CloseNewMenu,
     MoveNewMenuFocus {
@@ -895,6 +911,7 @@ impl ExplorerAction {
             Self::ActivateBreadcrumbChild { .. } => "ActivateBreadcrumbChild",
             Self::ActivateNavigationItem { .. } => "ActivateNavigationItem",
             Self::ToggleNavigationNode { .. } => "ToggleNavigationNode",
+            Self::EjectNavigationMount { .. } => "EjectNavigationMount",
             Self::ShowNavigationContextMenu { .. } => "ShowNavigationContextMenu",
             Self::CloseNavigationFallbackContextMenu => "CloseNavigationFallbackContextMenu",
             Self::OpenNavigationInNewTab { .. } => "OpenNavigationInNewTab",
@@ -947,6 +964,11 @@ impl ExplorerAction {
             Self::CreateRemoteSymlink => "CreateRemoteSymlink",
             Self::CreateRemoteSymlinkToFolder { .. } => "CreateRemoteSymlinkToFolder",
             Self::ShowRemoteBackgroundProperties => "ShowRemoteBackgroundProperties",
+            Self::ToggleLinuxOpenWithMenu => "ToggleLinuxOpenWithMenu",
+            Self::ToggleLinuxOpenWithSetDefault => "ToggleLinuxOpenWithSetDefault",
+            Self::OpenSelectedWith { .. } => "OpenSelectedWith",
+            Self::OpenTerminalHere => "OpenTerminalHere",
+            Self::ExtractSelectedHere => "ExtractSelectedHere",
             Self::ToggleNewMenu => "ToggleNewMenu",
             Self::CloseNewMenu => "CloseNewMenu",
             Self::MoveNewMenuFocus { .. } => "MoveNewMenuFocus",
@@ -1763,6 +1785,7 @@ fn action_available(state: &AppViewState, action: &ExplorerAction) -> bool {
         | ExplorerAction::ActivateBreadcrumbChild { .. } => true,
         ExplorerAction::ActivateNavigationItem { .. }
         | ExplorerAction::ToggleNavigationNode { .. }
+        | ExplorerAction::EjectNavigationMount { .. }
         | ExplorerAction::ShowNavigationContextMenu { .. }
         | ExplorerAction::CloseNavigationFallbackContextMenu
         | ExplorerAction::OpenNavigationInNewTab { .. } => true,
@@ -1864,6 +1887,11 @@ fn action_available(state: &AppViewState, action: &ExplorerAction) -> bool {
         | ExplorerAction::CreateRemoteSymlinkToFolder { .. }
         | ExplorerAction::ToggleNewMenu => state.active_presentation().can_write,
         ExplorerAction::ShowRemoteBackgroundProperties => true,
+        ExplorerAction::ToggleLinuxOpenWithMenu
+        | ExplorerAction::ToggleLinuxOpenWithSetDefault
+        | ExplorerAction::OpenSelectedWith { .. }
+        | ExplorerAction::OpenTerminalHere => state.linux_context_menu().is_some(),
+        ExplorerAction::ExtractSelectedHere => state.has_selected_local_files(),
         ExplorerAction::CloseNewMenu | ExplorerAction::MoveNewMenuFocus { .. } => true,
         ExplorerAction::CreateNewItem { index } => {
             state.active_presentation().can_write && *index < state.new_items().len()
@@ -2236,6 +2264,10 @@ fn apply_action(state: &mut AppViewState, action: ExplorerAction) -> FocusSurfac
             state.focus(FocusSurface::NavigationPane);
             FocusSurface::NavigationPane
         }
+        ExplorerAction::EjectNavigationMount { .. } => {
+            state.focus(FocusSurface::NavigationPane);
+            FocusSurface::NavigationPane
+        }
         ExplorerAction::ShowNavigationContextMenu { location, .. } => {
             if let Some(location) = location {
                 state.set_navigation_focus(location.clone());
@@ -2386,6 +2418,11 @@ fn apply_action(state: &mut AppViewState, action: ExplorerAction) -> FocusSurfac
         | ExplorerAction::CreateRemoteSymlink
         | ExplorerAction::CreateRemoteSymlinkToFolder { .. }
         | ExplorerAction::ShowRemoteBackgroundProperties
+        | ExplorerAction::ToggleLinuxOpenWithMenu
+        | ExplorerAction::ToggleLinuxOpenWithSetDefault
+        | ExplorerAction::OpenSelectedWith { .. }
+        | ExplorerAction::OpenTerminalHere
+        | ExplorerAction::ExtractSelectedHere
         | ExplorerAction::CreateNewItem { .. }
         | ExplorerAction::RecycleDeleteSelected
         | ExplorerAction::CreateShortcutSelected

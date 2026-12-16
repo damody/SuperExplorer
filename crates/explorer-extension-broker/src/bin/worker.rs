@@ -108,6 +108,7 @@ fn main() {
 
 /// Worker argument that preloads context-menu handlers while waiting for the request.
 const PREWARM_CONTEXT_MENU: &str = "--prewarm-context-menu";
+#[cfg(windows)]
 const PREWARM_DELAY_MS: u64 = 1_500;
 
 #[cfg(windows)]
@@ -278,6 +279,15 @@ fn run_preview_session(
     }
 }
 
+/// Shell extension work (preview handlers, context menus, thumbnails, namespaces) is
+/// Windows-only: Linux has no in-process Shell extensions to isolate. Linux `.so` plugins run in
+/// the extension host, and Linux child isolation lives in `explorer_extension_protocol::unix`.
+#[cfg(not(windows))]
+fn execute_operation(_request: &explorer_extension_protocol::StartPayload) -> Vec<u8> {
+    b"unsupported-platform".to_vec()
+}
+
+#[cfg(windows)]
 fn execute_operation(request: &explorer_extension_protocol::StartPayload) -> Vec<u8> {
     match request.operation {
         explorer_extension_protocol::OperationClass::Preview => {
@@ -296,6 +306,7 @@ fn execute_operation(request: &explorer_extension_protocol::StartPayload) -> Vec
     }
 }
 
+#[cfg(windows)]
 fn execute_context_menu(request: &explorer_extension_protocol::StartPayload) -> Vec<u8> {
     if request.flags & 0x8000_0000 != 0 {
         return execute_context_menu_payload(request);
@@ -373,6 +384,7 @@ fn execute_context_menu(request: &explorer_extension_protocol::StartPayload) -> 
     }
 }
 
+#[cfg(windows)]
 fn execute_context_menu_payload(request: &explorer_extension_protocol::StartPayload) -> Vec<u8> {
     let Ok(payload) = explorer_extension_protocol::ContextMenuPayload::decode(&request.descriptor)
     else {
@@ -502,6 +514,7 @@ fn execute_context_menu_payload(request: &explorer_extension_protocol::StartPayl
     }
 }
 
+#[cfg(windows)]
 fn execute_thumbnail(request: &explorer_extension_protocol::StartPayload) -> Vec<u8> {
     if request.flags & 0x8000_0000 != 0 {
         return execute_thumbnail_payload(request);
@@ -553,6 +566,7 @@ fn execute_thumbnail(request: &explorer_extension_protocol::StartPayload) -> Vec
     }
 }
 
+#[cfg(windows)]
 fn execute_thumbnail_payload(request: &explorer_extension_protocol::StartPayload) -> Vec<u8> {
     let Ok(payload) = explorer_extension_protocol::ThumbnailPayload::decode(&request.descriptor)
     else {
@@ -632,6 +646,7 @@ fn execute_thumbnail_payload(request: &explorer_extension_protocol::StartPayload
         .unwrap_or_else(|_| b"thumbnail-malformed".to_vec())
 }
 
+#[cfg(windows)]
 fn execute_namespace(request: &explorer_extension_protocol::StartPayload) -> Vec<u8> {
     if request.flags & 0x8000_0000 != 0 {
         let Ok(location) =

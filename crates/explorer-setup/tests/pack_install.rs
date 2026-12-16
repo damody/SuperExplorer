@@ -1,3 +1,4 @@
+#![cfg(windows)]
 use std::{fs, process::Command};
 
 #[test]

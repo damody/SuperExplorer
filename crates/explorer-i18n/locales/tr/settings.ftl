@@ -146,3 +146,6 @@ settings-cache-inspector-close = Kapat
 settings-cache-inspector-empty = Bu önbellek boş
 settings-cache-inspector-count = { $count } resim
 settings-cache-inspector-truncated = İlk { $count } resim gösteriliyor
+settings-search-engine-plocate = plocate dizini
+settings-search-engine-unsupported-plocate = plocate veya veritabanı yüklü değil
+settings-search-engine-unsupported-mft-linux = MFT dizinleri yalnızca Windows NTFS birimlerinde bulunur

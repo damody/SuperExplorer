@@ -107,6 +107,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn summary_is_written_atomically_relative_to_captured_cwd() {
         let ai = Arc::new(FakeAiClient::default());
         ai.push_response(Ok(AiResponse {

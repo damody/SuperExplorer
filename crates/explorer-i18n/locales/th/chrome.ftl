@@ -246,3 +246,5 @@ chrome-show-proportional-bar = แสดงแถบสัดส่วน
 chrome-show-comment-blank-detail = แสดงรายละเอียดความเห็นและบรรทัดว่าง
 chrome-tab-strip-vscroll = แถบเลื่อนแนวตั้งของแถบแท็บ
 chrome-new-bookmark-toolbar-folder = โฟลเดอร์แถบเครื่องมือบุ๊กมาร์กใหม่
+nav-file-system = ระบบไฟล์
+nav-eject = นำออก

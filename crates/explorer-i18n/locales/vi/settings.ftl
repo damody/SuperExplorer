@@ -146,3 +146,6 @@ settings-cache-inspector-close = Đóng
 settings-cache-inspector-empty = Bộ đệm này trống
 settings-cache-inspector-count = { $count } ảnh
 settings-cache-inspector-truncated = Đang hiện { $count } ảnh đầu tiên
+settings-search-engine-plocate = Chỉ mục plocate
+settings-search-engine-unsupported-plocate = Chưa cài đặt plocate hoặc cơ sở dữ liệu của nó
+settings-search-engine-unsupported-mft-linux = Chỉ mục MFT chỉ có trên ổ đĩa NTFS của Windows

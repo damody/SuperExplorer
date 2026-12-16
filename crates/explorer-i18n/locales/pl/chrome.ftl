@@ -246,3 +246,5 @@ chrome-show-proportional-bar = Pokaż pasek proporcjonalny
 chrome-show-comment-blank-detail = Pokaż komentarze i puste wiersze
 chrome-tab-strip-vscroll = Pionowy pasek przewijania paska kart
 chrome-new-bookmark-toolbar-folder = Nowy folder paska zakładek
+nav-file-system = System plików
+nav-eject = Wysuń

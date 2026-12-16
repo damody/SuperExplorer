@@ -162,7 +162,7 @@ pub mod integration_test_support {
                 "manifest_version": 1,
                 "package": { "id": package_id, "version": "1.0.0" },
                 "publisher": { "id": "example.publisher", "display_name": "Example Publisher", "contacts": [{ "kind": "email", "value": "support@example.invalid", "purposes": ["support"] }] },
-                "sdk": { "bundle_id": "dev.20260802", "target": "x86_64-pc-windows-msvc", "abi_schema": 1, "gpui": true, "ui_abi_fingerprint": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" },
+                "sdk": { "bundle_id": "dev.20260802", "target": crate::package_validation::HOST_TARGET_V1, "abi_schema": 1, "gpui": true, "ui_abi_fingerprint": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" },
                 "rust": [], "lua": [], "skins": [], "locales": [], "tools": [],
                 "features": [{ "id": "feature", "capabilities": ["gpui.render"], "dependencies": [] }],
                 "dependencies": [], "payloads": [], "signature": { "kind": "unsigned" }, "data_version": 1
@@ -617,7 +617,7 @@ mod tests {
         let manifest = PackageManifestV1::parse_json(&json!({
             "manifest_version": 1, "package": { "id": package_id, "version": "1.0.0" },
             "publisher": { "id": "example.publisher", "display_name": "Example Publisher", "contacts": [{ "kind": "email", "value": "support@example.invalid", "purposes": ["support"] }] },
-            "sdk": { "bundle_id": "dev.20260802", "target": "x86_64-pc-windows-msvc", "abi_schema": 1, "gpui": gpui, "ui_abi_fingerprint": if gpui { Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") } else { None } },
+            "sdk": { "bundle_id": "dev.20260802", "target": crate::package_validation::HOST_TARGET_V1, "abi_schema": 1, "gpui": gpui, "ui_abi_fingerprint": if gpui { Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") } else { None } },
             "rust": [], "lua": [], "skins": [], "locales": [], "tools": [], "features": features, "dependencies": [], "payloads": [], "signature": { "kind": "unsigned" }, "data_version": 1
         }).to_string()).expect("valid test manifest");
         let candidate = PackageValidationResultV1::for_resolver_test(manifest);

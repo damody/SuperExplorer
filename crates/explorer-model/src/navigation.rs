@@ -363,15 +363,90 @@ pub enum PresentationChange {
 }
 
 /// Incrementally merged directory entries in deterministic presentation order.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct DirectorySnapshot {
     revision: u64,
+    /// Identifies one append history; every clone starts its own, so a restored or replaced copy
+    /// never resumes a scan recorded against another copy.
+    lineage: u64,
+    /// Advances when an existing row changes, moves or disappears; appends leave it alone.
+    rewrite_revision: u64,
     entries: Arc<Vec<FileEntry>>,
     indices: Arc<HashMap<ShellItemId, usize>>,
     sort_keys: Arc<Vec<FileEntrySortKeys>>,
 }
 
+static NEXT_SNAPSHOT_LINEAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_snapshot_lineage() -> u64 {
+    NEXT_SNAPSHOT_LINEAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl Default for DirectorySnapshot {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            lineage: next_snapshot_lineage(),
+            rewrite_revision: 0,
+            entries: Arc::default(),
+            indices: Arc::default(),
+            sort_keys: Arc::default(),
+        }
+    }
+}
+
+impl Clone for DirectorySnapshot {
+    fn clone(&self) -> Self {
+        Self {
+            revision: self.revision,
+            lineage: next_snapshot_lineage(),
+            rewrite_revision: self.rewrite_revision,
+            entries: Arc::clone(&self.entries),
+            indices: Arc::clone(&self.indices),
+            sort_keys: Arc::clone(&self.sort_keys),
+        }
+    }
+}
+
+/// Equality is about content; append-history bookkeeping is not compared.
+impl PartialEq for DirectorySnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.revision == other.revision
+            && self.entries == other.entries
+            && self.indices == other.indices
+            && self.sort_keys == other.sort_keys
+    }
+}
+
+impl Eq for DirectorySnapshot {}
+
+/// Where an incremental consumer stopped reading a [`DirectorySnapshot`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SnapshotAppendMark {
+    lineage: u64,
+    rewrite_revision: u64,
+    len: usize,
+}
+
 impl DirectorySnapshot {
+    /// Marks the current end of this snapshot's append history.
+    pub fn append_mark(&self) -> SnapshotAppendMark {
+        SnapshotAppendMark {
+            lineage: self.lineage,
+            rewrite_revision: self.rewrite_revision,
+            len: self.entries.len(),
+        }
+    }
+
+    /// The first index not yet seen at `mark`, when everything before it is unchanged since;
+    /// `None` when rows were updated, moved or removed, or `mark` belongs to another copy.
+    pub fn appended_since(&self, mark: &SnapshotAppendMark) -> Option<usize> {
+        (mark.lineage == self.lineage
+            && mark.rewrite_revision == self.rewrite_revision
+            && mark.len <= self.entries.len())
+        .then_some(mark.len)
+    }
+
     /// Monotonic content revision used by cached presentation projections.
     pub const fn revision(&self) -> u64 {
         self.revision
@@ -442,6 +517,7 @@ impl DirectorySnapshot {
                 let keys = FileEntrySortKeys::for_entry(&entry);
                 Arc::make_mut(&mut self.entries)[index] = entry;
                 Arc::make_mut(&mut self.sort_keys)[index] = keys;
+                self.rewrite_revision = self.rewrite_revision.saturating_add(1);
                 PresentationChange::Updated(id)
             }
         } else {
@@ -460,6 +536,7 @@ impl DirectorySnapshot {
         let Some(index) = self.indices.get(id).copied() else {
             return PresentationChange::Unchanged;
         };
+        self.rewrite_revision = self.rewrite_revision.saturating_add(1);
         let removed = Arc::make_mut(&mut self.entries).remove(index).id;
         Arc::make_mut(&mut self.sort_keys).remove(index);
         let indices = Arc::make_mut(&mut self.indices);
@@ -488,6 +565,7 @@ impl DirectorySnapshot {
         let (entries, sort_keys): (Vec<_>, Vec<_>) = retained.into_iter().unzip();
         self.entries = Arc::new(entries);
         self.sort_keys = Arc::new(sort_keys);
+        self.rewrite_revision = self.rewrite_revision.saturating_add(1);
         self.rebuild_indices();
         self.advance_revision();
     }
@@ -3084,6 +3162,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn filesystem_breadcrumbs_distinguish_drive_folder_and_archive_icons() {
         let address = AddressBarState::for_entry(&HistoryEntry::new(
             LocationDescriptor::file_system(r"D:\fixture\bundle.zip"),
@@ -3211,6 +3290,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn breadcrumb_roving_focus_menu_pages_and_typeahead_are_tab_local_state() {
         let initial = HistoryEntry::new(location("Current"), "Current");
         let mut address = AddressBarState::for_entry(&initial);
@@ -3389,6 +3469,43 @@ mod tests {
         assert_eq!(snapshot.remove(&id(1)), PresentationChange::Removed(id(1)));
         selection.reconcile(&snapshot);
         assert!(selection.is_empty());
+    }
+
+    #[test]
+    fn append_mark_resumes_only_after_pure_appends_on_the_same_copy() {
+        let mut snapshot = DirectorySnapshot::default();
+        snapshot.upsert_batch([entry(1, "a"), entry(2, "b")]);
+        let mark = snapshot.append_mark();
+        assert_eq!(snapshot.appended_since(&mark), Some(2));
+        snapshot.upsert_batch([entry(3, "c")]);
+        assert_eq!(snapshot.appended_since(&mark), Some(2));
+        // Re-sending an identical row is not a rewrite.
+        snapshot.upsert(entry(3, "c"));
+        assert_eq!(snapshot.appended_since(&mark), Some(2));
+
+        let mark = snapshot.append_mark();
+        snapshot.upsert(entry(1, "renamed"));
+        assert_eq!(snapshot.appended_since(&mark), None);
+
+        let mark = snapshot.append_mark();
+        snapshot.remove(&id(2));
+        assert_eq!(snapshot.appended_since(&mark), None);
+
+        let mark = snapshot.append_mark();
+        snapshot.retain(|entry| entry.id != id(3));
+        assert_eq!(snapshot.appended_since(&mark), None);
+
+        let mark = snapshot.append_mark();
+        let copy = snapshot.clone();
+        assert_eq!(
+            copy, snapshot,
+            "content equality ignores append bookkeeping"
+        );
+        assert_eq!(copy.appended_since(&mark), None);
+        assert_eq!(
+            snapshot.appended_since(&mark),
+            Some(snapshot.entries().len())
+        );
     }
 
     #[test]

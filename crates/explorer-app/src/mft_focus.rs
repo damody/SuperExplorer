@@ -1,4 +1,6 @@
 //! Versioned focus-lease wire contract and authorization policy.
+// The named-pipe transport is Windows-only; the wire contract is unused elsewhere.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
 
@@ -259,6 +261,19 @@ impl Drop for FocusWindowReporterV1 {
             .sender
             .send(ReporterCommandV1::Focus(self.lease_id, false));
     }
+}
+
+/// Linux: no MFT service consumes focus leases, so focus reports are dropped.
+#[cfg(not(windows))]
+pub struct FocusWindowReporterV1;
+
+#[cfg(not(windows))]
+impl FocusWindowReporterV1 {
+    pub const fn new() -> Self {
+        Self
+    }
+
+    pub const fn set_focused(&self, _focused: bool) {}
 }
 
 #[cfg(windows)]
@@ -919,6 +934,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
+    #[cfg(windows)]
     #[test]
     fn endpoint_and_resource_contracts_are_versioned_and_bounded() {
         assert_ne!(FOCUS_PIPE_NAME, r"\\.\pipe\SuperExplorerMftFolderSizeV1");

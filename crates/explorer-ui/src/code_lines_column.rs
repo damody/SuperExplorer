@@ -194,8 +194,22 @@ pub struct CodeLinesColumnVisuals {
     item_cache: HashMap<ShellItemId, CodeLinesValueV1>,
     item_error_cache: HashMap<ShellItemId, String>,
     item_lru: VecDeque<ShellItemId>,
-    hydrated_entries: Option<Arc<Vec<explorer_model::FileEntry>>>,
+    /// The listing last hydrated. Weak, so the snapshot can keep appending in place instead of
+    /// copying every row whenever a batch arrives.
+    hydrated_entries: Option<HydratedListing>,
 }
+
+#[derive(Clone, Debug)]
+struct HydratedListing(std::sync::Weak<Vec<explorer_model::FileEntry>>);
+
+/// Compares the listing contents, as the strong reference this replaced did.
+impl PartialEq for HydratedListing {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.upgrade() == other.0.upgrade()
+    }
+}
+
+impl Eq for HydratedListing {}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct CodeLinesDirectorySnapshotV1 {
@@ -313,12 +327,24 @@ impl CodeLinesColumnVisuals {
         if self
             .hydrated_entries
             .as_ref()
-            .is_some_and(|previous| Arc::ptr_eq(previous, &entries))
+            .is_some_and(|previous| std::ptr::eq(previous.0.as_ptr(), Arc::as_ptr(&entries)))
         {
             return false;
         }
-        let changed = self.hydrate_items(entries.iter().map(|entry| entry.id.clone()));
-        self.hydrated_entries = Some(entries);
+        // Only cached items can hydrate, so walk whichever side is smaller.
+        let changed = if self.item_cache.len() + self.item_error_cache.len() < entries.len() {
+            let item_ids = self
+                .item_cache
+                .keys()
+                .chain(self.item_error_cache.keys())
+                .filter(|item_id| snapshot.get(item_id).is_some())
+                .cloned()
+                .collect::<std::collections::HashSet<_>>();
+            self.hydrate_items(item_ids)
+        } else {
+            self.hydrate_items(entries.iter().map(|entry| entry.id.clone()))
+        };
+        self.hydrated_entries = Some(HydratedListing(Arc::downgrade(&entries)));
         changed
     }
 

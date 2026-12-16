@@ -451,6 +451,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn quick_access_and_home_are_stable_deduplicated_and_privacy_filtered() {
         let make = |id, path: &str| ShellIdentity {
             stable_id: ShellItemId::from_provider_bytes([id]).expect("id"),

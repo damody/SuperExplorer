@@ -15,7 +15,11 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 const PACKAGE_ID: &str = "example.lifecycle";
-const TARGET: &str = "x86_64-pc-windows-msvc";
+const TARGET: &str = if cfg!(windows) {
+    "x86_64-pc-windows-msvc"
+} else {
+    "x86_64-unknown-linux-gnu"
+};
 
 struct Fixture {
     source_root: TempDir,

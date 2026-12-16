@@ -13,6 +13,7 @@
 pub mod archive;
 pub mod diagnostics;
 pub mod error;
+pub mod paths;
 pub mod process;
 pub mod roadmap;
 

@@ -208,6 +208,9 @@ enum GlobalEvidenceV1 {
 struct LaunchLeaseV1 {
     #[cfg(windows)]
     owner: Option<File>,
+    /// Holds an exclusive `flock` for the launch's lifetime; the kernel drops it on crash.
+    #[cfg(not(windows))]
+    _owner: File,
 }
 
 struct DirectoryLeaseV1 {
@@ -225,8 +228,19 @@ pub(crate) struct PluginCallGuardStoreV1 {
     root: PathBuf,
     launch: PathBuf,
     _application_state_lease: DirectoryLeaseV1,
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "lease is held, not read, off Windows")
+    )]
     marker_root_lease: DirectoryLeaseV1,
     launch_directory_lease: DirectoryLeaseV1,
+    #[cfg_attr(
+        not(windows),
+        allow(
+            dead_code,
+            reason = "holds the launch owner flock for the store's lifetime"
+        )
+    )]
     launch_lease: LaunchLeaseV1,
     overlay: Mutex<OverlayV1>,
     io: Mutex<()>,
@@ -364,6 +378,7 @@ impl PluginCallGuardStoreV1 {
             drop(overlay);
             return self.confirm_global_locked();
         }
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut marker = match &mut *overlay {
             OverlayV1::Incidents(incidents) => incidents
                 .remove(&incident_id.0)
@@ -397,6 +412,7 @@ impl PluginCallGuardStoreV1 {
         Ok(())
     }
 
+    #[cfg(windows)]
     fn restore_scoped_incident(
         &self,
         incident_id: NativeSafeModeIncidentIdV1,
@@ -1045,11 +1061,6 @@ fn acquire_directory_lease(_: &Path) -> Result<DirectoryLeaseV1, NativeLifecycle
 }
 
 #[cfg(not(windows))]
-fn acquire_removable_directory_lease(_: &Path) -> Result<DirectoryLeaseV1, NativeLifecycleErrorV1> {
-    Ok(DirectoryLeaseV1 {})
-}
-
-#[cfg(not(windows))]
 fn reopen_dead_namespace(_: &Path, _: &mut DirectoryLeaseV1) -> Result<DirectoryLeaseV1, ()> {
     Ok(DirectoryLeaseV1 {})
 }
@@ -1086,9 +1097,29 @@ fn create_owner_lease(launch: &Path) -> Result<LaunchLeaseV1, NativeLifecycleErr
     Ok(LaunchLeaseV1 { owner: Some(owner) })
 }
 
+/// Unix launch ownership: a no-follow `owner.lease` holding an exclusive `flock`. A live launch
+/// keeps the lock; the kernel releases it when the process exits or crashes, which is what lets a
+/// later scan tell a crashed launch from a concurrently running one.
 #[cfg(not(windows))]
-fn create_owner_lease(_: &Path) -> Result<LaunchLeaseV1, NativeLifecycleErrorV1> {
-    Ok(LaunchLeaseV1 {})
+fn create_owner_lease(launch: &Path) -> Result<LaunchLeaseV1, NativeLifecycleErrorV1> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut owner = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(launch.join("owner.lease"))
+        .map_err(|_| NativeLifecycleErrorV1::MarkerStateUnavailable)?;
+    owner
+        .try_lock()
+        .map_err(|_| NativeLifecycleErrorV1::MarkerStateUnavailable)?;
+    owner
+        .write_all(b"v1")
+        .and_then(|()| owner.sync_all())
+        .map_err(|_| NativeLifecycleErrorV1::MarkerStateUnavailable)?;
+    Ok(LaunchLeaseV1 { _owner: owner })
 }
 
 #[cfg(windows)]
@@ -1174,10 +1205,32 @@ fn namespace_owner_state(namespace: &Path) -> Result<NamespaceOwnerStateV1, ()> 
 }
 
 #[cfg(not(windows))]
-fn namespace_owner_state(_: &Path) -> Result<NamespaceOwnerStateV1, ()> {
-    // The production lease is Windows-specific. Other platforms remain
-    // fail-closed when stale namespaces are present.
-    Ok(NamespaceOwnerStateV1::Dead(()))
+fn namespace_owner_state(namespace: &Path) -> Result<NamespaceOwnerStateV1, ()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut owner = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(namespace.join("owner.lease"))
+        .map_err(|_| ())?;
+    if !owner.metadata().map_err(|_| ())?.is_file() {
+        return Err(());
+    }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut owner)
+        .take(3)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ())?;
+    if bytes != b"v1" {
+        return Err(());
+    }
+    // A shared probe conflicts with the owner's exclusive lock; success means no live owner.
+    // The probe lock is released when `owner` drops: nobody re-creates a random namespace.
+    match owner.try_lock_shared() {
+        Ok(()) => Ok(NamespaceOwnerStateV1::Dead(())),
+        Err(fs::TryLockError::WouldBlock) => Ok(NamespaceOwnerStateV1::Live),
+        Err(fs::TryLockError::Error(_)) => Err(()),
+    }
 }
 
 fn scan_dead_namespace(namespace: &Path, deadline: Instant) -> Result<Vec<ScannedMarkerV1>, ()> {
@@ -1206,6 +1259,7 @@ fn scan_dead_namespace(namespace: &Path, deadline: Instant) -> Result<Vec<Scanne
         if recovered.len() == MAX_MARKER_ENTRIES_V1 {
             return Err(());
         }
+        #[cfg_attr(not(windows), allow(unused_variables))]
         let (recovered_file, bytes) = open_recovered_marker(&path)?;
         if bytes.len() > MAX_MARKER_BYTES_V1 {
             return Err(());
@@ -1384,7 +1438,13 @@ fn cleanup_dead_namespace(
 
 #[cfg(not(windows))]
 fn cleanup_dead_namespace(_: (), _: DirectoryLeaseV1, namespace: &Path) -> io::Result<()> {
-    fs::remove_dir(namespace)
+    // Unlike the Windows owner handle, a dead owner's lease file outlives its process.
+    fs::remove_file(namespace.join("owner.lease"))?;
+    fs::remove_dir(namespace)?;
+    namespace
+        .parent()
+        .ok_or_else(|| io::Error::other("namespace has no parent"))
+        .and_then(|parent| File::open(parent)?.sync_all())
 }
 
 #[cfg(windows)]
@@ -1479,7 +1539,6 @@ fn rename_handle_to_path(source: &File, destination: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(windows)]
 fn create_quarantine_directory(
     state_parent_path: &Path,
 ) -> Result<(PathBuf, DirectoryLeaseV1), NativeLifecycleErrorV1> {
@@ -1533,10 +1592,23 @@ fn quarantine_global_evidence(
 fn quarantine_global_evidence(
     evidence: &mut GlobalEvidenceV1,
 ) -> Result<(), NativeLifecycleErrorV1> {
+    // Like Windows, move the evidence out of the marker root into a fresh
+    // `native-call-quarantine-*` sibling so the next scan starts clean. Renaming within the
+    // marker root would leave an unrecognized entry there and re-enter global Safe Mode.
     match evidence {
         GlobalEvidenceV1::Path(path) => {
-            let quarantine = path.with_extension("quarantined");
-            fs::rename(path, quarantine).map_err(|_| NativeLifecycleErrorV1::MarkerStateUnavailable)
+            let state_parent = path
+                .parent()
+                .and_then(Path::parent)
+                .ok_or(NativeLifecycleErrorV1::MarkerStateUnavailable)?;
+            let (quarantine_path, _lease) = create_quarantine_directory(state_parent)?;
+            let name = path
+                .file_name()
+                .ok_or(NativeLifecycleErrorV1::MarkerStateUnavailable)?;
+            fs::rename(&*path, quarantine_path.join(name))
+                .and_then(|()| sync_directory(&quarantine_path))
+                .and_then(|()| path.parent().map_or(Ok(()), sync_directory))
+                .map_err(|_| NativeLifecycleErrorV1::MarkerStateUnavailable)
         }
         GlobalEvidenceV1::Rescan => Ok(()),
     }
@@ -1567,8 +1639,8 @@ fn is_reparse(path: &Path) -> bool {
     fs::symlink_metadata(path).map_or(true, |metadata| metadata.file_attributes() & 0x400 != 0)
 }
 #[cfg(not(windows))]
-fn is_reparse(_: &Path) -> bool {
-    false
+fn is_reparse(path: &Path) -> bool {
+    fs::symlink_metadata(path).map_or(true, |metadata| metadata.file_type().is_symlink())
 }
 
 #[cfg(test)]
@@ -1729,7 +1801,12 @@ mod tests {
         let second = tempfile::tempdir().expect("second");
         let store = store(second.path());
         let permit = store.begin(&marker_one()).expect("begin");
+        // Windows withholds delete sharing on the live marker. Unix cannot stop a same-user
+        // unlink in a writable directory; there the marker only has to exist until cleared.
+        #[cfg(windows)]
         assert!(fs::remove_file(store.launch.join(marker_name(1))).is_err());
+        #[cfg(not(windows))]
+        assert!(store.launch.join(marker_name(1)).is_file());
         permit.clear().expect("handle clear");
     }
 
@@ -1848,7 +1925,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn startup_removes_a_dead_empty_namespace() {
         let root = tempfile::tempdir().expect("root");
@@ -1860,7 +1936,6 @@ mod tests {
         assert!(recovered.incidents().is_empty());
     }
 
-    #[cfg(windows)]
     #[test]
     fn overflow_quarantines_the_current_namespace_then_recovers_scoped_incidents() {
         let root = tempfile::tempdir().expect("root");
@@ -1890,7 +1965,6 @@ mod tests {
         assert!(next.incidents().is_empty());
     }
 
-    #[cfg(windows)]
     #[test]
     fn deadline_quarantines_a_concrete_namespace_and_never_false_succeeds() {
         let root = tempfile::tempdir().expect("root");

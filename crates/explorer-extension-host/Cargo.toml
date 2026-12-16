@@ -27,6 +27,8 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "=0.11.0"
 thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows.workspace = true
 
 [dev-dependencies]
@@ -36,3 +38,6 @@ tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

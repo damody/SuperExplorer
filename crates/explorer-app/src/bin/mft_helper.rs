@@ -1,26 +1,17 @@
-#![cfg(windows)]
+//! superexplorer-mft-helper: elevated NTFS MFT volume reader.
+//! The implementation is Windows-only; other targets build a stub that exits with an error.
 
-use explorer_mft::mft_size_map;
+#[cfg(windows)]
+#[path = "../platform/windows/bin_mft_helper.rs"]
+mod windows_main;
 
-use std::path::Path;
-
+#[cfg(windows)]
 fn main() {
-    let mut arguments = std::env::args_os().skip(1);
-    let Some(root) = arguments.next() else {
-        std::process::exit(2);
-    };
-    let Some(output) = arguments.next() else {
-        std::process::exit(2);
-    };
-    let index = match mft_size_map::read_volume_index(Path::new(&root), || false) {
-        Ok(index) => index,
-        Err(error) => {
-            eprintln!("{error}");
-            std::process::exit(3);
-        }
-    };
-    if let Err(error) = mft_size_map::write_index(Path::new(&output), &index) {
-        eprintln!("{error}");
-        std::process::exit(4);
-    }
+    windows_main::main();
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("this tool is only available on Windows");
+    std::process::exit(1);
 }

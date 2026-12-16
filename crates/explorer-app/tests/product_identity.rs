@@ -52,7 +52,7 @@ fn cargo_exposes_the_renamed_binary_to_integration_tests() {
     let binary = Path::new(env!("CARGO_BIN_EXE_SuperExplorer"));
     assert_eq!(
         binary.file_name().and_then(|name| name.to_str()),
-        Some("SuperExplorer.exe")
+        Some(format!("SuperExplorer{}", std::env::consts::EXE_SUFFIX).as_str())
     );
 }
 
@@ -117,7 +117,7 @@ fn installer_preserves_independent_bookmark_store() {
         std::fs::read_to_string(workspace.join("crates/explorer-app/src/bookmark_store.rs"))
             .expect("read bookmark store source");
 
-    assert!(bookmark_store.contains("RustGpuiExplorer\\\\bookmarks\\\\v1"));
+    assert!(bookmark_store.contains(r#"["RustGpuiExplorer", "bookmarks", "v1"]"#));
     assert!(installer.contains("%LOCALAPPDATA%\\RustGpuiExplorer\\bookmarks\\v1"));
     assert!(installer.contains("must preserve them"));
     for destructive in [

@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 explorer-common = { path = "../explorer-common" }
 explorer-model = { path = "../explorer-model" }
 explorer-mft = { path = "../explorer-mft" }
@@ -19,8 +19,6 @@ image.workspace = true
 tracing.workspace = true
 libloading.workspace = true
 intel_tex_2 = "=0.5.0"
-
-[target.'cfg(windows)'.dependencies]
 windows.workspace = true
 windows-core.workspace = true
 explorer-remote = { path = "../explorer-remote" }
@@ -28,7 +26,7 @@ explorer-remote = { path = "../explorer-remote" }
 [build-dependencies]
 cc = "1"
 
-[dev-dependencies]
+[target.'cfg(windows)'.dev-dependencies]
 explorer-test-support = { path = "../explorer-test-support" }
 tempfile.workspace = true
 

@@ -1051,6 +1051,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn destructive_guard_rejects_root_outside_and_unresolved_targets() -> Result<(), FixtureError> {
         let fixture = OwnedTempFixture::new()?;
         assert!(matches!(
@@ -1073,6 +1074,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn safe_root_guard_rejects_drive_workspace_and_user_profile() {
         assert!(matches!(
             validate_safe_root(Path::new(r"C:\")),
@@ -1097,6 +1099,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn reparse_escape_is_rejected_when_windows_allows_test_symlink() -> Result<(), FixtureError> {
         let fixture = OwnedTempFixture::new()?;

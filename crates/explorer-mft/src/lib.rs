@@ -52,9 +52,13 @@ pub mod mft_migration;
 pub mod mft_persistence;
 #[path = "../../explorer-app/src/mft_query.rs"]
 pub mod mft_query;
+// Depends on the Windows-only journal / size-map modules.
+#[cfg(windows)]
 #[path = "../../explorer-app/src/mft_runtime.rs"]
 pub mod mft_runtime;
 #[path = "../../explorer-app/src/mft_size_map.rs"]
 pub mod mft_size_map;
+// Depends on the Windows-only journal / size-map modules.
+#[cfg(windows)]
 #[path = "../../explorer-app/src/mft_sqlite.rs"]
 pub mod mft_sqlite;

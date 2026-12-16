@@ -34,6 +34,10 @@ pub mod file_view;
 mod fluent_assets;
 pub mod folder_options_window;
 pub mod folder_size_column;
+#[cfg(windows)]
+mod menu_input;
+#[cfg(not(windows))]
+#[path = "menu_input_stub.rs"]
 mod menu_input;
 mod preview_content;
 pub mod size_map_view;
@@ -305,6 +309,62 @@ impl DirectoryFactsDemandV1 {
     }
 }
 
+/// Resumes a per-render walk over the active listing. Rows already walked under the same `key`
+/// are skipped while the listing has only grown by appends; any other change restarts at row 0.
+#[derive(Debug)]
+struct SnapshotScanCursor<K> {
+    recorded: Option<(K, explorer_model::SnapshotAppendMark)>,
+}
+
+impl<K> Default for SnapshotScanCursor<K> {
+    fn default() -> Self {
+        Self { recorded: None }
+    }
+}
+
+impl<K: PartialEq> SnapshotScanCursor<K> {
+    fn resume(&self, key: &K, snapshot: &explorer_model::DirectorySnapshot) -> usize {
+        self.recorded
+            .as_ref()
+            .filter(|(recorded, _)| recorded == key)
+            .and_then(|(_, mark)| snapshot.appended_since(mark))
+            .unwrap_or(0)
+    }
+
+    fn record(&mut self, key: K, mark: explorer_model::SnapshotAppendMark) {
+        self.recorded = Some((key, mark));
+    }
+}
+
+/// Everything besides the listing that decides which folder-size requests a walk submits. The
+/// request set only grows during a walk, so a smaller set afterwards means a retry, cancel or
+/// refresh made old rows eligible again.
+#[derive(Debug, PartialEq)]
+struct FolderSizeScanKeyV1 {
+    tab_id: explorer_model::TabId,
+    generation: explorer_model::Generation,
+    require_directory_facts: bool,
+    descriptor_enabled: bool,
+    has_visuals: bool,
+    deleting_items: Vec<explorer_model::ItemDescriptor>,
+    requested: usize,
+}
+
+/// Everything besides the listing that decides which Code lines requests a walk over the whole
+/// listing submits. Folder rows are walked every time because their admission follows folder-size
+/// results; file rows only once while this key holds.
+#[derive(Debug, PartialEq)]
+struct CodeLinesScanKeyV1 {
+    tab_id: explorer_model::TabId,
+    generation: explorer_model::Generation,
+    directory_runtime_available: bool,
+    directory_facts_demand: DirectoryFactsDemandV1,
+    deleting_items: Vec<explorer_model::ItemDescriptor>,
+    /// Per runtime: configuration, extension enabled, column demanded.
+    columns: Vec<(code_lines_column::CodeLinesColumnConfigV1, bool, bool)>,
+    requested: usize,
+}
+
 fn prime_top_icon_range(
     item_count: usize,
     scroll_offset: f32,
@@ -492,6 +552,29 @@ fn action_for_host_context_command(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn open_paths_with(
+    desktop_id: &str,
+    paths: &[std::path::PathBuf],
+    set_default: bool,
+) -> Result<(), String> {
+    let first = paths.first().ok_or_else(|| "no local items".to_owned())?;
+    if set_default {
+        explorer_freedesktop::shell::set_default_app(first, desktop_id)
+            .map_err(|error| error.technical_detail)?;
+    }
+    explorer_freedesktop::shell::open_with(desktop_id, paths).map_err(|error| error.technical_detail)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_paths_with(
+    _desktop_id: &str,
+    _paths: &[std::path::PathBuf],
+    _set_default: bool,
+) -> Result<(), String> {
+    Err("Open with is provided by the Windows Shell menu".to_owned())
+}
+
 fn remote_context_menu_command_dismisses(action: &ExplorerAction) -> bool {
     matches!(
         action,
@@ -511,6 +594,10 @@ fn remote_context_menu_command_dismisses(action: &ExplorerAction) -> bool {
             | ExplorerAction::CopySelectedPaths
             | ExplorerAction::AddSelectedToBookmarks
             | ExplorerAction::ShowPropertiesSelected
+            | ExplorerAction::CompressSelectedToZip
+            | ExplorerAction::ExtractSelectedHere
+            | ExplorerAction::CloseSelectedLockOwners
+            | ExplorerAction::OpenNavigationInNewTab { .. }
     )
 }
 
@@ -1603,6 +1690,9 @@ pub struct ExplorerRoot {
         explorer_model::LocationDescriptor,
     )>,
     last_window_title: Option<String>,
+    /// Activation seen by the previous render; blur work (menus, address edit, rename) runs on the
+    /// active→inactive edge.
+    window_was_active: bool,
     navigation_history_release_deadline: Option<Instant>,
     safe_mode_offers: Vec<SafeModeOfferV1>,
     safe_mode_details_expanded: bool,
@@ -1618,6 +1708,7 @@ pub struct ExplorerRoot {
         explorer_model::ShellItemId,
         bool,
     )>,
+    folder_size_scan: SnapshotScanCursor<FolderSizeScanKeyV1>,
     folder_size_context: Option<explorer_model::RequestContext>,
     folder_size_location: Option<explorer_model::LocationDescriptor>,
     folder_size_display_override: Option<folder_size_column::FolderSizeDisplayMode>,
@@ -1630,6 +1721,9 @@ pub struct ExplorerRoot {
         explorer_model::Generation,
         explorer_model::ShellItemId,
     )>,
+    code_lines_scan: SnapshotScanCursor<CodeLinesScanKeyV1>,
+    /// Indices of folder rows among the rows `code_lines_scan` has walked.
+    code_lines_scan_folders: Vec<usize>,
     code_lines_display_override: Option<code_lines_column::CodeLinesDisplayMode>,
     size_map_runtime: Option<size_map_view::SizeMapRuntimeHandleV1>,
     size_map_visuals: Option<size_map_view::SizeMapVisualsV1>,
@@ -2383,7 +2477,7 @@ impl ExplorerRoot {
 
     fn restore_menu_input_if_closed(&mut self) {
         if !self.state.context_menu_pending()
-            && self.state.remote_context_menu().is_none()
+            && !self.state.app_context_menu_open()
             && self.state.navigation_fallback_context_menu().is_none()
         {
             self.menu_input_guard.take();
@@ -2489,6 +2583,7 @@ impl ExplorerRoot {
             remote_runtime: None,
             pending_remote_selection: None,
             last_window_title: None,
+            window_was_active: false,
             navigation_history_release_deadline: None,
             safe_mode_offers: Vec::new(),
             safe_mode_details_expanded: false,
@@ -2499,6 +2594,7 @@ impl ExplorerRoot {
             visual_column_descriptor_enabled: false,
             folder_size_visuals: None,
             folder_size_requested: HashSet::new(),
+            folder_size_scan: SnapshotScanCursor::default(),
             folder_size_context: None,
             folder_size_location: None,
             folder_size_display_override: None,
@@ -2506,6 +2602,8 @@ impl ExplorerRoot {
             code_lines_visuals: Vec::new(),
             code_lines_location: None,
             code_lines_requested: HashSet::new(),
+            code_lines_scan: SnapshotScanCursor::default(),
+            code_lines_scan_folders: Vec::new(),
             code_lines_display_override: None,
             size_map_runtime: None,
             size_map_visuals: None,
@@ -2519,6 +2617,11 @@ impl ExplorerRoot {
     /// during composition; workers cannot reach this UI-owned object.
     pub fn attach_extension_ui_pump(&mut self, pump: Box<dyn ExtensionUiPumpPortV1>) {
         self.extension_ui_pump = Some(pump);
+    }
+
+    /// Draws local file context menus in-window instead of asking the platform Shell (Linux).
+    pub fn enable_in_window_local_context_menus(&mut self) {
+        self.state.set_in_window_local_context_menus(true);
     }
 
     pub fn attach_command_prompt_launcher(&mut self, launcher: CommandPromptLauncher) {
@@ -3369,6 +3472,67 @@ impl ExplorerRoot {
         self.bookmark_editor_anchor = None;
     }
 
+    /// Unmounts and ejects a Linux mount off the UI thread, then reports the outcome.
+    #[cfg(target_os = "linux")]
+    fn eject_navigation_mount(location: &explorer_model::LocationDescriptor, cx: &mut Context<Self>) {
+        let Some(mount_point) = location.path().map(std::path::Path::to_path_buf) else {
+            return;
+        };
+        let label = mount_point
+            .file_name()
+            .map_or_else(|| mount_point.display().to_string(), |name| {
+                name.to_string_lossy().into_owned()
+            });
+        let ejected = cx.background_executor().spawn(async move {
+            let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+                .map_err(|error| error.to_string())?;
+            let infos = explorer_linux_system::mounts::parse_mountinfo(&mountinfo);
+            let info = infos
+                .iter()
+                .rev()
+                .find(|info| info.mount_point == mount_point)
+                .ok_or_else(|| "mount is no longer present".to_owned())?;
+            let target = explorer_linux_system::udisks::UnmountTarget {
+                mount_point: info.mount_point.clone(),
+                device: info
+                    .source
+                    .starts_with("/dev/")
+                    .then(|| std::path::PathBuf::from(&info.source)),
+                fs_type: info.fs_type.clone(),
+            };
+            explorer_linux_system::udisks::unmount(
+                &target,
+                explorer_linux_system::udisks::UnmountAction::Eject,
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = ejected.await;
+            let _ = this.update(cx, |this, cx| {
+                let mut args = explorer_i18n::FluentArgs::new();
+                args.set("name", label);
+                match outcome {
+                    Ok(method) => {
+                        tracing::info!(?method, "navigation mount ejected");
+                        this.state.set_paste_notice(
+                            this.catalog().t_args("status-mount-ejected", &args),
+                            false,
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "navigation mount eject failed");
+                        args.set("reason", error);
+                        this.state.set_paste_notice(
+                            this.catalog().t_args("status-mount-eject-failed", &args),
+                            true,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn import_bookmarks_from_path(
         &mut self,
         path: std::path::PathBuf,
@@ -3828,22 +3992,47 @@ impl ExplorerRoot {
         if !self.visual_column_descriptor_enabled && !require_directory_facts {
             return;
         }
+        let deleting_items = self.state.deleting_items();
+        let mut scan_key = FolderSizeScanKeyV1 {
+            tab_id,
+            generation,
+            require_directory_facts,
+            descriptor_enabled: self.visual_column_descriptor_enabled,
+            has_visuals: self.folder_size_visuals.is_some(),
+            deleting_items,
+            requested: self.folder_size_requested.len(),
+        };
+        let Some((start, mark)) =
+            self.state
+                .tabs()
+                .active_tab()
+                .visible_snapshot()
+                .map(|snapshot| {
+                    (
+                        self.folder_size_scan.resume(&scan_key, snapshot),
+                        snapshot.append_mark(),
+                    )
+                })
+        else {
+            return;
+        };
+        let new_entries = &entries[start.min(entries.len())..];
         if let Some(visuals) = self.folder_size_visuals.as_mut() {
             visuals.begin_context(&request_context);
             visuals.activate_location(self.folder_size_location.as_ref());
             visuals.hydrate_items(
-                entries
+                new_entries
                     .iter()
                     .filter(|entry| entry.is_container)
                     .map(|entry| entry.id.clone()),
             );
         }
-        let deleting_items = self.state.deleting_items();
+        let deleting_items = &scan_key.deleting_items;
         let visuals = self.folder_size_visuals.as_ref();
-        let requests = entries
+        let requests = new_entries
             .iter()
             .filter(|entry| {
-                !state::deletion_contains_item(&deleting_items, &entry.id, &entry.location)
+                !state::deletion_contains_item(deleting_items, &entry.id, &entry.location)
             })
             .filter(|entry| {
                 entry.is_container
@@ -3881,6 +4070,8 @@ impl ExplorerRoot {
                 _ => None,
             })
             .collect::<Vec<_>>();
+        scan_key.requested = self.folder_size_requested.len();
+        self.folder_size_scan.record(scan_key, mark);
         if !requests.is_empty() {
             runtime.submit_folder_size_requests(requests);
         }
@@ -4117,25 +4308,77 @@ impl ExplorerRoot {
         let directory_runtime_available = self.visual_column_runtime.is_some();
         let directory_facts_demand =
             DirectoryFactsDemandV1::from_settings(&self.state.view_settings());
-        let deleting_items = self.state.deleting_items();
+        let settings = self.state.view_settings();
+        let columns = self
+            .code_lines_runtimes
+            .iter()
+            .map(|runtime| {
+                let config = runtime.config();
+                let enabled = self.state.extension_enabled(&config.option_package_id);
+                // A whole-listing column nobody can see or sort by computes nothing until shown.
+                let demanded = runtime.visible_entries_only()
+                    || settings.details_column_visible(&config.descriptor.id)
+                    || settings.sort.column == config.descriptor.id;
+                (config, enabled, demanded)
+            })
+            .collect::<Vec<_>>();
+        let mut scan_key = CodeLinesScanKeyV1 {
+            tab_id,
+            generation,
+            directory_runtime_available,
+            directory_facts_demand,
+            deleting_items: self.state.deleting_items(),
+            columns,
+            requested: self.code_lines_requested.len(),
+        };
+        let (start, mark) =
+            self.state
+                .tabs()
+                .active_tab()
+                .visible_snapshot()
+                .map_or((0, None), |snapshot| {
+                    (
+                        self.code_lines_scan.resume(&scan_key, snapshot),
+                        Some(snapshot.append_mark()),
+                    )
+                });
+        let start = start.min(entries.len());
+        if start == 0 {
+            self.code_lines_scan_folders.clear();
+        }
+        let walked_folders = self.code_lines_scan_folders.len();
+        self.code_lines_scan_folders.extend(
+            entries[start..]
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.is_container)
+                .map(|(offset, _)| start + offset),
+        );
+        let listing_walk = self.code_lines_scan_folders[..walked_folders]
+            .iter()
+            .map(|index| &entries[*index])
+            .chain(entries[start..].iter())
+            .collect::<Vec<_>>();
+        let deleting_items = &scan_key.deleting_items;
         for index in 0..self.code_lines_runtimes.len() {
             let runtime = Arc::clone(&self.code_lines_runtimes[index]);
-            let config = runtime.config();
-            if !self.state.extension_enabled(&config.option_package_id) {
+            let (config, enabled, demanded) = &scan_key.columns[index];
+            if !*enabled || !*demanded {
                 continue;
             }
-            let column_id = config.descriptor.id;
+            let column_id = config.descriptor.id.clone();
+            let folder_admission = config.folder_admission;
             let mut requests = Vec::new();
             let requested_entries = if runtime.visible_entries_only() {
-                realized_entries
+                realized_entries.iter().collect::<Vec<_>>()
             } else {
-                &entries
+                listing_walk.clone()
             };
             for entry in requested_entries {
                 if !runtime.supports_entry(entry) {
                     continue;
                 }
-                if state::deletion_contains_item(&deleting_items, &entry.id, &entry.location) {
+                if state::deletion_contains_item(deleting_items, &entry.id, &entry.location) {
                     continue;
                 }
                 let explorer_model::LocationDescriptor::FileSystem(path) = &entry.location else {
@@ -4143,7 +4386,7 @@ impl ExplorerRoot {
                 };
                 let admission = folder_admission_for_entry(
                     entry.is_container,
-                    config.folder_admission,
+                    folder_admission,
                     self.folder_size_visuals
                         .as_ref()
                         .and_then(|visuals| visuals.values.get(&entry.id)),
@@ -4184,6 +4427,10 @@ impl ExplorerRoot {
             if !requests.is_empty() {
                 runtime.submit_code_lines_requests(requests);
             }
+        }
+        scan_key.requested = self.code_lines_requested.len();
+        if let Some(mark) = mark {
+            self.code_lines_scan.record(scan_key, mark);
         }
     }
 
@@ -4987,6 +5234,7 @@ impl ExplorerRoot {
             remote_runtime: None,
             pending_remote_selection: None,
             last_window_title: None,
+            window_was_active: false,
             navigation_history_release_deadline: None,
             safe_mode_offers: Vec::new(),
             safe_mode_details_expanded: false,
@@ -4997,6 +5245,7 @@ impl ExplorerRoot {
             visual_column_descriptor_enabled: false,
             folder_size_visuals: None,
             folder_size_requested: HashSet::new(),
+            folder_size_scan: SnapshotScanCursor::default(),
             folder_size_context: None,
             folder_size_location: None,
             folder_size_display_override: None,
@@ -5004,6 +5253,8 @@ impl ExplorerRoot {
             code_lines_visuals: Vec::new(),
             code_lines_location: None,
             code_lines_requested: HashSet::new(),
+            code_lines_scan: SnapshotScanCursor::default(),
+            code_lines_scan_folders: Vec::new(),
             code_lines_display_override: None,
             size_map_runtime: None,
             size_map_visuals: None,
@@ -5120,6 +5371,7 @@ impl ExplorerRoot {
             remote_runtime: None,
             pending_remote_selection: None,
             last_window_title: None,
+            window_was_active: false,
             navigation_history_release_deadline: None,
             safe_mode_offers: Vec::new(),
             safe_mode_details_expanded: false,
@@ -5130,6 +5382,7 @@ impl ExplorerRoot {
             visual_column_descriptor_enabled: false,
             folder_size_visuals: None,
             folder_size_requested: HashSet::new(),
+            folder_size_scan: SnapshotScanCursor::default(),
             folder_size_context: None,
             folder_size_location: None,
             folder_size_display_override: None,
@@ -5137,6 +5390,8 @@ impl ExplorerRoot {
             code_lines_visuals: Vec::new(),
             code_lines_location: None,
             code_lines_requested: HashSet::new(),
+            code_lines_scan: SnapshotScanCursor::default(),
+            code_lines_scan_folders: Vec::new(),
             code_lines_display_override: None,
             size_map_runtime: None,
             size_map_visuals: None,
@@ -5668,6 +5923,9 @@ impl ExplorerRoot {
                             };
                             integrated = integrated.saturating_add(1);
                             if !this.accepts_presentation_event(&event) {
+                                // A rejected terminal still ends its wait: default-app opens
+                                // finish with OperationFinished outside the Operation Center.
+                                this.busy.observe_event(&event);
                                 this.service_qos.observations_mut().record_stale_result();
                                 tracing::debug!(
                                     context = ?event.context(),
@@ -7052,9 +7310,16 @@ impl ExplorerRoot {
         let tab = self.state.tabs().active_tab();
         let epoch = format!("{:?}:{:?}", tab.id, tab.generation);
         let entry = entry.filter(|entry| {
-            self.state.effective_view_mode() == explorer_model::ViewMode::Columns
+            let column_preview = self.state.effective_view_mode()
+                == explorer_model::ViewMode::Columns
                 && self.state.column_preview_open()
-                && self.state.preview_target_matches(&entry.id)
+                && self.state.preview_target_matches(&entry.id);
+            // Without Shell preview handlers (Linux) the side pane uses the same built-in text
+            // reader as the column preview.
+            let side_text_preview = self.state.in_window_local_context_menus()
+                && self.state.view_settings().preview_pane
+                && preview_content::plain_text(&entry.location);
+            column_preview || side_text_preview
         });
         self.preview_content.synchronize(entry, &epoch);
     }
@@ -7141,7 +7406,8 @@ impl ExplorerRoot {
                 explorer_model::PreviewEligibility::Unsupported
             }
             Some(entry)
-                if self.state.effective_view_mode() == explorer_model::ViewMode::Columns
+                if (self.state.effective_view_mode() == explorer_model::ViewMode::Columns
+                    || self.state.in_window_local_context_menus())
                     && preview_content::plain_text(&entry.location) =>
             {
                 explorer_model::PreviewEligibility::Unsupported
@@ -8261,6 +8527,9 @@ impl ExplorerRoot {
             self.state.close_remote_context_menu();
             cx.notify();
         }
+        if self.handle_linux_context_menu_action(&action, cx) {
+            return;
+        }
         if action == ExplorerAction::CloseNavigationFallbackContextMenu {
             self.state.close_navigation_fallback_context_menu();
             self.restore_menu_input_if_closed();
@@ -8291,9 +8560,7 @@ impl ExplorerRoot {
             self.present_bookmark_delete_window(id, cx);
             return;
         }
-        if self.state.remote_context_menu().is_some()
-            && remote_context_menu_command_dismisses(&action)
-        {
+        if self.state.app_context_menu_open() && remote_context_menu_command_dismisses(&action) {
             self.state.close_remote_context_menu();
             cx.notify();
         }
@@ -9858,6 +10125,10 @@ impl ExplorerRoot {
         if matches!(action, ExplorerAction::ToggleNavigationNode { .. }) {
             self.submit_navigation_icon_loads();
         }
+        #[cfg(target_os = "linux")]
+        if let ExplorerAction::EjectNavigationMount { location } = &action {
+            Self::eject_navigation_mount(location, cx);
+        }
         let navigation_command = match &action {
             ExplorerAction::Back => self.state.begin_back_navigation(),
             ExplorerAction::Forward => self.state.begin_forward_navigation(),
@@ -10410,7 +10681,8 @@ impl ExplorerRoot {
             self.state.close_remote_properties();
         }
         if action == ExplorerAction::ShowPropertiesSelected {
-            if self.state.selected_items_include_remote() {
+            // Linux has no Shell property sheet: local items open the POSIX properties window.
+            if self.state.selected_items_include_remote() || cfg!(target_os = "linux") {
                 if self.state.open_remote_properties() {
                     let _ = self.present_remote_properties_window(cx);
                 }
@@ -10432,6 +10704,7 @@ impl ExplorerRoot {
             action,
             ExplorerAction::UndoCurrentFolder
                 | ExplorerAction::CompressSelectedToZip
+                | ExplorerAction::ExtractSelectedHere
                 | ExplorerAction::RestoreSelected
                 | ExplorerAction::EmptyRecycleBin
         ) {
@@ -10441,6 +10714,9 @@ impl ExplorerRoot {
                 ExplorerAction::UndoCurrentFolder => self.state.begin_undo_request(owner_window),
                 ExplorerAction::CompressSelectedToZip => {
                     self.state.begin_compress_to_zip_request(owner_window)
+                }
+                ExplorerAction::ExtractSelectedHere => {
+                    self.state.begin_extract_here_request(owner_window)
                 }
                 ExplorerAction::RestoreSelected => self.state.begin_restore_request(owner_window),
                 ExplorerAction::EmptyRecycleBin => {
@@ -11223,6 +11499,62 @@ impl ExplorerRoot {
         }
     }
 
+    /// Linux GPUI context-menu commands that need the captured menu target. Returns `true` when
+    /// the action was fully handled here.
+    fn handle_linux_context_menu_action(
+        &mut self,
+        action: &ExplorerAction,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match action {
+            ExplorerAction::ToggleLinuxOpenWithMenu => {
+                let _ = self.state.toggle_linux_open_with();
+            }
+            ExplorerAction::ToggleLinuxOpenWithSetDefault => {
+                let _ = self.state.toggle_linux_open_with_set_default();
+            }
+            ExplorerAction::OpenSelectedWith { desktop_id } => {
+                let paths = self.state.linux_open_with_paths();
+                let set_default = self
+                    .state
+                    .linux_context_menu()
+                    .is_some_and(|menu| menu.set_default);
+                self.state.close_remote_context_menu();
+                let result = open_paths_with(desktop_id, &paths, set_default);
+                interaction_log::record_ui_interaction(
+                    "open_with",
+                    &format!(
+                        "app={desktop_id} items={} set_default={set_default} result={}",
+                        paths.len(),
+                        if result.is_ok() { "launched" } else { "failed" }
+                    ),
+                );
+                if let Err(error) = result {
+                    tracing::warn!(%error, desktop_id, "open with failed");
+                }
+            }
+            ExplorerAction::OpenTerminalHere => {
+                let directory = self
+                    .state
+                    .linux_context_menu()
+                    .and_then(|menu| menu.terminal_directory.clone());
+                self.state.close_remote_context_menu();
+                let result = self
+                    .command_prompt_launcher
+                    .as_ref()
+                    .ok_or_else(|| "terminal launcher is unavailable".to_owned())
+                    .and_then(|launcher| launcher(directory));
+                if let Err(error) = result {
+                    tracing::warn!(%error, "open in terminal failed");
+                }
+            }
+            _ => return false,
+        }
+        self.restore_menu_input_if_closed();
+        cx.notify();
+        true
+    }
+
     fn try_launch_command_prompt(&mut self, input: &str, cx: &mut Context<Self>) -> bool {
         if !is_command_prompt_address(input) {
             return false;
@@ -11341,7 +11673,7 @@ fn windows_dark_from_appearance(appearance: WindowAppearance) -> bool {
     matches!(
         appearance,
         WindowAppearance::Dark | WindowAppearance::VibrantDark
-    )
+    ) || theme::platform_dark_hint()
 }
 
 fn synchronize_theme(tokens: &mut UiTokens, state: &AppViewState) {
@@ -11727,7 +12059,11 @@ impl Render for ExplorerRoot {
             window.set_window_title(&window_title);
             self.last_window_title = Some(window_title);
         }
-        if !window.is_window_active() && self.state.rename_editor().is_some() {
+        // Blur work runs on deactivation, not on every inactive frame: a compositor that never
+        // activates the window (headless sessions) would otherwise undo it in the frame it starts.
+        let window_deactivated = self.window_was_active && !window.is_window_active();
+        self.window_was_active = window.is_window_active();
+        if window_deactivated && self.state.rename_editor().is_some() {
             match self
                 .state
                 .commit_inline_rename(explorer_model::RenameCommitTrigger::Blur)
@@ -11740,7 +12076,7 @@ impl Render for ExplorerRoot {
                 Err(_) => {}
             }
         }
-        if !window.is_window_active()
+        if window_deactivated
             && (matches!(
                 self.state.tabs().active_tab().view.address.mode,
                 explorer_model::AddressBarMode::EnumeratingMenu { .. }
@@ -11748,7 +12084,7 @@ impl Render for ExplorerRoot {
         {
             self.state.close_address_menu();
         }
-        if !window.is_window_active()
+        if window_deactivated
             && matches!(
                 self.state.tabs().active_tab().view.address.mode,
                 explorer_model::AddressBarMode::Editing
@@ -11757,7 +12093,7 @@ impl Render for ExplorerRoot {
         {
             self.state.cancel_address_edit();
         }
-        if !window.is_window_active() {
+        if window_deactivated {
             self.state.close_navigation_history_menu();
             self.state.close_sort_menu();
             self.state.close_view_menu();
@@ -12134,7 +12470,7 @@ impl Render for ExplorerRoot {
                     );
                     return;
                 }
-                if this.state.remote_context_menu().is_some() && event.keystroke.key == "escape" {
+                if this.state.app_context_menu_open() && event.keystroke.key == "escape" {
                     cx.stop_propagation();
                     this.handle_action(
                         ExplorerAction::CloseRemoteContextMenu,
@@ -12397,7 +12733,7 @@ impl Render for ExplorerRoot {
                         }
                         return;
                     }
-                    if this.state.remote_context_menu().is_some() {
+                    if this.state.app_context_menu_open() {
                         this.handle_action(
                             ExplorerAction::CloseRemoteContextMenu,
                             ActionSource::Keyboard,
@@ -13118,6 +13454,214 @@ mod tests {
         root.folder_size_requested.clear();
         root.submit_folder_size_requests();
         assert_eq!(runtime.requests.lock().unwrap().len(), first.len());
+    }
+
+    /// Seeds the visual fixture as a listing that is still loading, so later batches append.
+    fn seed_loading_visual_tab(
+        root: &mut ExplorerRoot,
+        title: &str,
+    ) -> explorer_model::RequestContext {
+        let command = root.state.begin_active_location_load().unwrap();
+        let context = command.context().cloned().unwrap();
+        root.state
+            .apply_service_event(explorer_model::ExplorerEvent::LocationResolved {
+                context: context.clone(),
+                metadata: explorer_model::LocationMetadata {
+                    descriptor: explorer_model::LocationDescriptor::file_system(
+                        r"C:\VisualFixture",
+                    ),
+                    display_title: title.to_owned(),
+                    can_go_up: true,
+                    can_write: true,
+                },
+            });
+        root.state
+            .apply_service_event(explorer_model::ExplorerEvent::DirectoryBatch {
+                context: context.clone(),
+                entries: super::visual_entries(title),
+            });
+        context
+    }
+
+    fn append_visual_rows(
+        root: &mut ExplorerRoot,
+        context: &explorer_model::RequestContext,
+        rows: &[(u8, &str, bool)],
+    ) {
+        let entries = rows
+            .iter()
+            .map(|(identity, name, is_container)| explorer_model::FileEntry {
+                id: explorer_model::ShellItemId::from_provider_bytes([*identity]).unwrap(),
+                location: explorer_model::LocationDescriptor::file_system(format!(
+                    r"C:\VisualFixture\{name}"
+                )),
+                display_name: (*name).to_owned(),
+                is_container: *is_container,
+                metadata: explorer_model::FileEntryMetadata::default(),
+            })
+            .collect();
+        root.state
+            .apply_service_event(explorer_model::ExplorerEvent::DirectoryBatch {
+                context: context.clone(),
+                entries,
+            });
+    }
+
+    fn requested_names<T>(requests: &[T], path: impl Fn(&T) -> std::path::PathBuf) -> Vec<String> {
+        let mut names = requests
+            .iter()
+            .map(|request| {
+                let path = path(request).to_string_lossy().into_owned();
+                path.rsplit(['\\', '/']).next().unwrap().to_owned()
+            })
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn folder_size_walk_covers_appended_rows_once_and_rewalks_after_requests_drop() {
+        let runtime = Arc::new(RecordingDirectoryFactsRuntimeV1::default());
+        let mut root = ExplorerRoot::default();
+        let context = seed_loading_visual_tab(&mut root, "Walk");
+        root.attach_directory_facts_runtime(runtime.clone());
+        if !root
+            .state
+            .details_column_visible(explorer_model::ColumnId::FileCount)
+        {
+            root.state
+                .toggle_details_column(explorer_model::ColumnId::FileCount);
+        }
+        let path = |request: &super::folder_size_column::FolderSizeRequestV1| request.path.clone();
+        root.submit_folder_size_requests();
+        assert_eq!(
+            requested_names(&runtime.requests.lock().unwrap(), path),
+            ["Archive", "Walk folder"]
+        );
+
+        runtime.requests.lock().unwrap().clear();
+        append_visual_rows(
+            &mut root,
+            &context,
+            &[(9, "Later", true), (10, "later.txt", false)],
+        );
+        root.submit_folder_size_requests();
+        root.submit_folder_size_requests();
+        assert_eq!(
+            requested_names(&runtime.requests.lock().unwrap(), path),
+            ["Later"]
+        );
+
+        // A retry or cancel drops a request; the next walk starts over and finds it again.
+        runtime.requests.lock().unwrap().clear();
+        root.folder_size_requested
+            .retain(|(_, _, item_id, _)| item_id.provider_bytes() != [4]);
+        root.submit_folder_size_requests();
+        assert_eq!(
+            requested_names(&runtime.requests.lock().unwrap(), path),
+            ["Archive"]
+        );
+
+        // Renaming a walked row is a rewrite, so the walk restarts and requests it again.
+        runtime.requests.lock().unwrap().clear();
+        root.folder_size_requested.clear();
+        root.submit_folder_size_requests();
+        runtime.requests.lock().unwrap().clear();
+        root.folder_size_requested
+            .retain(|(_, _, item_id, _)| item_id.provider_bytes() != [1]);
+        let requested_before = root.folder_size_requested.len();
+        append_visual_rows(&mut root, &context, &[(1, "Walk folder renamed", true)]);
+        root.folder_size_requested.insert((
+            root.state.tabs().active_tab().id,
+            root.state.tabs().active_tab().generation,
+            explorer_model::ShellItemId::from_provider_bytes([200]).unwrap(),
+            true,
+        ));
+        assert_eq!(root.folder_size_requested.len(), requested_before + 1);
+        root.submit_folder_size_requests();
+        assert_eq!(
+            requested_names(&runtime.requests.lock().unwrap(), path),
+            ["Walk folder renamed"]
+        );
+    }
+
+    #[test]
+    fn code_lines_walk_covers_appended_files_once_and_skips_a_hidden_column() {
+        let runtime = Arc::new(RecordingCodeLinesRuntimeV1::default());
+        let mut root = ExplorerRoot::default();
+        let context = seed_loading_visual_tab(&mut root, "Lines");
+        root.attach_code_lines_runtime(runtime.clone());
+        let column = super::code_lines_column::CodeLinesColumnConfigV1::default()
+            .descriptor
+            .id;
+        let path = |request: &super::code_lines_column::CodeLinesRequestV1| request.path.clone();
+        let entries = root
+            .state
+            .tabs()
+            .active_tab()
+            .visible_snapshot()
+            .unwrap()
+            .shared_entries();
+        root.submit_code_lines_requests(&entries);
+        // Folders wait for directory facts under the default admission policy.
+        assert_eq!(
+            requested_names(&runtime.requests.lock().unwrap(), path),
+            ["Lines notes.txt", "專案摘要.docx"]
+        );
+
+        runtime.requests.lock().unwrap().clear();
+        append_visual_rows(
+            &mut root,
+            &context,
+            &[(9, "later.rs", false), (10, "Later", true)],
+        );
+        root.submit_code_lines_requests(&entries);
+        root.submit_code_lines_requests(&entries);
+        assert_eq!(
+            requested_names(&runtime.requests.lock().unwrap(), path),
+            ["later.rs"]
+        );
+
+        // A refresh clears values and requests; every row is requested again.
+        runtime.requests.lock().unwrap().clear();
+        root.invalidate_background_columns_for_user_refresh();
+        root.submit_code_lines_requests(&entries);
+        assert_eq!(runtime.requests.lock().unwrap().len(), 3);
+
+        // Hidden and not sorted by: nothing is computed until the column is shown again.
+        runtime.requests.lock().unwrap().clear();
+        root.invalidate_background_columns_for_user_refresh();
+        hide_details_column_if_visible(&mut root.state, column.clone());
+        root.submit_code_lines_requests(&entries);
+        assert!(runtime.requests.lock().unwrap().is_empty());
+        root.state.toggle_details_column(column);
+        root.submit_code_lines_requests(&entries);
+        assert_eq!(runtime.requests.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn code_lines_hydration_does_not_pin_the_listing() {
+        let runtime = Arc::new(RecordingCodeLinesRuntimeV1::default());
+        let mut root = ExplorerRoot::default();
+        seed_active_visual_tab(&mut root.state, "Pin", true, false);
+        root.attach_code_lines_runtime(runtime);
+        let tab = root.state.tabs().active_tab();
+        let context = explorer_model::RequestContext::new(tab.id, tab.generation);
+        let owners = |root: &ExplorerRoot| {
+            Arc::strong_count(
+                &root
+                    .state
+                    .tabs()
+                    .active_tab()
+                    .visible_snapshot()
+                    .unwrap()
+                    .shared_entries(),
+            )
+        };
+        let before = owners(&root);
+        root.begin_code_lines_contexts(context);
+        // Another owner would make every incoming batch copy all rows.
+        assert_eq!(owners(&root), before);
     }
 
     fn insert_completed_folder_aggregates(root: &mut ExplorerRoot) {
@@ -16416,6 +16960,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_integrated_image_preview_publishes_a_fitted_texture_and_drops_stale_pixels() {
         use crate::column_view::{
             ColumnHandlerPhase, ColumnPreviewRoute, column_handler_phase, integrated_preview_frame,
@@ -16559,6 +17104,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_selection_change_drops_stale_image_and_skips_offline_hydration() {
         let (mut root, entries) = preview_fixture_root();
         root.state
@@ -16805,6 +17351,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_preview_handler_bounds_follow_resize_and_dpi_and_accelerators_stay_scoped() {
         let (mut root, entries) = preview_fixture_root();
         let service = Arc::new(RecordingService::default());
@@ -16912,6 +17459,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_preview_handler_unloads_for_toggle_selection_tab_and_mode_and_recovers_after_timeout()
     {
         let (mut root, entries) = preview_fixture_root();
@@ -18102,6 +18650,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn navigation_drive_cache_misses_are_reloaded_once_and_failures_do_not_spin() {
         let service = Arc::new(RecordingService::default());
         let mut root = ExplorerRoot {
@@ -18651,7 +19200,10 @@ mod tests {
             .split("impl Render for ExplorerRoot")
             .nth(1)
             .expect("root render exists");
-        assert!(render.contains("if !window.is_window_active()"));
+        assert!(render.contains(
+            "let window_deactivated = self.window_was_active && !window.is_window_active();"
+        ));
+        assert!(render.contains("if window_deactivated {"));
         assert!(render.contains("self.state.dismiss_bookmark_browse_menus();"));
         assert!(render.contains("this.state.bookmark_folder_menu().is_some()"));
         assert!(render.contains("event.keystroke.key == \"escape\""));

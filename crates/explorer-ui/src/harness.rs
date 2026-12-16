@@ -68,6 +68,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn disabled_navigation_clicks_and_shortcuts_never_fake_state() {
         let mut harness = UiTestHarness::default();
         let initial_theme = harness.state().current_theme();

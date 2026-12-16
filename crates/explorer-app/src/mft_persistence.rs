@@ -1,4 +1,6 @@
 //! Deterministic policy and state models for foreground-gated MFT durability.
+// The named-pipe transport is Windows-only; the wire contract is unused elsewhere.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::{
     collections::HashMap,

@@ -168,7 +168,7 @@ pub fn disk_cache_root(source: CacheInspectorSource) -> Option<PathBuf> {
         CacheInspectorSource::ThumbnailDisk => "thumbnail-cache",
         CacheInspectorSource::IconMemory | CacheInspectorSource::ThumbnailMemory => return None,
     };
-    let base = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
+    let base = explorer_common::paths::local_app_data().map_or_else(std::env::temp_dir, PathBuf::from);
     Some(base.join("RustGpuiExplorer").join(folder).join("v1"))
 }
 

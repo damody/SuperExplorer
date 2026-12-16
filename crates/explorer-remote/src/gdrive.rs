@@ -794,7 +794,7 @@ fn oauth_client_from_json(value: &serde_json::Value) -> Option<GdriveOAuthClient
 }
 
 fn oauth_config_path() -> Option<std::path::PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA")?;
+    let local = explorer_common::paths::local_app_data()?;
     Some(
         std::path::PathBuf::from(local)
             .join("RustGpuiExplorer")

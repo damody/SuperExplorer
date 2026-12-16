@@ -246,3 +246,5 @@ chrome-show-proportional-bar = Oransal çubuğu göster
 chrome-show-comment-blank-detail = Yorum ve boş satır ayrıntısını göster
 chrome-tab-strip-vscroll = Sekme çubuğu dikey kaydırma çubuğu
 chrome-new-bookmark-toolbar-folder = Yeni yer işareti araç çubuğu klasörü
+nav-file-system = Dosya Sistemi
+nav-eject = Çıkar

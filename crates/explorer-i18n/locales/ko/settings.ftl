@@ -146,3 +146,6 @@ settings-cache-inspector-close = 닫기
 settings-cache-inspector-empty = 이 캐시는 비어 있습니다
 settings-cache-inspector-count = 이미지 { $count }개
 settings-cache-inspector-truncated = 처음 { $count }개 이미지 표시 중
+settings-search-engine-plocate = plocate 색인
+settings-search-engine-unsupported-plocate = plocate 또는 해당 데이터베이스가 설치되어 있지 않습니다
+settings-search-engine-unsupported-mft-linux = MFT 색인은 Windows NTFS 볼륨에만 있습니다

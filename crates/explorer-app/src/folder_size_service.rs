@@ -1,4 +1,7 @@
 //! Host-owned folder aggregate/tree snapshots shared by every consumer.
+// TODO(L3): the MFT / Everything backends are Windows-only; their helpers are unused until the
+// Linux folder-size service lands.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -974,6 +977,11 @@ impl FolderSizeServiceV1 {
         Ok(snapshot)
     }
 
+    /// Linux: the snapshot cache is only filled by the Windows MFT path (TODO(L3)).
+    #[cfg(not(windows))]
+    #[expect(clippy::unused_self, reason = "same signature as the Windows implementation")]
+    pub(crate) const fn retain_cache_window(&mut self, _root: &Path, _max_depth: usize) {}
+
     #[cfg(windows)]
     /// Retain only terminal folder results for the active Explorer window.
     /// Aggregate-only snapshots are kept across sibling window navigations so
@@ -1114,7 +1122,7 @@ fn persistent_snapshot_path(root: &Path, modified_stamp: u128) -> Option<PathBuf
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     root.hash(&mut hasher);
     modified_stamp.hash(&mut hasher);
-    std::env::var_os("LOCALAPPDATA")
+    explorer_common::paths::local_app_data()
         .map(PathBuf::from)
         .map(|base| {
             base.join("SuperExplorer")
@@ -1129,7 +1137,7 @@ const OBSOLETE_SNAPSHOT_CLEANUP_LIMIT_V1: usize = 256;
 /// Retires the former Details snapshot cache in bounded, path-safe batches.
 /// Size Map data uses different namespaces and is never traversed here.
 pub(crate) fn retire_obsolete_details_snapshots_v1() {
-    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+    let Some(local_app_data) = explorer_common::paths::local_app_data() else {
         return;
     };
     let base = PathBuf::from(local_app_data)
@@ -1857,7 +1865,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         let everything =
-            explorer_shell_win::query_folder_index(&root, DEFAULT_MAX_NODES_V1, || false);
+            crate::shell::query_folder_index(&root, DEFAULT_MAX_NODES_V1, || false);
         let everything_ms = started.elapsed().as_millis();
         println!(
             "PROFILE_JSON={{\"root\":{:?},\"recursive_cold_ms\":{},\"recursive_warm_ms\":{},\"service_first_ms\":{},\"service_warm_ms\":{},\"bytes\":{},\"files\":{},\"directories\":{},\"everything_ms\":{},\"everything_eligible\":false,\"everything_result\":{:?}}}",

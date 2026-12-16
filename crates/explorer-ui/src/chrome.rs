@@ -508,6 +508,8 @@ pub const M1_SEARCH_INPUT_MODE: PlaceholderInputMode = PlaceholderInputMode::Edi
 
 pub type ActionCallback = Rc<dyn Fn(&ExplorerAction, &mut Window, &mut App)>;
 
+mod linux_menu;
+
 /// Cheap render-only state handles. Reducer ownership remains in `ExplorerRoot`; component clones
 /// share one immutable frame snapshot and therefore cannot copy a directory or selection set.
 pub type WindowChromeViewModel = Arc<AppViewState>;
@@ -1312,6 +1314,7 @@ impl RenderOnce for ExplorerWindow {
                             &self.state,
                             self.preview_texture,
                             self.preview_thumbnail_failed,
+                            side_pane_text_preview(self.column_preview_content.as_ref()),
                             self.on_action.clone(),
                         ))
                     }),
@@ -1408,6 +1411,16 @@ impl RenderOnce for ExplorerWindow {
                     f32::from(window.bounds().size.width),
                     f32::from(window.bounds().size.height),
                     self.on_action.clone(),
+                ))
+            })
+            .when_some(self.state.linux_context_menu().cloned(), |element, menu| {
+                element.child(linux_menu::linux_context_menu(
+                    &self.tokens,
+                    self.state.catalog(),
+                    &menu,
+                    f32::from(window.bounds().size.width),
+                    f32::from(window.bounds().size.height),
+                    self.on_action.as_ref(),
                 ))
             })
             .when_some(about_dialog_info, |element, info| {
@@ -4162,8 +4175,14 @@ pub(crate) fn bookmark_history_dir() -> Option<std::path::PathBuf> {
     if cfg!(test) {
         return None;
     }
-    std::env::var_os("LOCALAPPDATA")
-        .map(|root| std::path::PathBuf::from(root).join("RustGpuiExplorer\\bookmarks\\v1\\history"))
+    explorer_common::paths::local_app_data()
+        .map(|root| {
+            std::path::PathBuf::from(root).join(
+                ["RustGpuiExplorer", "bookmarks", "v1", "history"]
+                    .iter()
+                    .collect::<std::path::PathBuf>(),
+            )
+        })
 }
 
 pub(crate) fn list_bookmark_history_backups() -> Vec<BookmarkHistoryBackup> {
@@ -6802,6 +6821,23 @@ fn folder_options_search_engine_group(
     catalog: Catalog,
     on_action: Option<ActionCallback>,
 ) -> impl IntoElement {
+    /// Label and unavailable-hint keys for the index engine slot: Everything on
+    /// Windows, plocate on Linux (the preference value is shared).
+    #[cfg(target_os = "linux")]
+    const SEARCH_INDEX_ENGINE_KEYS: (&str, &str) = (
+        "settings-search-engine-plocate",
+        "settings-search-engine-unsupported-plocate",
+    );
+    #[cfg(not(target_os = "linux"))]
+    const SEARCH_INDEX_ENGINE_KEYS: (&str, &str) = (
+        "settings-search-engine-everything",
+        "settings-search-engine-unsupported-everything",
+    );
+    /// MFT exists only on Windows; Linux says so instead of blaming the location.
+    #[cfg(target_os = "linux")]
+    const SEARCH_MFT_UNSUPPORTED_KEY: &str = "settings-search-engine-unsupported-mft-linux";
+    #[cfg(not(target_os = "linux"))]
+    const SEARCH_MFT_UNSUPPORTED_KEY: &str = "settings-search-engine-unsupported-mft";
     let label = catalog.t("settings-search-engine");
     div()
         .id("folder-options-search-engine")
@@ -6820,8 +6856,8 @@ fn folder_options_search_engine_group(
         )
         .child(folder_option_search_engine_radio(
             "folder-option-search-engine-everything",
-            catalog.t("settings-search-engine-everything"),
-            catalog.t("settings-search-engine-unsupported-everything"),
+            catalog.t(SEARCH_INDEX_ENGINE_KEYS.0),
+            catalog.t(SEARCH_INDEX_ENGINE_KEYS.1),
             selected == explorer_model::SearchEnginePreference::Everything,
             availability
                 .support(explorer_model::SearchEnginePreference::Everything)
@@ -6836,7 +6872,7 @@ fn folder_options_search_engine_group(
             "folder-option-search-engine-mft",
             catalog.t("settings-search-engine-mft"),
             catalog.t(if mft_enabled {
-                "settings-search-engine-unsupported-mft"
+                SEARCH_MFT_UNSUPPORTED_KEY
             } else {
                 "settings-search-engine-unsupported-mft-disabled"
             }),
@@ -8258,11 +8294,22 @@ fn details_side_pane(tokens: UiTokens, state: &AppViewState) -> impl IntoElement
         .child(size)
 }
 
+/// Built-in text preview shown in the side pane where no Shell preview handler exists (Linux).
+fn side_pane_text_preview(
+    content: Option<&crate::preview_content::PreviewContent>,
+) -> Option<String> {
+    match content {
+        Some(crate::preview_content::PreviewContent::Text { text, .. }) => Some(text.clone()),
+        _ => None,
+    }
+}
+
 fn preview_side_pane(
     tokens: UiTokens,
     state: &AppViewState,
     preview_texture: Option<Arc<RenderImage>>,
     preview_failed: bool,
+    preview_text: Option<String>,
     on_action: Option<ActionCallback>,
 ) -> impl IntoElement {
     let colors = tokens.theme.colors;
@@ -8281,11 +8328,13 @@ fn preview_side_pane(
     let message = match (selected_count, selected.is_some(), preview_failed) {
         (0, _, _) => catalog.t("status-preview-select-one"),
         (1, true, true) => catalog.t("status-preview-failed"),
-        (1, true, false) if preview_texture.is_none() => catalog.t("status-preview-loading"),
+        (1, true, false) if preview_texture.is_none() && preview_text.is_none() => {
+            catalog.t("status-preview-loading")
+        }
         (1, false, _) => catalog.t("status-preview-item-failed"),
         (_, _, _) => catalog.t("status-preview-select-single"),
     };
-    let has_texture = preview_texture.is_some();
+    let has_texture = preview_texture.is_some() || preview_text.is_some();
     let broker_message = state.broker_health().message();
     let selected_kind = selected
         .map(|entry| crate::formatting::localized_entry_type(entry, catalog))
@@ -8321,6 +8370,20 @@ fn preview_side_pane(
                     .min_h(px(crate::layout::feature::PREVIEW_IMAGE_MIN_HEIGHT.value()))
                     .overflow_hidden()
                     .child(img(texture).size_full().object_fit(ObjectFit::Contain)),
+            )
+        })
+        .when_some(preview_text, |pane, text| {
+            pane.child(
+                div()
+                    .id("preview-plain-text")
+                    .role(Role::Document)
+                    .w_full()
+                    .flex_1()
+                    .overflow_hidden()
+                    .text_size(px(13.0))
+                    .line_height(px(18.0))
+                    .text_color(colors.text_primary.to_gpui())
+                    .child(text),
             )
         })
         .when_some(selected, |pane, entry| {
@@ -9090,11 +9153,13 @@ fn app_menu_panel(
     }
     let pin_footer =
         matches!(page, AppMenuPage::History | AppMenuPage::Bookmarks) && rows.len() >= 2;
-    let footer = pin_footer.then(|| {
-        let action = rows.pop().expect("pinned menu action");
-        let separator = rows.pop().expect("pinned menu separator");
-        (separator, action)
-    });
+    // `pin_footer` guarantees two rows, so both pops succeed.
+    let footer = if pin_footer {
+        rows.pop()
+            .and_then(|action| rows.pop().map(|separator| (separator, action)))
+    } else {
+        None
+    };
     let menu = div()
         .id("app-menu")
         .debug_selector(|| "app-menu".to_owned())
@@ -13037,6 +13102,10 @@ fn navigation_item_row(
     let toggle_callback = on_action.clone();
     let context_location = item.location.clone();
     let context_callback = on_action.clone();
+    let eject_target = (available && crate::navigation_pane::is_ejectable_mount(&item))
+        .then(|| on_action.clone().zip(item.location.clone()))
+        .flatten();
+    let eject_selector = format!("navigation-eject-{}", item.id);
     let row = div()
         .id(row_element_id)
         .debug_selector({
@@ -13149,7 +13218,32 @@ fn navigation_item_row(
                 ExplorerIcon::Pin,
                 tokens,
             )))
-        });
+        })
+        .when_some(eject_target, |element, (callback, location)| {
+                element.child(
+                    div()
+                        .id(format!("navigation-eject-{index}"))
+                        .debug_selector(move || eject_selector.clone())
+                        .role(Role::Button)
+                        .aria_label(catalog.t("nav-eject"))
+                        .flex_none()
+                        .px(px(4.0))
+                        .rounded(px(3.0))
+                        .text_color(colors.text_secondary.to_gpui())
+                        .hover(move |style| style.bg(colors.control_hover.to_gpui()))
+                        .child("⏏")
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            callback(
+                                &ExplorerAction::EjectNavigationMount {
+                                    location: location.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        }),
+                )
+            });
     row.when_some(
         available.then_some(()).zip(on_action).zip(location),
         |element, (((), callback), location)| {
@@ -20582,6 +20676,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn operation_failure_row_includes_source_target_stage_code_and_reason() {
         let error = explorer_common::ExplorerError::new(
             explorer_common::ExplorerErrorKind::Availability,
@@ -20618,6 +20713,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn operation_failure_rows_keep_distinct_sftp_reasons_and_fallback() {
         let make_outcome = |id, name: &str, reason: &str| explorer_model::OperationItemOutcome {
             item: Some(operation_item(
@@ -21285,6 +21381,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn left_drag_effect_uses_live_modifiers_and_real_destination_volume() {
         let same_volume = explorer_model::LocationDescriptor::file_system(r"C:\destination");
         let cross_volume = explorer_model::LocationDescriptor::file_system(r"D:\destination");
@@ -21753,6 +21850,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn localized_search_hint_uses_resolved_leaf_even_while_address_is_edited() {
         let entry = explorer_model::HistoryEntry::new(
             explorer_model::LocationDescriptor::file_system(r"D:\test\file_explorer_reference"),
@@ -21795,6 +21893,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn search_hint_uses_committed_path_leaf_when_title_and_ancestry_are_stale() {
         let entry = explorer_model::HistoryEntry::new(
             explorer_model::LocationDescriptor::file_system(r"D:\ProgramData\QuarkCloudDrive"),
@@ -21818,6 +21917,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn search_hint_keeps_drive_root_and_namespace_fallbacks() {
         let drive = explorer_model::HistoryEntry::new(
             explorer_model::LocationDescriptor::file_system(r"D:\"),

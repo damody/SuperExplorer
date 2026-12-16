@@ -19,7 +19,7 @@ use std::{
 use anyhow::{Context as _, Error};
 use explorer_common::{DiagnosticsSession, ErrorSeverity, RoadmapLimits};
 use explorer_model::SessionStore as _;
-use explorer_shell_win::ShellStaHandle;
+use crate::shell::ShellStaHandle;
 use explorer_ui::{
     ExplorerRoot, UiTokens, initial_window_options, window_options_with_placement,
     window_options_with_size,
@@ -917,7 +917,7 @@ pub(crate) fn host_extension_persistent_cache_limit_v1() -> u64 {
 }
 
 pub(crate) fn host_extension_persistent_cache_telemetry_v1() -> (u64, u64) {
-    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+    let Some(local_app_data) = explorer_common::paths::local_app_data() else {
         return (0, 0);
     };
     let root = PathBuf::from(local_app_data)
@@ -1082,7 +1082,7 @@ impl<T: HostExtensionColumnCacheValueV1> HostExtensionColumnCacheV1<T> {
         let Some(namespace) = self.persistent_namespace else {
             return;
         };
-        let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+        let Some(local_app_data) = explorer_common::paths::local_app_data() else {
             return;
         };
         let directory = PathBuf::from(local_app_data)
@@ -1169,7 +1169,7 @@ impl<T: HostExtensionColumnCacheValueV1> HostExtensionColumnCacheV1<T> {
         let namespace = self.persistent_namespace?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         key.hash(&mut hasher);
-        let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+        let root = explorer_common::paths::local_app_data().map(PathBuf::from)?;
         Some(
             root.join("SuperExplorer")
                 .join("data-column-cache")
@@ -1231,7 +1231,7 @@ fn configure_host_extension_cache_budgets(memory_mb: u32, disk_mb: u32) {
         .store(u64::from(memory_mb) * 1024 * 1024, Ordering::Release);
     let disk_limit = u64::from(disk_mb) * 1024 * 1024;
     HOST_EXTENSION_DISK_LIMIT_BYTES_V1.store(disk_limit, Ordering::Release);
-    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+    let Some(local_app_data) = explorer_common::paths::local_app_data() else {
         return;
     };
     let root = PathBuf::from(local_app_data)
@@ -1958,11 +1958,11 @@ impl explorer_ui::folder_size_column::VisualColumnRuntimePortV1
             budgets.extension_memory_mb,
             budgets.extension_disk_mb,
         );
-        explorer_shell_win::set_shell_disk_cache_limits(
+        crate::shell::set_shell_disk_cache_limits(
             u64::from(budgets.icon_disk_mb) * 1024 * 1024,
             u64::from(budgets.thumbnail_disk_mb) * 1024 * 1024,
         );
-        explorer_shell_win::set_shell_bc7_runtime_gates(
+        crate::shell::set_shell_bc7_runtime_gates(
             budgets.icon_bc7_enabled,
             budgets.thumbnail_bc7_enabled,
         );
@@ -2199,13 +2199,45 @@ enum BatchDetailsColumnModeV1 {
 
 #[derive(Default)]
 struct PendingCodeLinesWorkV1 {
-    requests: Option<Vec<explorer_ui::code_lines_column::CodeLinesRequestV1>>,
+    requests: Option<QueuedCodeLinesRequestsV1>,
     invalidated_directories: Vec<PathBuf>,
     /// The generation currently being processed or queued. Incremental
     /// requests for this same visible folder append instead of cancelling
     /// earlier files that have not reached the provider yet.
     active: Option<(explorer_model::TabId, explorer_model::Generation)>,
     stopped: bool,
+}
+
+/// Requests waiting for the worker, with an index of their identities. The worker takes them all
+/// at once, so on a large folder the queue grows by every UI batch while it is busy; the index keeps
+/// each append from rescanning the whole queue.
+#[derive(Default)]
+struct QueuedCodeLinesRequestsV1 {
+    requests: Vec<explorer_ui::code_lines_column::CodeLinesRequestV1>,
+    identities: HashSet<(explorer_model::ShellItemId, PathBuf)>,
+}
+
+impl QueuedCodeLinesRequestsV1 {
+    fn new(requests: Vec<explorer_ui::code_lines_column::CodeLinesRequestV1>) -> Self {
+        let identities = requests
+            .iter()
+            .map(|request| (request.item_id.clone(), request.path.clone()))
+            .collect();
+        Self {
+            requests,
+            identities,
+        }
+    }
+
+    /// Appends unless the same item and path are already waiting.
+    fn push(&mut self, request: explorer_ui::code_lines_column::CodeLinesRequestV1) {
+        if self
+            .identities
+            .insert((request.item_id.clone(), request.path.clone()))
+        {
+            self.requests.push(request);
+        }
+    }
 }
 
 impl ApplicationCodeLinesRuntimeV1 {
@@ -2284,7 +2316,11 @@ impl ApplicationCodeLinesRuntimeV1 {
                             return;
                         }
                         (
-                            state.requests.take().unwrap_or_default(),
+                            state
+                                .requests
+                                .take()
+                                .map(|queued| queued.requests)
+                                .unwrap_or_default(),
                             std::mem::take(&mut state.invalidated_directories),
                             worker_epoch.load(Ordering::Acquire),
                         )
@@ -2904,14 +2940,14 @@ fn lock_owner_query_service(
             }
         }
 
-        let current_batch = explorer_shell_win::discover_current_directory_owners_read_only(
+        let current_batch = crate::shell::discover_current_directory_owners_read_only(
             &miss_paths,
             &|| control.is_cancelled(),
             control.deadline(),
         );
         if matches!(
             current_batch,
-            explorer_shell_win::CurrentDirectoryOwnerBatchTerminal::Cancelled
+            crate::shell::CurrentDirectoryOwnerBatchTerminal::Cancelled
         ) || control.is_cancelled()
         {
             return (
@@ -2921,7 +2957,7 @@ fn lock_owner_query_service(
         }
         if matches!(
             current_batch,
-            explorer_shell_win::CurrentDirectoryOwnerBatchTerminal::DeadlineElapsed
+            crate::shell::CurrentDirectoryOwnerBatchTerminal::DeadlineElapsed
         ) || control.deadline_elapsed()
         {
             return (
@@ -2952,7 +2988,7 @@ fn lock_owner_query_service(
                         resources[resource_index].path.clone(),
                     )],
                 };
-                explorer_shell_win::discover_lock_owners_read_only(
+                crate::shell::discover_lock_owners_read_only(
                     &request,
                     &explorer_model::CancellationToken::new(),
                 )
@@ -2977,11 +3013,11 @@ fn lock_owner_query_service(
 }
 
 fn current_directory_item_terminal(
-    batch: &explorer_shell_win::CurrentDirectoryOwnerBatchTerminal,
+    batch: &crate::shell::CurrentDirectoryOwnerBatchTerminal,
     resource_index: usize,
 ) -> explorer_model::LockOwnerDiscoveryTerminal {
     match batch {
-        explorer_shell_win::CurrentDirectoryOwnerBatchTerminal::Complete(items) => items
+        crate::shell::CurrentDirectoryOwnerBatchTerminal::Complete(items) => items
             .iter()
             .find(|item| item.resource_index == resource_index)
             .map_or(explorer_model::LockOwnerDiscoveryTerminal::Empty, |item| {
@@ -2991,13 +3027,13 @@ fn current_directory_item_terminal(
                     explorer_model::LockOwnerDiscoveryTerminal::Ready(item.owners.clone())
                 }
             }),
-        explorer_shell_win::CurrentDirectoryOwnerBatchTerminal::Cancelled => {
+        crate::shell::CurrentDirectoryOwnerBatchTerminal::Cancelled => {
             explorer_model::LockOwnerDiscoveryTerminal::Cancelled
         }
-        explorer_shell_win::CurrentDirectoryOwnerBatchTerminal::DeadlineElapsed => {
+        crate::shell::CurrentDirectoryOwnerBatchTerminal::DeadlineElapsed => {
             explorer_model::LockOwnerDiscoveryTerminal::DeadlineElapsed
         }
-        explorer_shell_win::CurrentDirectoryOwnerBatchTerminal::Unavailable(error) => {
+        crate::shell::CurrentDirectoryOwnerBatchTerminal::Unavailable(error) => {
             explorer_model::LockOwnerDiscoveryTerminal::Unavailable(error.clone())
         }
     }
@@ -3293,17 +3329,11 @@ impl explorer_ui::code_lines_column::CodeLinesRuntimePortV1 for ApplicationCodeL
         if state.active != Some(active) {
             self.request_epoch.fetch_add(1, Ordering::AcqRel);
             state.active = Some(active);
-            state.requests = Some(requests);
+            state.requests = Some(QueuedCodeLinesRequestsV1::new(requests));
         } else {
-            let queued = state.requests.get_or_insert_with(Vec::new);
+            let queued = state.requests.get_or_insert_with(Default::default);
             for request in requests {
-                if request.context.tab_id == active.0
-                    && request.context.generation == active.1
-                    && !queued.iter().any(|queued_request| {
-                        queued_request.item_id == request.item_id
-                            && queued_request.path == request.path
-                    })
-                {
+                if request.context.tab_id == active.0 && request.context.generation == active.1 {
                     queued.push(request);
                 }
             }
@@ -4798,12 +4828,7 @@ impl ApplicationLifecycle {
         } else {
             configured_initial_location(initial_path)?
         };
-        let fallback_location = initial_location.clone().unwrap_or_else(|| {
-            explorer_model::HistoryEntry::new(
-                explorer_model::LocationDescriptor::file_system(r"C:\"),
-                "This PC",
-            )
-        });
+        let fallback_location = initial_location.clone().unwrap_or_else(default_fallback_location);
         let mut session_window_id = explorer_model::PersistedWindowId::generate();
         let (restored_tabs, restored_placement) = if let Some(window_id) = restore_window_id {
             if visual_fixture.is_none() {
@@ -4929,11 +4954,19 @@ impl ApplicationLifecycle {
                 .map_err(|error| error.to_string())
             });
 
-        let platform = gpui_windows::WindowsPlatform::new(false)
-            .context("failed to initialize GPUI-CE Windows platform")?;
-        gpui::Application::with_platform(Rc::new(platform))
+        #[cfg(windows)]
+        let platform: Rc<dyn gpui::Platform> = Rc::new(
+            gpui_windows::WindowsPlatform::new(false)
+                .context("failed to initialize GPUI-CE Windows platform")?,
+        );
+        // Picks Wayland or X11 from the session environment (WAYLAND_DISPLAY / DISPLAY).
+        #[cfg(target_os = "linux")]
+        let platform = gpui_linux::current_platform(false);
+        gpui::Application::with_platform(platform)
             .with_assets(crate::branding::AppAssets)
             .run(move |cx| {
+                #[cfg(target_os = "linux")]
+                crate::shell::desktop_transfer::install(cx);
                 if visual_fixture.is_some() {
                     cx.set_global(explorer_ui::diagnostics::RegionDiagnosticsRecorder::default());
                 }
@@ -5029,6 +5062,12 @@ impl ApplicationLifecycle {
                     },
                     |fixture| window_options_with_size(cx, fixture.width, fixture.height),
                 );
+                // Matches `StartupWMClass` / the desktop-file id so docks group the window.
+                #[cfg(target_os = "linux")]
+                let window_options = gpui::WindowOptions {
+                    app_id: Some("superexplorer".to_owned()),
+                    ..window_options
+                };
                 let session_window_id_for_menu = session_window_id_for_menu;
                 let fixture_for_window = visual_fixture.clone();
                 let initial_location_for_window = initial_location.clone();
@@ -5212,128 +5251,132 @@ impl ApplicationLifecycle {
                                 metadata_runtime.metadata(location, cancellation)
                             }),
                         );
-                        let details_popup_owner = owner_window;
-                        root.attach_details_column_menu_popup_observer(Rc::new(
-                            move |request, actions, cx| {
-                                let entries = request
-                                    .entries
-                                    .into_iter()
-                                    .map(|entry| match entry {
-                                        explorer_ui::DetailsColumnMenuPopupEntry::Item {
-                                            label,
-                                            checked,
-                                            enabled,
-                                            activation,
-                                        } => explorer_shell_win::OwnedPopupMenuEntry::Item(
-                                            explorer_shell_win::OwnedPopupMenuItem {
+                        // Linux keeps the in-window GPUI column menu; the native popup is Win32-only.
+                        #[cfg(windows)]
+                        {
+                            let details_popup_owner = owner_window;
+                            root.attach_details_column_menu_popup_observer(Rc::new(
+                                move |request, actions, cx| {
+                                    let entries = request
+                                        .entries
+                                        .into_iter()
+                                        .map(|entry| match entry {
+                                            explorer_ui::DetailsColumnMenuPopupEntry::Item {
                                                 label,
                                                 checked,
                                                 enabled,
-                                                activation: match activation {
-                                                    explorer_ui::DetailsColumnPopupActivation::Terminal => {
-                                                        explorer_shell_win::OwnedPopupActivation::Terminal
-                                                    }
-                                                    explorer_ui::DetailsColumnPopupActivation::PersistentToggle => {
-                                                        explorer_shell_win::OwnedPopupActivation::PersistentToggle
-                                                    }
+                                                activation,
+                                            } => crate::shell::OwnedPopupMenuEntry::Item(
+                                                crate::shell::OwnedPopupMenuItem {
+                                                    label,
+                                                    checked,
+                                                    enabled,
+                                                    activation: match activation {
+                                                        explorer_ui::DetailsColumnPopupActivation::Terminal => {
+                                                            crate::shell::OwnedPopupActivation::Terminal
+                                                        }
+                                                        explorer_ui::DetailsColumnPopupActivation::PersistentToggle => {
+                                                            crate::shell::OwnedPopupActivation::PersistentToggle
+                                                        }
+                                                    },
                                                 },
-                                            },
-                                        ),
-                                        explorer_ui::DetailsColumnMenuPopupEntry::Separator => {
-                                            explorer_shell_win::OwnedPopupMenuEntry::Separator
-                                        }
-                                    })
-                                    .collect::<Vec<_>>();
-                                let owner = details_popup_owner;
-                                let session_id = request.session_id;
-                                let (publisher, event_rx) =
-                                    explorer_shell_win::persistent_popup_session(session_id);
-                                cx.spawn(async move |_this, cx| {
-                                    let (done_tx, done_rx) = mpsc::sync_channel(1);
-                                    cx.background_executor()
-                                        .spawn(async move {
-                                            let selected = explorer_shell_win::show_owned_popup_menu_with_persistence(
-                                                request.owner_window,
-                                                request.screen_x,
-                                                request.screen_y,
-                                                &entries,
-                                                request.dark,
-                                                request.immersive,
-                                                Some(&publisher),
-                                            );
-                                            let _ = done_tx.send(selected);
+                                            ),
+                                            explorer_ui::DetailsColumnMenuPopupEntry::Separator => {
+                                                crate::shell::OwnedPopupMenuEntry::Separator
+                                            }
                                         })
-                                        .detach();
-                                    loop {
-                                        while let Ok(event) = event_rx.try_recv() {
-                                            let _ = owner.update(cx, |root, window, cx| {
-                                                root.apply_details_column_popup_event(
-                                                    event.session_id,
-                                                    event.command_index,
-                                                    event.checked,
-                                                    &actions,
-                                                    window,
-                                                    cx,
+                                        .collect::<Vec<_>>();
+                                    let owner = details_popup_owner;
+                                    let session_id = request.session_id;
+                                    let (publisher, event_rx) =
+                                        crate::shell::persistent_popup_session(session_id);
+                                    cx.spawn(async move |_this, cx| {
+                                        let (done_tx, done_rx) = mpsc::sync_channel(1);
+                                        cx.background_executor()
+                                            .spawn(async move {
+                                                let selected = crate::shell::show_owned_popup_menu_with_persistence(
+                                                    request.owner_window,
+                                                    request.screen_x,
+                                                    request.screen_y,
+                                                    &entries,
+                                                    request.dark,
+                                                    request.immersive,
+                                                    Some(&publisher),
                                                 );
-                                            });
-                                        }
-                                        match done_rx.try_recv() {
-                                            Ok(selected) => {
-                                                while let Ok(event) = event_rx.try_recv() {
-                                                    let _ = owner.update(cx, |root, window, cx| {
-                                                        root.apply_details_column_popup_event(
-                                                            event.session_id,
-                                                            event.command_index,
-                                                            event.checked,
-                                                            &actions,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }
-                                                match selected {
-                                                    Ok(Some(index)) => {
-                                                        if let Some(action) = actions.get(index).cloned()
-                                                            && !matches!(
-                                                                action,
-                                                                explorer_ui::actions::ExplorerAction::ToggleDetailsColumn(_)
-                                                            )
-                                                        {
-                                                            let _ = owner.update(cx, |root, window, cx| {
-                                                                root.dispatch_details_column_popup_action(
-                                                                    action, window, cx,
-                                                                );
-                                                            });
+                                                let _ = done_tx.send(selected);
+                                            })
+                                            .detach();
+                                        loop {
+                                            while let Ok(event) = event_rx.try_recv() {
+                                                let _ = owner.update(cx, |root, window, cx| {
+                                                    root.apply_details_column_popup_event(
+                                                        event.session_id,
+                                                        event.command_index,
+                                                        event.checked,
+                                                        &actions,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                            match done_rx.try_recv() {
+                                                Ok(selected) => {
+                                                    while let Ok(event) = event_rx.try_recv() {
+                                                        let _ = owner.update(cx, |root, window, cx| {
+                                                            root.apply_details_column_popup_event(
+                                                                event.session_id,
+                                                                event.command_index,
+                                                                event.checked,
+                                                                &actions,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                    match selected {
+                                                        Ok(Some(index)) => {
+                                                            if let Some(action) = actions.get(index).cloned()
+                                                                && !matches!(
+                                                                    action,
+                                                                    explorer_ui::actions::ExplorerAction::ToggleDetailsColumn(_)
+                                                                )
+                                                            {
+                                                                let _ = owner.update(cx, |root, window, cx| {
+                                                                    root.dispatch_details_column_popup_action(
+                                                                        action, window, cx,
+                                                                    );
+                                                                });
+                                                            }
+                                                        }
+                                                        Ok(None) => {}
+                                                        Err(error) => {
+                                                            tracing::warn!(%error, "Details column popup failed");
                                                         }
                                                     }
-                                                    Ok(None) => {}
-                                                    Err(error) => {
-                                                        tracing::warn!(%error, "Details column popup failed");
-                                                    }
+                                                    let _ = owner.update(cx, |root, _, _| {
+                                                        root.finish_details_column_popup_session(session_id);
+                                                    });
+                                                    break;
                                                 }
-                                                let _ = owner.update(cx, |root, _, _| {
-                                                    root.finish_details_column_popup_session(session_id);
-                                                });
-                                                break;
-                                            }
-                                            Err(mpsc::TryRecvError::Empty) => {
-                                                cx.background_executor()
-                                                    .timer(Duration::from_millis(4))
-                                                    .await;
-                                            }
-                                            Err(mpsc::TryRecvError::Disconnected) => {
-                                                let _ = owner.update(cx, |root, _, _| {
-                                                    root.finish_details_column_popup_session(session_id);
-                                                });
-                                                break;
+                                                Err(mpsc::TryRecvError::Empty) => {
+                                                    cx.background_executor()
+                                                        .timer(Duration::from_millis(4))
+                                                        .await;
+                                                }
+                                                Err(mpsc::TryRecvError::Disconnected) => {
+                                                    let _ = owner.update(cx, |root, _, _| {
+                                                        root.finish_details_column_popup_session(session_id);
+                                                    });
+                                                    break;
+                                                }
                                             }
                                         }
-                                    }
-                                })
-                                .detach();
-                                true
-                            },
-                        ));
+                                    })
+                                    .detach();
+                                    true
+                                },
+                            ));
+                        }
                         root.attach_remote_symlink_window_observer(Rc::new(
                             move |update, cx| match update {
                                 explorer_ui::remote_symlink_window::RemoteSymlinkWindowUpdateV1::Open(snapshot) => {
@@ -5570,7 +5613,7 @@ impl ApplicationLifecycle {
                             },
                         ));
                         root.attach_search_engine_probe(Rc::new(|location| {
-                            explorer_shell_win::probe_search_engine_availability(location)
+                            crate::shell::probe_search_engine_availability(location)
                         }));
                         root.attach_folder_options_window_observer(Rc::new(move |create, snapshot, cx| {
                             let existing = controller.borrow().window;
@@ -6148,8 +6191,31 @@ fn discover_installed_sepacks() -> Result<Vec<PathBuf>, Error> {
     let Some(parent) = executable.parent() else {
         return Ok(Vec::new());
     };
-    let root = parent.join("plugins");
-    let entries = match fs::read_dir(&root) {
+    let mut archives = Vec::new();
+    for root in installed_plugin_roots(parent) {
+        archives.extend(sepacks_in(&root)?);
+    }
+    archives.sort();
+    archives.dedup();
+    Ok(archives)
+}
+
+/// Windows installs plugins next to the executable. Linux packages follow the FHS:
+/// `/usr/bin/superexplorer` reads `/usr/lib/superexplorer/plugins` (and `~/.local/bin` the
+/// tarball's `~/.local/lib/...`); a `plugins` folder beside the binary still works for
+/// development builds.
+fn installed_plugin_roots(executable_directory: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    #[cfg(not(windows))]
+    if let Some(prefix) = executable_directory.parent() {
+        roots.push(prefix.join("lib/superexplorer/plugins"));
+    }
+    roots.push(executable_directory.join("plugins"));
+    roots
+}
+
+fn sepacks_in(root: &Path) -> Result<Vec<PathBuf>, Error> {
+    let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
@@ -6166,7 +6232,6 @@ fn discover_installed_sepacks() -> Result<Vec<PathBuf>, Error> {
             archives.push(path);
         }
     }
-    archives.sort();
     Ok(archives)
 }
 
@@ -6246,14 +6311,16 @@ fn create_explorer_root(
     root.configure_bookmarks(bookmarks);
     root.configure_extension_desired_states(&extension_desired_states);
     root.configure_broker_health(broker_health, broker_retry);
+    #[cfg(target_os = "linux")]
+    root.enable_in_window_local_context_menus();
     root.attach_command_prompt_launcher(Arc::new(|working_directory| {
-        explorer_shell_win::launch_command_prompt(working_directory.as_deref())
+        crate::shell::launch_command_prompt(working_directory.as_deref())
             .map_err(|error| format!("Unable to open Command Prompt: {error}"))
     }));
     root.attach_bookmark_file_launcher(Arc::new(|location| {
         // Do not ShellExecute on the GPUI thread. A .sln association can throw
         // from an in-process handler and abort while GPUI drops jump-list paths.
-        explorer_shell_win::open_default_detached(location).map_err(|error| error.to_string())
+        crate::shell::open_default_detached(location).map_err(|error| error.to_string())
     }));
     root.attach_live_window_publisher(Arc::new(|tabs, active| {
         crate::explorer_handoff::publish_live_window(tabs, active);
@@ -6437,9 +6504,16 @@ fn fixture_tokens(fixture: Option<&VisualFixtureConfig>) -> UiTokens {
     }
 }
 
+/// The broker isolates in-process Shell extensions, which only exist on Windows. Elsewhere a
+/// missing broker is not a degraded state, so the preview pane must not report it.
+const BROKER_HOSTS_SHELL_EXTENSIONS: bool = cfg!(windows);
+
 fn broker_ui_health(
     client: &explorer_extension_broker::BrokerClient,
 ) -> explorer_ui::state::BrokerUiHealth {
+    if !BROKER_HOSTS_SHELL_EXTENSIONS {
+        return explorer_ui::state::BrokerUiHealth::Healthy;
+    }
     match client.verify() {
         Ok(()) => explorer_ui::state::BrokerUiHealth::Healthy,
         Err(explorer_extension_broker::BrokerClientError::Unavailable) => {
@@ -6462,7 +6536,7 @@ fn broker_ui_health(
 fn configured_broker_ui_health(
     client: &explorer_extension_broker::BrokerClient,
 ) -> explorer_ui::state::BrokerUiHealth {
-    if client.is_available() {
+    if !BROKER_HOSTS_SHELL_EXTENSIONS || client.is_available() {
         explorer_ui::state::BrokerUiHealth::Healthy
     } else {
         explorer_ui::state::BrokerUiHealth::Unavailable
@@ -6470,7 +6544,7 @@ fn configured_broker_ui_health(
 }
 
 fn system_drag_threshold(window: &gpui::Window) -> (f32, f32) {
-    explorer_shell_win::SystemDragThreshold::current().logical_at_scale(window.scale_factor())
+    crate::shell::SystemDragThreshold::current().logical_at_scale(window.scale_factor())
 }
 
 fn configured_initial_location(
@@ -6510,6 +6584,9 @@ fn explorer_root(
             restored,
         )
     } else {
+        // AppViewState's built-in default is `C:\`; Linux opens the home folder instead.
+        #[cfg(not(windows))]
+        let initial_location = initial_location.or_else(|| Some(default_fallback_location()));
         match initial_location {
             Some(initial) => ExplorerRoot::with_service_drag_threshold_and_initial_location(
                 tokens,
@@ -6522,8 +6599,8 @@ fn explorer_root(
             }
         }
     };
-    root.configure_tortoise_git_available(explorer_shell_win::tortoise_git_is_installed());
-    root.configure_new_items(explorer_shell_win::registered_shell_new_items_in_worker());
+    root.configure_tortoise_git_available(crate::shell::tortoise_git_is_installed());
+    root.configure_new_items(crate::shell::registered_shell_new_items_in_worker());
     root
 }
 
@@ -6796,12 +6873,7 @@ fn load_session_restore(
             placement,
         };
     }
-    let fallback = configured.unwrap_or_else(|| {
-        explorer_model::HistoryEntry::new(
-            explorer_model::LocationDescriptor::file_system(r"C:\"),
-            "This PC",
-        )
-    });
+    let fallback = configured.unwrap_or_else(default_fallback_location);
     let windows = plan
         .windows
         .iter()
@@ -6831,6 +6903,28 @@ fn load_session_window(
         .iter()
         .find(|window| window.window_id == window_id)?;
     plan_session_window(persisted, fallback)
+}
+
+
+/// Location used when neither the command line nor the saved session names one.
+#[cfg(windows)]
+fn default_fallback_location() -> explorer_model::HistoryEntry {
+    explorer_model::HistoryEntry::new(
+        explorer_model::LocationDescriptor::file_system(r"C:\"),
+        "This PC",
+    )
+}
+
+/// Location used when neither the command line nor the saved session names one.
+#[cfg(not(windows))]
+fn default_fallback_location() -> explorer_model::HistoryEntry {
+    let home = std::env::var_os("HOME")
+        .filter(|home| Path::new(home).is_absolute())
+        .map_or_else(|| "/".to_owned(), |home| home.to_string_lossy().into_owned());
+    let title = Path::new(&home)
+        .file_name()
+        .map_or_else(|| home.clone(), |name| name.to_string_lossy().into_owned());
+    explorer_model::HistoryEntry::new(explorer_model::LocationDescriptor::file_system(home), title)
 }
 
 const fn should_restore_saved_tabs(configured: Option<&explorer_model::HistoryEntry>) -> bool {
@@ -6890,7 +6984,7 @@ fn create_session_persistence(
         .as_ref()
         .map(|envelope| envelope.payload.quick_access.clone());
     let imported_pins = if stored_quick_access.is_none() {
-        match explorer_shell_win::snapshot_windows_explorer_pinned_folders() {
+        match crate::shell::snapshot_windows_explorer_pinned_folders() {
             Ok(pins) => {
                 if !pins.is_empty() {
                     tracing::info!(
@@ -7466,6 +7560,21 @@ mod tests {
         assert!(super::is_sepack_path(Path::new("plugin.SePack")));
         assert!(!super::is_sepack_path(Path::new("plugin.dll")));
     }
+
+    #[test]
+    fn installed_plugin_roots_follow_the_platform_layout() {
+        let roots = super::installed_plugin_roots(Path::new("/opt/se/bin"));
+        #[cfg(windows)]
+        assert_eq!(roots, vec![Path::new("/opt/se/bin").join("plugins")]);
+        #[cfg(not(windows))]
+        assert_eq!(
+            roots,
+            vec![
+                Path::new("/opt/se/lib/superexplorer/plugins").to_path_buf(),
+                Path::new("/opt/se/bin/plugins").to_path_buf(),
+            ]
+        );
+    }
     use explorer_extension_host::{
         ExtensionJobAuthorityV1, ExtensionJobRuntimeRequestV1, ExtensionJobRuntimeV1,
         ExtensionJobUiIngressV1, ExtensionResultBufferConfigV1,
@@ -7725,7 +7834,7 @@ mod tests {
                 while state.requests.is_none() {
                     state = ready.wait(state).unwrap();
                 }
-                state.requests.take().unwrap()
+                state.requests.take().unwrap().requests
             };
             blocked_tx.send(()).unwrap();
             partition_code_lines_cache_hits(&worker_cache, requests)
@@ -7781,6 +7890,43 @@ mod tests {
         let state = runtime.pending.0.lock().unwrap();
         assert!(state.requests.is_none());
         assert_eq!(state.invalidated_directories.len(), 1);
+    }
+
+    #[test]
+    fn queued_code_lines_requests_drop_only_identical_waiting_work() {
+        let context = RequestContext::new(TabId::new(), Generation::new(1));
+        let request =
+            |identity: u8, path: &str| explorer_ui::code_lines_column::CodeLinesRequestV1 {
+                context: context.clone(),
+                item_id: ShellItemId::from_provider_bytes([identity]).unwrap(),
+                path: PathBuf::from(path),
+            };
+        let mut queued = super::QueuedCodeLinesRequestsV1::new(vec![request(1, "a.rs")]);
+        queued.push(request(1, "a.rs"));
+        queued.push(request(1, "moved/a.rs"));
+        queued.push(request(2, "b.rs"));
+        queued.push(request(2, "b.rs"));
+        assert_eq!(
+            queued
+                .requests
+                .iter()
+                .map(|request| request.path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["a.rs", "moved/a.rs", "b.rs"]
+        );
+
+        // Once the worker has taken the queue, the same work may be queued again.
+        let mut state = super::PendingCodeLinesWorkV1 {
+            requests: Some(queued),
+            ..Default::default()
+        };
+        let taken = state.requests.take().unwrap().requests;
+        assert_eq!(taken.len(), 3);
+        state
+            .requests
+            .get_or_insert_with(Default::default)
+            .push(request(1, "a.rs"));
+        assert_eq!(state.requests.unwrap().requests.len(), 1);
     }
 
     #[test]
@@ -9283,6 +9429,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn folder_size_batch_preserves_visible_order_and_one_view_generation() {
         let first = RequestContext::new(TabId::new(), Generation::new(1));
         let second = RequestContext::new(TabId::new(), Generation::new(2));
@@ -9328,6 +9475,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn focused_folder_size_generation_is_claimed_before_earlier_directories() {
         let tab = TabId::new();
         let drive = RequestContext::new(tab, Generation::new(1));
@@ -9366,6 +9514,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn enqueueing_a_focused_folder_preempts_in_flight_drive_scans() {
         let tab = TabId::new();
         let drive = RequestContext::new(tab, Generation::new(1));

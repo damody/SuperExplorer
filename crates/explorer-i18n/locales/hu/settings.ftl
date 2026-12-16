@@ -146,3 +146,6 @@ settings-cache-inspector-close = Bezárás
 settings-cache-inspector-empty = Ez a gyorsítótár üres
 settings-cache-inspector-count = Képek száma: { $count }
 settings-cache-inspector-truncated = Az első képek megjelenítve: { $count }
+settings-search-engine-plocate = plocate-index
+settings-search-engine-unsupported-plocate = A plocate vagy az adatbázisa nincs telepítve
+settings-search-engine-unsupported-mft-linux = MFT-indexek csak Windows NTFS-köteteken léteznek

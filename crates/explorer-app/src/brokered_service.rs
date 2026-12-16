@@ -1,9 +1,10 @@
 //! App-owned routing boundary for extension-backed Shell work.
 
+#[cfg(windows)]
+use std::mem::size_of;
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
-    mem::size_of,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -15,6 +16,7 @@ use std::{
 use abi_stable::std_types::RVec;
 use explorer_model::{ExplorerCommand, ExplorerEvent, ExplorerService, ExplorerServiceError};
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn is_host_owned_context_verb(verb: Option<&str>) -> bool {
     verb.is_some_and(|verb| {
         verb.eq_ignore_ascii_case("properties") || verb.eq_ignore_ascii_case("PinToStartScreen")
@@ -97,7 +99,7 @@ impl Drop for ThumbnailSlotGuard {
 /// existing Shell STA for Windows-owned filesystem and namespace operations.
 pub struct BrokeredExplorerService {
     archive_browser: crate::archive_service::ArchiveBrowser,
-    shell: Arc<explorer_shell_win::ShellStaHandle>,
+    shell: Arc<crate::shell::ShellStaHandle>,
     broker: explorer_extension_broker::BrokerClient,
     context_broker: explorer_extension_broker::BrokerClient,
     sender: SyncSender<ExplorerEvent>,
@@ -108,6 +110,10 @@ pub struct BrokeredExplorerService {
         explorer_model::RequestContext,
         explorer_model::ContextMenuRequest,
     )>,
+    #[cfg_attr(
+        not(windows),
+        expect(dead_code, reason = "Linux answers PreviewHost in the platform shell")
+    )]
     preview_sender: SyncSender<(
         explorer_model::RequestContext,
         explorer_model::PreviewHostCommand,
@@ -413,9 +419,8 @@ fn execute_adb_context_action(
     context: &explorer_model::RequestContext,
     events: &SyncSender<ExplorerEvent>,
 ) -> explorer_model::ContextMenuOutcome {
-    let managed = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+    let managed = explorer_common::paths::local_app_data()
+        .map_or_else(std::env::temp_dir, PathBuf::from)
         .join("RustGpuiExplorer")
         .join("tools")
         .join("adb");
@@ -530,7 +535,7 @@ impl BrokeredExplorerService {
         self.context_broker.clone()
     }
     pub fn new(
-        shell: Arc<explorer_shell_win::ShellStaHandle>,
+        shell: Arc<crate::shell::ShellStaHandle>,
         broker: explorer_extension_broker::BrokerClient,
         virtual_folder: Option<explorer_extension_host::SinglePluginVirtualFolderRuntimeV1>,
     ) -> Self {
@@ -2007,6 +2012,7 @@ impl BrokeredExplorerService {
         Some(Ok(()))
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn submit_context_menu(
         &self,
         context: explorer_model::RequestContext,
@@ -2076,6 +2082,14 @@ impl BrokeredExplorerService {
                     context.cancellation.is_cancelled()
                 })
                 .unwrap_or_else(|| {
+                    // Linux has no Shell thumbnail providers to isolate in the broker worker;
+                    // the freedesktop thumbnailers run in-process on this worker thread.
+                    #[cfg(target_os = "linux")]
+                    {
+                        let _ = &broker;
+                        crate::shell::load_thumbnail_blocking(&context, &key, &location, cache_only)
+                    }
+                    #[cfg(not(target_os = "linux"))]
                     broker
                         .load_thumbnail(&key, &location, cache_only)
                         .unwrap_or(explorer_model::ThumbnailTerminal::Fallback(
@@ -2131,11 +2145,11 @@ impl ExplorerService for BrokeredExplorerService {
             crate::application::host_extension_cache_telemetry_v1();
         let (extension_disk_bytes, extension_disk_entries) =
             crate::application::host_extension_persistent_cache_telemetry_v1();
-        let icon_disk = explorer_shell_win::icon_disk_cache_stats();
-        let thumbnail_disk = explorer_shell_win::thumbnail_disk_cache_stats();
+        let icon_disk = crate::shell::icon_disk_cache_stats();
+        let thumbnail_disk = crate::shell::thumbnail_disk_cache_stats();
         let (icon_gpu, thumbnail_gpu) = gpui::compressed_gpu_cache_stats();
-        let bc7_pipeline = explorer_shell_win::bc7_pipeline_stats();
-        let bc7_jobs = explorer_shell_win::bc7_job_stats();
+        let bc7_pipeline = crate::shell::bc7_pipeline_stats();
+        let bc7_jobs = crate::shell::bc7_job_stats();
         explorer_model::CacheTelemetrySnapshotV1::new(vec![
             explorer_model::CacheTelemetryEntryV1 {
                 id: explorer_model::CacheTelemetryIdV1::Bc7Pipeline,
@@ -2487,6 +2501,13 @@ impl ExplorerService for BrokeredExplorerService {
             {
                 self.submit_virtual_icon(context, key)
             }
+            // Linux has no Shell extensions to isolate: the platform shell owns the menu (L2).
+            #[cfg(not(windows))]
+            ExplorerCommand::ShowContextMenu { context, request } => ExplorerService::submit(
+                self.shell.as_ref(),
+                ExplorerCommand::ShowContextMenu { context, request },
+            ),
+            #[cfg(windows)]
             ExplorerCommand::ShowContextMenu { context, request } => {
                 if is_host_owned_context_verb(request.requested_verb.as_deref()) {
                     ExplorerService::submit(
@@ -2503,6 +2524,14 @@ impl ExplorerService for BrokeredExplorerService {
                 location,
                 cache_only,
             } => self.submit_thumbnail(context, key, location, cache_only),
+            // Windows preview handlers have no Linux counterpart; the platform shell answers
+            // Unsupported and the UI keeps its trusted bitmap/text preview (L2).
+            #[cfg(not(windows))]
+            ExplorerCommand::PreviewHost { context, command } => ExplorerService::submit(
+                self.shell.as_ref(),
+                ExplorerCommand::PreviewHost { context, command },
+            ),
+            #[cfg(windows)]
             ExplorerCommand::PreviewHost { context, command } => self
                 .preview_sender
                 .try_send((context, command))

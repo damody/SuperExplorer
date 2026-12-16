@@ -235,14 +235,14 @@ pub fn default_filesystem_drop_effect(
     destination: &Path,
     allowed: TransferEffects,
 ) -> DragEffect {
-    let destination_volume = windows_volume_prefix(destination);
+    let destination_volume = volume_identity(destination);
     let same_volume = destination_volume
         .as_ref()
         .is_some_and(|destination_volume| {
             !sources.is_empty()
-                && sources.iter().all(|source| {
-                    windows_volume_prefix(source).as_ref() == Some(destination_volume)
-                })
+                && sources
+                    .iter()
+                    .all(|source| volume_identity(source).as_ref() == Some(destination_volume))
         });
     if same_volume && allowed.move_item {
         DragEffect::Move
@@ -317,6 +317,30 @@ fn normalized_windows_path(path: &Path) -> String {
         .strip_suffix('\\')
         .unwrap_or(&normalized)
         .to_owned()
+}
+
+/// Drive or share on Windows; on Unix paths have no prefix, so the filesystem (`st_dev`) of the
+/// item itself (sources, not followed) or of the folder (destination) is compared instead.
+fn volume_identity(path: &Path) -> Option<String> {
+    windows_volume_prefix(path).or_else(|| unix_filesystem_identity(path))
+}
+
+#[cfg(unix)]
+fn unix_filesystem_identity(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    let metadata = if metadata.file_type().is_symlink() {
+        path.parent()
+            .and_then(|parent| std::fs::metadata(parent).ok())?
+    } else {
+        metadata
+    };
+    Some(format!("dev:{}", metadata.dev()))
+}
+
+#[cfg(not(unix))]
+const fn unix_filesystem_identity(_path: &Path) -> Option<String> {
+    None
 }
 
 fn windows_volume_prefix(path: &Path) -> Option<String> {
@@ -405,6 +429,37 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn left_drag_filesystem_default_moves_within_one_unix_filesystem() {
+        let allowed = TransferEffects {
+            copy: true,
+            move_item: true,
+            link: false,
+        };
+        let root = std::env::temp_dir().join(format!("explorer-model-drop-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("destination")).expect("mkdir");
+        std::fs::write(root.join("one.txt"), b"1").expect("write");
+        assert_eq!(
+            default_filesystem_drop_effect(
+                &[root.join("one.txt")],
+                &root.join("destination"),
+                allowed
+            ),
+            DragEffect::Move
+        );
+        assert_eq!(
+            default_filesystem_drop_effect(
+                &[root.join("missing.txt")],
+                &root.join("destination"),
+                allowed
+            ),
+            DragEffect::Copy
+        );
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn left_drag_filesystem_default_matches_explorer_same_and_cross_volume_semantics() {
         let allowed = TransferEffects {
             copy: true,
@@ -477,6 +532,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn left_drag_rejects_self_descendant_and_same_parent_move_but_allows_copy() {
         let folder = std::path::PathBuf::from(r"C:\source\folder");
         assert!(!filesystem_drop_destination_is_valid(

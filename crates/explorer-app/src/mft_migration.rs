@@ -746,7 +746,7 @@ fn write_synced_json(path: &Path, value: &MaintenanceManifestV1) -> Result<(), S
         .map_err(|error| error.to_string())?;
     }
     #[cfg(not(windows))]
-    std::fs::rename(&temporary, path).map_err(|error| error.to_string())?;
+    fs::rename(&temporary, path).map_err(|error| error.to_string())?;
     Ok(())
 }
 

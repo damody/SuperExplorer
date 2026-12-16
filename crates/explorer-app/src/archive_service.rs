@@ -445,7 +445,9 @@ pub(crate) fn mark_archive_containers(event: &mut ExplorerEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::mpsc, time::Duration};
+    use std::sync::mpsc;
+    #[cfg(windows)]
+    use std::time::Duration;
 
     #[derive(Default)]
     struct ShellRecorder(Mutex<Vec<ExplorerCommand>>);

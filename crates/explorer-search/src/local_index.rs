@@ -41,7 +41,7 @@ impl Default for LazyIndexConfig {
 }
 
 pub fn default_index_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
+    explorer_common::paths::local_app_data()
         .map(PathBuf::from)
         .map(|root| {
             root.join("RustGpuiExplorer")
@@ -112,7 +112,7 @@ impl LazyIndex {
 
     fn cached_entries(&self, root: &Path, maximum: usize) -> rusqlite::Result<Vec<FileEntry>> {
         let root = canonical_text(root);
-        let prefix = format!("{root}\\");
+        let prefix = format!("{root}{}", std::path::MAIN_SEPARATOR);
         let mut statement = self.connection.prepare("SELECT path,name,is_dir,size,modified,item_type FROM entries WHERE path=?1 OR substr(path,1,length(?2))=?2 LIMIT ?3")?;
         let rows = statement.query_map(
             params![root, prefix, i64::try_from(maximum).unwrap_or(i64::MAX)],

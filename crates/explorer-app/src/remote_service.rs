@@ -175,7 +175,7 @@ pub fn configured_remote_runtime() -> Arc<ConfiguredRemoteRuntime> {
         let provider = Arc::new(provider);
         for profile in load_sftp_profiles() {
             if let Ok(Some(password)) =
-                explorer_automation_win::load_windows_credential(&profile.credential_target())
+                crate::credentials::load_windows_credential(&profile.credential_target())
             {
                 let _ = provider.register_profile(profile, password);
             }
@@ -190,7 +190,7 @@ pub fn configured_remote_runtime() -> Arc<ConfiguredRemoteRuntime> {
             let password = if profile.auth_kind == explorer_model::FtpAuthKind::Anonymous {
                 None
             } else {
-                explorer_automation_win::load_windows_credential(&profile.credential_target())
+                crate::credentials::load_windows_credential(&profile.credential_target())
                     .ok()
                     .flatten()
             };
@@ -206,7 +206,7 @@ pub fn configured_remote_runtime() -> Arc<ConfiguredRemoteRuntime> {
         let provider = Arc::new(provider);
         for profile in load_gdrive_profiles() {
             if let Ok(Some(refresh_token)) =
-                explorer_automation_win::load_windows_credential(&profile.credential_target())
+                crate::credentials::load_windows_credential(&profile.credential_target())
             {
                 let _ = provider.register_profile(profile, refresh_token);
             }
@@ -277,7 +277,7 @@ impl ConfiguredRemoteRuntime {
             .find(|profile| profile.host == host);
         if let Some(profile) = saved.as_ref()
             && profile.host_key_fingerprint.is_some()
-            && explorer_automation_win::load_windows_credential(&profile.credential_target())
+            && crate::credentials::load_windows_credential(&profile.credential_target())
                 .ok()
                 .flatten()
                 .is_some()
@@ -338,17 +338,17 @@ impl ConfiguredRemoteRuntime {
             provider.remove_profile(identity);
             if let Some(previous) = saved
                 && let Ok(Some(previous_password)) =
-                    explorer_automation_win::load_windows_credential(&previous.credential_target())
+                    crate::credentials::load_windows_credential(&previous.credential_target())
             {
                 let _ = provider.register_profile(previous, previous_password);
             }
             return Err("SFTP authentication failed.".to_owned());
         }
-        explorer_automation_win::store_windows_credential(&profile.credential_target(), password)
+        crate::credentials::store_windows_credential(&profile.credential_target(), password)
             .map_err(|_| "Unable to save the SFTP credential.".to_owned())?;
         if let Err(error) = persist_sftp_profile(profile.clone()) {
             let _ =
-                explorer_automation_win::remove_windows_credential(&profile.credential_target());
+                crate::credentials::remove_windows_credential(&profile.credential_target());
             return Err(error);
         }
         explorer_ui::navigation_pane::configure_sftp_navigation_profiles(
@@ -366,7 +366,7 @@ impl ConfiguredRemoteRuntime {
             .find(|profile| profile.host == host);
         if let Some(profile) = saved.as_ref()
             && (profile.auth_kind == explorer_model::FtpAuthKind::Anonymous
-                || explorer_automation_win::load_windows_credential(&profile.credential_target())
+                || crate::credentials::load_windows_credential(&profile.credential_target())
                     .ok()
                     .flatten()
                     .is_some())
@@ -452,7 +452,7 @@ impl ConfiguredRemoteRuntime {
             return Err(format!("FTP login succeeded, but listing failed: {detail}"));
         }
         if let Some(password) = stored_password {
-            explorer_automation_win::store_windows_credential(
+            crate::credentials::store_windows_credential(
                 &profile.credential_target(),
                 password,
             )
@@ -460,7 +460,7 @@ impl ConfiguredRemoteRuntime {
         }
         if let Err(error) = persist_ftp_profile(profile.clone()) {
             if profile.auth_kind == explorer_model::FtpAuthKind::Password {
-                let _ = explorer_automation_win::remove_windows_credential(
+                let _ = crate::credentials::remove_windows_credential(
                     &profile.credential_target(),
                 );
             }
@@ -490,14 +490,14 @@ impl ConfiguredRemoteRuntime {
             .into_iter()
             .find(|profile| profile.alias.eq_ignore_ascii_case(&email));
         if let Some(profile) = saved.as_ref()
-            && explorer_automation_win::load_windows_credential(&profile.credential_target())
+            && crate::credentials::load_windows_credential(&profile.credential_target())
                 .ok()
                 .flatten()
                 .is_some()
         {
             if let Some(provider) = &self.gdrive
                 && let Ok(Some(token)) =
-                    explorer_automation_win::load_windows_credential(&profile.credential_target())
+                    crate::credentials::load_windows_credential(&profile.credential_target())
             {
                 let _ = provider.register_profile(profile.clone(), token);
             }
@@ -533,14 +533,14 @@ impl ConfiguredRemoteRuntime {
         let (profile, refresh_token) = provider
             .connect_account(login_hint)
             .map_err(|error| error.to_string())?;
-        explorer_automation_win::store_windows_credential(
+        crate::credentials::store_windows_credential(
             &profile.credential_target(),
             refresh_token,
         )
         .map_err(|_| "Unable to save the Google Drive credential.".to_owned())?;
         if let Err(error) = persist_gdrive_profile(profile.clone()) {
             let _ =
-                explorer_automation_win::remove_windows_credential(&profile.credential_target());
+                crate::credentials::remove_windows_credential(&profile.credential_target());
             return Err(error);
         }
         explorer_ui::navigation_pane::configure_gdrive_navigation_profiles(
@@ -788,6 +788,7 @@ fn mount_points_unc_hosts() -> Vec<String> {
     hosts
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn mount_points2_host(key: &str) -> Option<String> {
     let rest = key.strip_prefix("##")?;
     let host = rest.split('#').next()?.replace('#', "");
@@ -935,6 +936,7 @@ fn domain_credential_unc_hosts() -> Vec<String> {
     hosts
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn domain_credential_host(target: &str) -> Option<String> {
     let host = target
         .strip_prefix("Domain:target=")
@@ -953,7 +955,7 @@ fn domain_credential_host(target: &str) -> Option<String> {
 }
 
 fn persist_sftp_profile(profile: explorer_model::SftpProfile) -> Result<(), String> {
-    let local = std::env::var_os("LOCALAPPDATA")
+    let local = explorer_common::paths::local_app_data()
         .ok_or_else(|| "LOCALAPPDATA is unavailable.".to_owned())?;
     let directory = std::path::PathBuf::from(local)
         .join("RustGpuiExplorer")
@@ -979,7 +981,7 @@ fn persist_sftp_profile(profile: explorer_model::SftpProfile) -> Result<(), Stri
 }
 
 fn persist_gdrive_profile(profile: explorer_model::GdriveProfile) -> Result<(), String> {
-    let local = std::env::var_os("LOCALAPPDATA")
+    let local = explorer_common::paths::local_app_data()
         .ok_or_else(|| "LOCALAPPDATA is unavailable.".to_owned())?;
     let directory = std::path::PathBuf::from(local)
         .join("RustGpuiExplorer")
@@ -1005,7 +1007,7 @@ fn persist_gdrive_profile(profile: explorer_model::GdriveProfile) -> Result<(), 
 }
 
 fn persist_ftp_profile(profile: explorer_model::FtpProfile) -> Result<(), String> {
-    let local = std::env::var_os("LOCALAPPDATA")
+    let local = explorer_common::paths::local_app_data()
         .ok_or_else(|| "LOCALAPPDATA is unavailable.".to_owned())?;
     let directory = std::path::PathBuf::from(local)
         .join("RustGpuiExplorer")
@@ -1189,23 +1191,144 @@ fn prompt_credential_login(
 }
 
 #[cfg(not(windows))]
-fn prompt_sftp_login(_: &str, _: &str) -> Result<Option<(String, String)>, String> {
-    Err("SFTP login is available only on Windows.".to_owned())
+fn prompt_sftp_login(host: &str, suggested_user: &str) -> Result<Option<(String, String)>, String> {
+    linux_login::prompt(
+        "SuperExplorer SFTP Login",
+        &format!("Sign in to {host}"),
+        suggested_user,
+    )
 }
 
 #[cfg(not(windows))]
-fn prompt_ftp_login(_: &str, _: &str, _: &str) -> Result<Option<(String, String)>, String> {
-    Err("FTP login is available only on Windows.".to_owned())
+fn prompt_ftp_login(
+    _host: &str,
+    suggested_user: &str,
+    message: &str,
+) -> Result<Option<(String, String)>, String> {
+    linux_login::prompt("SuperExplorer FTP Login", message, suggested_user)
+}
+
+/// Desktop login prompt standing in for `CredUIPromptForCredentialsW`: `zenity` (GNOME and most
+/// desktops) or `kdialog` (KDE). The password travels over the dialog's stdout pipe only and is
+/// never put on a command line.
+#[cfg(not(windows))]
+mod linux_login {
+    use std::process::{Command, Stdio};
+
+    /// Separates the two `zenity --forms` fields; cannot appear in typed text.
+    const SEPARATOR: char = '\u{1f}';
+
+    pub(super) fn prompt(
+        caption: &str,
+        message: &str,
+        suggested_user: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        let result = if let Some(output) = zenity(caption, message, suggested_user) {
+            output
+        } else if let Some(output) = kdialog(caption, message, suggested_user) {
+            output
+        } else {
+            return Err(
+                "No login dialog is available. Install zenity (or kdialog on KDE).".to_owned(),
+            );
+        };
+        let Some((username, password)) = result else {
+            return Ok(None);
+        };
+        resolve_login(&username, password, suggested_user).map(Some)
+    }
+
+    /// A blank user name means the suggested one (the address's `user@` or the saved profile).
+    pub(super) fn resolve_login(
+        username: &str,
+        password: String,
+        suggested_user: &str,
+    ) -> Result<(String, String), String> {
+        let username = if username.trim().is_empty() {
+            suggested_user.trim().to_owned()
+        } else {
+            username.trim().to_owned()
+        };
+        if username.is_empty() || password.is_empty() {
+            return Err("Username and password are required.".to_owned());
+        }
+        Ok((username, password))
+    }
+
+    /// `zenity --forms` prints every field, empty ones included, joined by [`SEPARATOR`].
+    pub(super) fn parse_forms_output(text: &str) -> Option<(String, String)> {
+        text.trim_end_matches('\n')
+            .split_once(SEPARATOR)
+            .map(|(user, password)| (user.to_owned(), password.to_owned()))
+    }
+
+    /// `None`: tool missing. `Some(None)`: the user cancelled.
+    #[allow(clippy::option_option, reason = "distinguishes a missing tool from a cancel")]
+    fn zenity(
+        caption: &str,
+        message: &str,
+        suggested_user: &str,
+    ) -> Option<Option<(String, String)>> {
+        let text = if suggested_user.is_empty() {
+            message.to_owned()
+        } else {
+            format!("{message}\n(empty user name: {suggested_user})")
+        };
+        let output = Command::new("zenity")
+            .args(["--forms", "--title", caption, "--text", &text])
+            .args(["--add-entry", "User name", "--add-password", "Password"])
+            .arg(format!("--separator={SEPARATOR}"))
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return Some(None);
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        Some(parse_forms_output(&text))
+    }
+
+    #[allow(clippy::option_option, reason = "distinguishes a missing tool from a cancel")]
+    fn kdialog(
+        caption: &str,
+        message: &str,
+        suggested_user: &str,
+    ) -> Option<Option<(String, String)>> {
+        let ask = |arguments: &[&str]| {
+            Command::new("kdialog")
+                .args(arguments)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+        };
+        let user = ask(&["--title", caption, "--inputbox", message, suggested_user]).ok()?;
+        if !user.status.success() {
+            return Some(None);
+        }
+        let password = ask(&["--title", caption, "--password", message]).ok()?;
+        if !password.status.success() {
+            return Some(None);
+        }
+        Some(Some((
+            String::from_utf8_lossy(&user.stdout).trim_end().to_owned(),
+            String::from_utf8_lossy(&password.stdout)
+                .trim_end_matches('\n')
+                .to_owned(),
+        )))
+    }
 }
 
 /// Returns true when a `WNetAddConnection2W` result means the supplied credentials were rejected
 /// (as opposed to an unreachable host or another unrelated failure).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const fn network_login_rejected_credentials(code: u32) -> bool {
     // ERROR_ACCESS_DENIED, ERROR_INVALID_PASSWORD, ERROR_LOGON_FAILURE,
     // ERROR_ACCOUNT_RESTRICTION, ERROR_BAD_USERNAME, ERROR_LOGON_TYPE_NOT_GRANTED.
     matches!(code, 5 | 86 | 1326 | 1327 | 2202 | 1385)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn network_login_connection_remote(host: &str, remote: &str) -> String {
     // A server root is enumerable, but WNet needs a share to establish its SMB session.
     if remote
@@ -1435,7 +1558,7 @@ pub fn configured_ftp_navigation_profiles()
         .into_iter()
         .map(|profile| {
             let available = profile.auth_kind == explorer_model::FtpAuthKind::Anonymous
-                || explorer_automation_win::load_windows_credential(&profile.credential_target())
+                || crate::credentials::load_windows_credential(&profile.credential_target())
                     .ok()
                     .flatten()
                     .is_some();
@@ -1456,7 +1579,7 @@ pub fn configured_gdrive_navigation_profiles()
         .into_iter()
         .map(|profile| {
             let available =
-                explorer_automation_win::load_windows_credential(&profile.credential_target())
+                crate::credentials::load_windows_credential(&profile.credential_target())
                     .ok()
                     .flatten()
                     .is_some();
@@ -1476,7 +1599,7 @@ pub fn configured_sftp_navigation_profiles()
         .into_iter()
         .map(|profile| {
             let available = profile.host_key_fingerprint.is_some()
-                && explorer_automation_win::load_windows_credential(&profile.credential_target())
+                && crate::credentials::load_windows_credential(&profile.credential_target())
                     .ok()
                     .flatten()
                     .is_some();
@@ -1687,7 +1810,7 @@ fn load_ftp_profiles() -> Vec<explorer_model::FtpProfile> {
 }
 
 fn load_gdrive_profiles() -> Vec<explorer_model::GdriveProfile> {
-    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+    let Some(local) = explorer_common::paths::local_app_data() else {
         return Vec::new();
     };
     let path = std::path::PathBuf::from(local)
@@ -1717,7 +1840,7 @@ fn load_sftp_profiles() -> Vec<explorer_model::SftpProfile> {
 }
 
 fn remote_profiles_path(file_name: &str) -> Option<std::path::PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA")?;
+    let local = explorer_common::paths::local_app_data()?;
     Some(
         std::path::PathBuf::from(local)
             .join("RustGpuiExplorer")
@@ -1751,17 +1874,17 @@ fn migrate_retired_host_credentials(prefix: &str, retired: &[(String, String)]) 
     for (old_alias, new_alias) in retired {
         let old_target = format!("{prefix}/{old_alias}");
         let new_target = format!("{prefix}/{new_alias}");
-        let Ok(Some(secret)) = explorer_automation_win::load_windows_credential(&old_target) else {
+        let Ok(Some(secret)) = crate::credentials::load_windows_credential(&old_target) else {
             continue;
         };
-        if explorer_automation_win::load_windows_credential(&new_target)
+        if crate::credentials::load_windows_credential(&new_target)
             .ok()
             .flatten()
             .is_none()
         {
-            let _ = explorer_automation_win::store_windows_credential(&new_target, secret);
+            let _ = crate::credentials::store_windows_credential(&new_target, secret);
         }
-        let _ = explorer_automation_win::remove_windows_credential(&old_target);
+        let _ = crate::credentials::remove_windows_credential(&old_target);
     }
 }
 
@@ -2240,7 +2363,7 @@ impl RemoteExplorerService {
             mode,
             items: items.clone(),
             token,
-            native_sequence_at_capture: explorer_shell_win::native_clipboard_sequence(),
+            native_sequence_at_capture: crate::shell::native_clipboard_sequence(),
         });
         let mut generation = self
             .clipboard_generation
@@ -2335,7 +2458,7 @@ impl RemoteExplorerService {
                 tracing::info!("remote clipboard staging discarded because copy selection changed");
                 return;
             }
-            if let Err(error) = explorer_shell_win::publish_native_file_clipboard_with_token(
+            if let Err(error) = crate::shell::publish_native_file_clipboard_with_token(
                 native_items,
                 ClipboardMode::Copy,
                 Some(token),
@@ -2349,7 +2472,7 @@ impl RemoteExplorerService {
                     .filter(|value| value.token == token)
             {
                 current.native_sequence_at_capture =
-                    explorer_shell_win::native_clipboard_sequence();
+                    crate::shell::native_clipboard_sequence();
                 if let Ok(mut roots) = staging.lock() {
                     *roots = Some(root);
                 }
@@ -2406,7 +2529,7 @@ impl RemoteExplorerService {
             // previously owned remote clipboard. Retain internal remote cut semantics only when
             // the staged native object carries the matching private ownership token.
             let mut internal = clipboard.lock().ok().and_then(|value| value.clone());
-            let current_sequence = explorer_shell_win::native_clipboard_sequence();
+            let current_sequence = crate::shell::native_clipboard_sequence();
             // Ctrl+C has already made these remote items authoritative. While
             // the native sequence is unchanged, paste directly from the original
             // provider instead of reading a previous or still-staging CF_HDROP.
@@ -2420,9 +2543,9 @@ impl RemoteExplorerService {
                     current_sequence,
                 ))
             } else {
-                let native = explorer_shell_win::read_native_file_clipboard_with_token()
+                let native = crate::shell::read_native_file_clipboard_with_token()
                     .map_err(|error| anyhow::anyhow!(error.to_string()));
-                let current_sequence = explorer_shell_win::native_clipboard_sequence();
+                let current_sequence = crate::shell::native_clipboard_sequence();
                 // Staging can complete while the native read is in progress.
                 internal = clipboard.lock().ok().and_then(|value| value.clone());
                 match native {
@@ -2491,7 +2614,7 @@ impl RemoteExplorerService {
                         token: internal
                             .as_ref()
                             .map_or_else(mint_clipboard_token, |value| value.token),
-                        native_sequence_at_capture: explorer_shell_win::native_clipboard_sequence(),
+                        native_sequence_at_capture: crate::shell::native_clipboard_sequence(),
                     });
                 }
                 if remaining.is_empty()
@@ -2533,7 +2656,7 @@ impl RemoteExplorerService {
         let inner = Arc::clone(&self.inner);
         let staging = Arc::clone(&self.active_drag_staging);
         let sender = self.sender.clone();
-        let requested_effect = explorer_shell_win::requested_cross_filesystem_drag_effect();
+        let requested_effect = crate::shell::requested_cross_filesystem_drag_effect();
         std::thread::spawn(move || {
             let _active_request = active_request;
             let result = (|| {
@@ -2857,7 +2980,7 @@ impl ExplorerService for RemoteExplorerService {
                         .clipboard
                         .lock()
                         .map_err(|_| ExplorerServiceError::Internal)?;
-                    let sequence = explorer_shell_win::native_clipboard_sequence();
+                    let sequence = crate::shell::native_clipboard_sequence();
                     let original = state.clone();
                     *state = project_remote_clipboard_state(
                         original.clone(),
@@ -2881,7 +3004,7 @@ impl ExplorerService for RemoteExplorerService {
                         .ok()
                         .and_then(|mut staging| staging.remove(&context.request_id));
                     if let Some(active) = active {
-                        let performed_effect = explorer_shell_win::take_last_native_drag_effect()
+                        let performed_effect = crate::shell::take_last_native_drag_effect()
                             .or_else(|| {
                                 cfg!(test).then_some(if active.move_after_drop {
                                     explorer_model::DragEffect::Move
@@ -4376,7 +4499,7 @@ mod tests {
                     location: remote_location(),
                 }],
                 token: [5; 32],
-                native_sequence_at_capture: explorer_shell_win::native_clipboard_sequence(),
+                native_sequence_at_capture: crate::shell::native_clipboard_sequence(),
             });
             *service.clipboard_staging.lock().unwrap() = Some(tempfile::tempdir().unwrap());
             let context = explorer_model::RequestContext::new(
@@ -4517,6 +4640,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn remote_copy_immediately_pastes_through_internal_clipboard_to_local_folder() {
         let _clipboard_guard = REMOTE_FILE_CLIPBOARD_TEST_LOCK.lock().unwrap();
         let mut providers = RemoteProviderRegistry::default();
@@ -4562,6 +4686,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn adb_clipboard_pastes_to_sftp_and_other_registered_virtual_providers() {
         let _clipboard_guard = REMOTE_FILE_CLIPBOARD_TEST_LOCK.lock().unwrap();
         for provider_id in ["sftp", "archive"] {
@@ -4663,6 +4788,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn failed_virtual_upload_keeps_copy_clipboard_and_cleans_staging() {
         let _clipboard_guard = REMOTE_FILE_CLIPBOARD_TEST_LOCK.lock().unwrap();
         let observations = Arc::new(Mutex::new(Vec::new()));
@@ -4985,5 +5111,30 @@ mod tests {
         );
         assert_eq!(domain_credential_host("TERMSRV/office-pc"), None);
         assert_eq!(domain_credential_host("MicrosoftAccount:target=user"), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_login_blank_user_name_takes_the_suggested_one() {
+        use super::linux_login::{parse_forms_output, resolve_login};
+        // A blank first field still yields both fields.
+        let (user, password) = parse_forms_output("\u{1f}se-test\n").unwrap();
+        assert_eq!((user.as_str(), password.as_str()), ("", "se-test"));
+        assert_eq!(
+            resolve_login(&user, password, "se"),
+            Ok(("se".to_owned(), "se-test".to_owned()))
+        );
+        assert_eq!(
+            resolve_login("  other ", "pw".to_owned(), "se"),
+            Ok(("other".to_owned(), "pw".to_owned()))
+        );
+        assert!(resolve_login("", "pw".to_owned(), " ").is_err());
+        assert!(resolve_login("se", String::new(), "se").is_err());
+        // A password may contain anything but the separator, including trailing spaces.
+        assert_eq!(
+            parse_forms_output("u\u{1f}p w \n"),
+            Some(("u".to_owned(), "p w ".to_owned()))
+        );
+        assert_eq!(parse_forms_output("no separator\n"), None);
     }
 }

@@ -14,7 +14,7 @@ use explorer_model::{
     SessionStore, SessionStoreError,
 };
 
-const STATE_DIRECTORY: &str = "RustGpuiExplorer\\state\\v1";
+const STATE_DIRECTORY: [&str; 3] = ["RustGpuiExplorer", "state", "v1"];
 const CURRENT_FILE: &str = "session.json";
 const BACKUP_FILE: &str = "session.last-known-good.json";
 const TEMP_FILE: &str = "session.pending.json";
@@ -35,11 +35,11 @@ impl WindowsSessionStore {
     ///
     /// Returns unavailable when the Windows per-user application-data root is absent.
     pub fn from_environment(limits: RoadmapLimits) -> Result<Self, SessionStoreError> {
-        let local = std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
+        let local = explorer_common::paths::local_app_data().ok_or_else(|| {
             SessionStoreError::Unavailable("LOCALAPPDATA is not available".to_owned())
         })?;
         Ok(Self::at_root(
-            PathBuf::from(local).join(STATE_DIRECTORY),
+            PathBuf::from(local).join(STATE_DIRECTORY.iter().collect::<PathBuf>()),
             limits,
         ))
     }

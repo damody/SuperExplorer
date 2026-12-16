@@ -235,3 +235,8 @@ dialog-safe-mode-extension-folder-size = 文件夹大小列
 dialog-safe-mode-extension-size-map = 空间使用量地图
 
 dialog-safe-mode-extension-unknown = 无法识别名称的扩展功能
+dialog-owner-name = 所有者：{ $value }
+dialog-group-name = 组：{ $value }
+dialog-link-target = 链接目标：{ $value }
+dialog-link-target-missing = （不存在）
+dialog-permissions-owner-only = 只有所有者可以更改这些权限。

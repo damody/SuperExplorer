@@ -315,3 +315,5 @@ status-paste-unsupported = 붙여넣을 수 없음: 클립보드에 지원되는
 status-paste-orphaned = 붙여넣을 수 없음: 파일을 복사한 앱이 닫혀 클립보드에 더 이상 파일이 없습니다. 다시 복사하세요.
 status-paste-modal = 붙여넣을 수 없음: 먼저 활성 대화 상자를 닫으세요.
 status-paste-focus = 여기에 파일을 붙여넣을 수 없음: 먼저 대상 파일 목록에 포커스를 두세요.
+status-mount-ejected = { $name }을(를) 꺼냈습니다. 안전하게 제거할 수 있습니다.
+status-mount-eject-failed = { $name }을(를) 꺼낼 수 없습니다: { $reason }

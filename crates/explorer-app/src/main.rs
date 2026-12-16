@@ -9,9 +9,6 @@
     )
 )]
 
-#[cfg(not(windows))]
-compile_error!("explorer-app supports Windows targets only");
-
 use explorer_app::{
     application::ApplicationLifecycle,
     explorer_handoff, explorer_import, explorer_intercept,
@@ -24,12 +21,17 @@ use explorer_common::{
 };
 use explorer_jobs::JobSchedulerConfig;
 use explorer_model::WorkspaceModel;
+#[cfg(not(windows))]
+use explorer_app::shell::ShellPlatform;
+#[cfg(windows)]
 use explorer_shell_win::ShellPlatform;
 use explorer_ui::ExplorerUiState;
 
 mod startup_failure;
+#[cfg_attr(not(windows), path = "platform/linux/startup_privileges.rs")]
 mod startup_privileges;
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 #[expect(
     unsafe_code,
@@ -51,6 +53,7 @@ fn main() {
         }
     }
     let diagnostics_console = diagnostics_console_requested();
+    #[cfg(windows)]
     if diagnostics_console {
         // SAFETY: AllocConsole takes no pointers and creates one console for
         // this process. Failure is non-fatal because persistent logging still
@@ -80,6 +83,7 @@ fn main() {
         ));
     }
     install_panic_hook(diagnostics.clone());
+    #[cfg(windows)]
     explorer_shell_win::install_native_crash_log();
     let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run(build, &diagnostics, diagnostics_console)
@@ -157,9 +161,12 @@ fn run(
         // SuperExplorer window can take the folder, so the verb outlived its
         // owner (closed, crashed, killed, signed out): open the folder in File
         // Explorer instead of starting SuperExplorer.
-        explorer_intercept::open_in_file_explorer_after_stale_verb(raw_target)?;
-        diagnostics.record_event("startup_stale_verb_redirected", &[])?;
-        return Ok(());
+        #[cfg(windows)]
+        {
+            explorer_intercept::open_in_file_explorer_after_stale_verb(raw_target)?;
+            diagnostics.record_event("startup_stale_verb_redirected", &[])?;
+            return Ok(());
+        }
     } else if repeated_launch
         && std::env::var_os(explorer_import::WIN_E_ENV).is_some()
         && explorer_intercept::forward_tab_to_running_instance(
@@ -208,7 +215,10 @@ fn run(
     let model = WorkspaceModel::new();
     let ui = ExplorerUiState::default();
     let jobs = JobSchedulerConfig::default();
+    #[cfg(windows)]
     let shell = ShellPlatform::windows();
+    #[cfg(not(windows))]
+    let shell = ShellPlatform::linux();
     tracing::info!(
         version = build.package_version,
         revision = build.git_revision,
@@ -275,6 +285,12 @@ fn parse_cli_arguments() -> anyhow::Result<(Vec<std::path::PathBuf>, Option<Stri
             && (arg_lossy[..8].eq_ignore_ascii_case("/select,")
                 || arg_lossy[..8].eq_ignore_ascii_case("-select,"))
         {
+            open_in_tab = Some(arg_lossy.into_owned());
+            continue;
+        }
+        // Linux file managers take the folder (or `file://` URI from a `.desktop` `%U`) directly.
+        #[cfg(not(windows))]
+        if !arg_lossy.starts_with('-') {
             open_in_tab = Some(arg_lossy.into_owned());
             continue;
         }

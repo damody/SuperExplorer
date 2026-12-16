@@ -381,3 +381,11 @@ desktop-repair-timeout-message = SuperExplorer не ответил в течен
 
 menu-open-file-location = Open file location
 file-row-deleting = Удаление
+
+# Linux GPUI context menu (L2)
+menu-open-with = Open with
+menu-open-with-set-default = Always use the selected app
+menu-open-in-terminal = Open in Terminal
+menu-close-lock-owners = Close all locking processes
+menu-extract-here = Extract here
+menu-open-with-none = No applications found

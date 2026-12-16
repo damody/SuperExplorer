@@ -36,7 +36,7 @@ impl DiagnosticsConfig {
     /// Builds the production configuration, with an opt-in test log location.
     pub fn from_environment(app_version: impl Into<String>) -> Self {
         let configured_log_directory = std::env::var_os("EXPLORER_LOG_DIR").map(PathBuf::from);
-        let local_log_directory = std::env::var_os("LOCALAPPDATA").map_or_else(
+        let local_log_directory = crate::paths::local_app_data().map_or_else(
             || std::env::temp_dir().join("RustGpuiExplorer").join("logs"),
             |root| PathBuf::from(root).join("RustGpuiExplorer").join("logs"),
         );
@@ -456,7 +456,7 @@ fn fallback_error_log_candidates() -> Vec<PathBuf> {
     if let Some(directory) = std::env::var_os("EXPLORER_LOG_DIR") {
         return vec![PathBuf::from(directory).join("error.log")];
     }
-    let local_log_directory = std::env::var_os("LOCALAPPDATA").map_or_else(
+    let local_log_directory = crate::paths::local_app_data().map_or_else(
         || std::env::temp_dir().join("RustGpuiExplorer").join("logs"),
         |root| PathBuf::from(root).join("RustGpuiExplorer").join("logs"),
     );

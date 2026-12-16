@@ -315,3 +315,5 @@ status-paste-unsupported = No se puede pegar: el portapapeles no contiene archiv
 status-paste-orphaned = No se puede pegar: la aplicación desde la que se copiaron los archivos se ha cerrado, por lo que el portapapeles ya no los contiene. Vuelve a copiarlos.
 status-paste-modal = No se puede pegar: cierra primero el cuadro de diálogo activo.
 status-paste-focus = No se pueden pegar archivos aquí: enfoca primero a la lista de archivos de destino.
+status-mount-ejected = { $name } se expulsó y se puede quitar de forma segura.
+status-mount-eject-failed = No se pudo expulsar { $name }: { $reason }

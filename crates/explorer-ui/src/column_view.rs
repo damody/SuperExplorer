@@ -2845,6 +2845,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_drop_names_the_folder_under_the_pointer() {
         let paths = gpui::ExternalPaths::with_metadata(
             [std::path::PathBuf::from(r"C:\alpha\notes.txt")]
@@ -3721,6 +3722,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn column_view_long_names_truncate_and_divider_drag_survives_rerenders(
         cx: &mut gpui::TestAppContext,
     ) {

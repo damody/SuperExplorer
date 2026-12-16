@@ -285,6 +285,7 @@ pub(crate) mod tests_support {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
     fn relative_paths_and_children_keep_captured_cwd() {
         let parent = task_for_runtime_test(HandlerId::new(), r"D:\A");
         assert_eq!(
