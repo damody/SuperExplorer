@@ -24,6 +24,27 @@ pub enum DividerTerminal {
 
 use crate::layout::{LayoutTokens, LogicalPx};
 
+/// Whether this press completes a double-click.
+///
+/// GPUI keeps counting (3, 4, 5, ...) while presses stay within the system double-click time and
+/// distance, so two quick double-clicks on one spot arrive as 1, 2, 3, 4. Windows reports a
+/// double-click on every second press; matching only `2` would drop every later one until the
+/// pointer moved or rested, which made walking down nested folders appear to hang.
+#[must_use]
+pub const fn is_double_click(click_count: usize) -> bool {
+    click_count >= 2 && click_count.is_multiple_of(2)
+}
+
+/// Whether a press on a file row opens it.
+///
+/// The listing can change under a still pointer between the presses of a longer run. Folders open
+/// on any double-click, but a file must already be selected by the run's previous press, so a new
+/// listing can never launch a file the user has not pressed.
+#[must_use]
+pub const fn row_press_opens(click_count: usize, is_container: bool, selected: bool) -> bool {
+    is_double_click(click_count) && (click_count == 2 || is_container || selected)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScrollbarKind {
     Navigation,
@@ -270,5 +291,24 @@ mod tests {
             scrollbar_target_offset(200.0, 300.0, 20.0, 100.0, 10.0),
             Some(225.0)
         );
+    }
+
+    #[test]
+    fn every_second_press_of_a_run_is_a_double_click() {
+        let opened: Vec<_> = (0..=8)
+            .filter(|count| super::is_double_click(*count))
+            .collect();
+        assert_eq!(opened, [2, 4, 6, 8]);
+    }
+
+    #[test]
+    fn rapid_runs_open_folders_but_only_files_already_pressed() {
+        for count in [2, 4, 6] {
+            assert!(super::row_press_opens(count, true, false));
+            assert!(super::row_press_opens(count, false, true));
+        }
+        assert!(super::row_press_opens(2, false, false));
+        assert!(!super::row_press_opens(4, false, false));
+        assert!(!super::row_press_opens(3, true, true));
     }
 }

@@ -1303,7 +1303,7 @@ fn column_row(
             element
                 .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                     cx.stop_propagation();
-                    if event.click_count >= 2 && !is_container {
+                    if crate::interaction::is_double_click(event.click_count) && !is_container {
                         callback(&open_action, window, cx);
                         return;
                     }

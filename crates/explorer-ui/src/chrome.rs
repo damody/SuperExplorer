@@ -81,6 +81,7 @@ use crate::{
         ExplorerIcon, chrome_icon, navigation_history_icon, navigation_icon,
         unavailable_navigation_icon,
     },
+    interaction::{is_double_click, row_press_opens},
     navigation_pane::{
         NavigationItem, NavigationItemAvailability, NavigationItemKind,
         is_generic_breadcrumb_folder_icon_key, is_selected, shell_icon_key,
@@ -2459,7 +2460,7 @@ pub(crate) fn bookmark_manager(
                 })
                 .when_some(edit_cb, move |element, cb| {
                     element.on_click(move |event, window, cx| {
-                        if event.click_count() == 2 {
+                        if is_double_click(event.click_count()) {
                             cb(&edit, window, cx);
                         }
                     })
@@ -2738,7 +2739,7 @@ pub(crate) fn bookmark_manager(
                     })
                     .when_some(edit_cb, move |element, cb| {
                         element.on_click(move |event, window, cx| {
-                            if event.click_count() == 2 {
+                            if is_double_click(event.click_count()) {
                                 cb(&edit, window, cx);
                             }
                         })
@@ -3725,7 +3726,7 @@ fn bookmark_manager_history_visit_rows(
                 })
                 .when_some(open_cb, move |row, cb| {
                     row.on_click(move |event, window, cx| {
-                        if event.click_count() == 2 {
+                        if is_double_click(event.click_count()) {
                             cb(
                                 &ExplorerAction::ActivateNavigationItem {
                                     location: location.clone(),
@@ -3877,7 +3878,7 @@ fn bookmark_manager_run_log_rows(
                 })
                 .when_some(open_cb, move |row, cb| {
                     row.on_click(move |event, window, cx| {
-                        if event.click_count() == 2 {
+                        if is_double_click(event.click_count()) {
                             cb(&ExplorerAction::LaunchRunRecord { index }, window, cx);
                         }
                     })
@@ -8237,7 +8238,7 @@ fn side_pane_divider(
         })
         .when_some(reset, |element, callback| {
             element.on_click(move |event, window, cx| {
-                if event.click_count() == 2 {
+                if is_double_click(event.click_count()) {
                     callback(&ExplorerAction::ResetSidePaneWidth, window, cx);
                 }
             })
@@ -12432,7 +12433,7 @@ impl RenderOnce for NavigationDivider {
             })
             .when_some(reset_callback, |element, callback| {
                 element.on_click(move |event, window, cx| {
-                    if event.click_count() == 2 {
+                    if is_double_click(event.click_count()) {
                         callback(&ExplorerAction::ResetNavigationPaneWidth, window, cx);
                     }
                 })
@@ -13753,7 +13754,7 @@ fn size_map_surface(
                     let focus_bridge = bridge;
                     node.on_mouse_down(MouseButton::Left, move |event, window, cx| {
                         cx.stop_propagation();
-                        if event.click_count == 2 {
+                        if is_double_click(event.click_count) {
                             let request = explorer_extension_ui_api::NavigationRequestV1 {
                                 snapshot: mouse_bridge.snapshot(),
                                 operation: if event.modifiers.control {
@@ -13816,7 +13817,7 @@ fn size_map_surface(
                     let mouse_bridge = bridge;
                     node.on_mouse_down(MouseButton::Left, move |event, window, cx| {
                         cx.stop_propagation();
-                        if event.click_count == 2 {
+                        if is_double_click(event.click_count) {
                             open_callback(
                                 &ExplorerAction::OpenExtensionViewItem {
                                     item_id: target.item_id.clone(),
@@ -14411,6 +14412,7 @@ impl RenderOnce for FileViewHost {
                 let already_in_multi_selection =
                     selection.contains(&entry.id) && selection.len() > 1;
                 let context_item_id = entry.id.clone();
+                let is_container = entry.is_container;
                 let kind = if entry.is_container { "Folder" } else { "File" };
                 let content_mode =
                     view_settings.mode == explorer_model::ViewMode::Content && !drive_view;
@@ -14886,7 +14888,7 @@ impl RenderOnce for FileViewHost {
                                     );
                                     return;
                                 }
-                                if event.click_count == 2 {
+                                if row_press_opens(event.click_count, is_container, selected) {
                                     callback(
                                         &ExplorerAction::OpenItem {
                                             row_index: visible_index,
@@ -17768,7 +17770,7 @@ fn details_header_column(
                 .when_some(begin_callback, move |element, callback| {
                     element.on_mouse_down(MouseButton::Left, move |event, window, cx| {
                         cx.stop_propagation();
-                        if event.click_count == 2 {
+                        if is_double_click(event.click_count) {
                             callback(
                                 &ExplorerAction::AutoSizeDetailsColumn {
                                     column: begin_column.clone(),
@@ -19791,7 +19793,7 @@ impl RenderOnce for WindowChrome {
                             .min_w(px(crate::layout::tabs::CAPTION_DRAG_RESERVE.value()))
                             .overflow_hidden()
                             .on_mouse_down(MouseButton::Left, |event, window, _| {
-                                if event.click_count == 2 {
+                                if is_double_click(event.click_count) {
                                     window.zoom_window();
                                 } else {
                                     window.start_window_move();
