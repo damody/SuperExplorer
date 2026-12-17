@@ -1633,3 +1633,52 @@ fn brokered_right_click_shows_quick_commands_within_100ms_then_merges_shell_menu
         "right-click menu became visible after {visible_after:?}; budget is 100 ms"
     );
 }
+
+/// Broker-level latency of right-clicks in quick succession on the context-menu lane.
+///
+/// Query-only payloads, so nothing is shown or invoked. The lane gets the idle time it has
+/// while the user browses, then serves several right-clicks 300 ms apart; each line reports the
+/// broker round trip and the command count, which exposes cold (slow or incomplete) workers.
+#[cfg(windows)]
+#[test]
+#[ignore = "latency measurement probe: wall-clock samples are load-sensitive"]
+fn successive_right_clicks_on_the_context_menu_lane_latency_probe() {
+    let _process_boundary = isolate_real_process_boundary();
+    let fixture = tempfile::tempdir().expect("fixture");
+    let folder = fixture.path().join("successive-probe");
+    std::fs::create_dir(&folder).expect("fixture folder");
+    let file = fixture.path().join("successive-probe.txt");
+    std::fs::write(&file, b"probe").expect("fixture file");
+    let lane = client(Duration::from_secs(30)).independent_context_menu_lane();
+    lane.verify().expect("context menu broker");
+    std::thread::sleep(Duration::from_secs(5));
+    for (index, target) in [&folder, &folder, &file, &folder, &file]
+        .into_iter()
+        .enumerate()
+    {
+        if index > 0 {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let started = std::time::Instant::now();
+        let response = lane
+            .invoke(MessageKind::Start, query_only_context_menu_payload(target))
+            .expect("query");
+        let elapsed = started.elapsed();
+        let text = String::from_utf8_lossy(&response.payload);
+        let count = text
+            .strip_prefix("context-menu-snapshot:")
+            .and_then(|rest| rest.split(':').next())
+            .unwrap_or("?")
+            .to_owned();
+        let labels = text
+            .rsplit(':')
+            .next()
+            .map_or(0, |list| list.split(',').count());
+        eprintln!(
+            "click={index} kind={} ms={} commands={count} labels={labels}",
+            if target == &folder { "folder" } else { "file" },
+            elapsed.as_millis()
+        );
+    }
+    lane.shutdown();
+}

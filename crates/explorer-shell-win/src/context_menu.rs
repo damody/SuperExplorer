@@ -712,6 +712,11 @@ fn show_with_presenter(
     }
     let mut state = ContextMenuSession::default();
     let _ = state.transition(ContextMenuSessionState::Resolving);
+    if request.requested_verb.is_none() {
+        // A shown menu must be complete. A canonical verb (properties, delete, ...) belongs to
+        // the built-in handlers, which the first query already has, so it skips the cost.
+        ensure_handler_catalog_loaded(&request.target);
+    }
     let mut owner_state = MenuOwnerState { menu3: None };
     let app_owner = validated_owner_window(request.owner_window);
     let owner = OwnerWindow::create_owned(&raw mut owner_state, app_owner)?;
@@ -1310,11 +1315,44 @@ impl ProgressiveProducer {
         });
         // After delivery, so the popup can start merging while the snapshot is written.
         self.remember_appearance(request.popup);
+        // Fill lazy submenus now, one per loop turn, while the user is still reading the menu:
+        // the first WM_INITMENUPOPUP of Open with / Send to / New costs 2-95 ms (330 ms cold)
+        // and a repeat costs microseconds, so opening one later no longer blocks the popup.
+        // Explorer sends the same message whenever a submenu opens, so handlers expect repeats.
+        let mut unfilled = top_level_submenus(request.popup);
+        let prefill_started = Instant::now();
+        let prefill_count = unfilled.len();
         loop {
             let selection = self.selections.try_recv();
             if selection.is_ok() {
                 // Submenus the user opened are populated now; remember them as well.
                 self.remember_appearance(request.popup);
+            }
+            if matches!(selection, Err(std::sync::mpsc::TryRecvError::Empty))
+                && !unfilled.is_empty()
+            {
+                let (position, submenu) = unfilled.remove(0);
+                // SAFETY: the owner window lives on this thread and forwards the message to the
+                // menu's IContextMenu3; the submenu belongs to the live queried menu.
+                unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                        request.owner,
+                        WM_INITMENUPOPUP,
+                        Some(WPARAM(submenu.0 as usize)),
+                        Some(LPARAM(isize::try_from(position).unwrap_or_default())),
+                    );
+                }
+                if unfilled.is_empty() {
+                    tracing::info!(
+                        submenus = prefill_count,
+                        elapsed_ms = prefill_started.elapsed().as_millis(),
+                        "context menu submenus filled in the background"
+                    );
+                    self.remember_appearance(request.popup);
+                }
+                // Serve the popup's own sends (a submenu it opens) between two submenus.
+                pump_messages(Duration::ZERO);
+                continue;
             }
             match selection {
                 Ok(ProgressiveSelection::Full {
@@ -1343,6 +1381,19 @@ impl Drop for ProgressiveProducer {
             self.notify(crate::immersive_popup::ProgressiveUpdate::Unavailable);
         }
     }
+}
+
+/// Positions and handles of a menu's direct submenus.
+fn top_level_submenus(menu: HMENU) -> Vec<(u32, HMENU)> {
+    // SAFETY: reads a live menu owned by the caller; an invalid handle yields -1.
+    let count = unsafe { GetMenuItemCount(Some(menu)) };
+    (0..count.max(0))
+        .filter_map(|position| {
+            // SAFETY: position is within the item count read above.
+            let submenu = unsafe { GetSubMenu(menu, position) };
+            (!submenu.is_invalid()).then(|| (u32::try_from(position).unwrap_or(0), submenu))
+        })
+        .collect()
 }
 
 fn pump_messages(timeout: Duration) {
@@ -1470,10 +1521,14 @@ fn show_progressive(
     let cache = crate::context_menu_cache::cache_context(request);
     let mut preview_paths = Vec::new();
     let mut quick = OwnedMenu::create()?;
+    let mut preview_source = None;
     let previewed = cache.as_ref().is_some_and(|cache| {
-        let Some(entries) = crate::context_menu_cache::load(&cache.key) else {
+        // This request's own remembered rows, or else the nearest remembered shape: a tiny
+        // quick menu that later grows to full size (and jumps up to fit) is the worst flicker.
+        let Some((entries, source)) = crate::context_menu_cache::load_preview(cache) else {
             return false;
         };
+        preview_source = Some(source);
         let quick_labels = quick_commands
             .iter()
             .enumerate()
@@ -1556,8 +1611,13 @@ fn show_progressive(
     let replay_hook = MenuRightClickReplayHook::install(app_owner, owner.hwnd());
     tracing::info!(
         quick_commands = quick_commands.len(),
+        remembered = previewed,
+        nearest_rank = match preview_source {
+            Some(crate::context_menu_cache::PreviewSource::Nearest(rank)) => rank,
+            _ => 0,
+        },
         prepare_ms = started.elapsed().as_millis(),
-        "progressive context menu shows quick commands"
+        "progressive context menu shows its first rows"
     );
     let presented = crate::immersive_popup::present_progressive(
         quick.get(),
@@ -2429,6 +2489,7 @@ fn query_command_count_with_profile(
     target: &ShellContextMenuTarget,
     profile: ContextMenuInvocationProfile,
 ) -> Result<i32, ExplorerError> {
+    ensure_handler_catalog_loaded(target);
     let mut owner_state = MenuOwnerState { menu3: None };
     let owner = OwnerWindow::create(&raw mut owner_state)?;
     let menu = resolve_menu(target, owner.hwnd())?;
@@ -2472,8 +2533,13 @@ pub fn execute_in_worker(
 /// A cold `QueryContextMenu` for a file costs well over a second because every registered
 /// handler (`*`, `AllFilesystemObjects`, `Directory`, `Directory\Background`, ...) is loaded
 /// and initialized. Querying one file, one folder and one folder background covers those
-/// registrations. Returns the elapsed time; failures are ignored because warm-up is advisory.
-pub fn prewarm_context_menu_handlers(sample_file: &Path) -> Duration {
+/// registrations. `keep_going` is checked before each target: a worker stops warming as soon as
+/// its real request arrives, so the remaining targets do not compete with that query. Returns
+/// the elapsed time; failures are ignored because warm-up is advisory.
+pub fn prewarm_context_menu_handlers(
+    sample_file: &Path,
+    keep_going: &dyn Fn() -> bool,
+) -> Duration {
     let started = Instant::now();
     let Some(folder) = sample_file.parent() else {
         return started.elapsed();
@@ -2502,15 +2568,69 @@ pub fn prewarm_context_menu_handlers(sample_file: &Path) -> Duration {
     targets.push(ShellContextMenuTarget::Background {
         parent: explorer_model::LocationDescriptor::file_system(folder),
     });
+    // The throwaway catalog query first, on its own: a request arriving meanwhile then stops
+    // the prewarm before any further (seconds-long, cold) query starts.
+    // SAFETY: called on the dedicated prewarm thread, balanced by the guard below.
+    if unsafe { OleInitialize(None) }.is_ok() {
+        let _apartment = OleApartment;
+        if let Some(first) = targets.first() {
+            ensure_handler_catalog_loaded(first);
+        }
+    }
+    let mut warmed = 0_usize;
     for target in &targets {
+        if !keep_going() {
+            break;
+        }
         let _ = query_in_worker(target);
+        warmed += 1;
     }
     tracing::info!(
-        targets = targets.len(),
+        targets = warmed,
+        of = targets.len(),
         elapsed_ms = started.elapsed().as_millis(),
         "context menu handlers prewarmed"
     );
     started.elapsed()
+}
+
+/// Completed once per process by [`ensure_handler_catalog_loaded`].
+static HANDLER_CATALOG_LOADED: std::sync::Once = std::sync::Once::new();
+
+/// Makes sure this process has completed one `QueryContextMenu` before the caller's own.
+///
+/// The first `QueryContextMenu` in a process returns an incomplete menu: a group of handlers
+/// (measured on a folder: open in Terminal, open with Code, `WinRAR`, `TreeSize`, Zed, `ChatGPT`) is
+/// missing from it and present in every later query. Waiting does not help (a 3 s sleep before
+/// the first query changed nothing); one completed query does, whatever its target. An
+/// incomplete menu is shown to the user and remembered by the appearance cache, so the next
+/// right-click changes shape. A throwaway query of the target's folder background costs about
+/// 270 ms in a cold process and nothing afterwards. Concurrent callers wait for the first one.
+fn ensure_handler_catalog_loaded(target: &ShellContextMenuTarget) {
+    HANDLER_CATALOG_LOADED.call_once_force(|_| {
+        let started = Instant::now();
+        let parent = match target {
+            ShellContextMenuTarget::Background { parent }
+            | ShellContextMenuTarget::Items { parent, .. } => parent.clone(),
+        };
+        let loaded = (|| {
+            let mut owner_state = MenuOwnerState { menu3: None };
+            let owner = OwnerWindow::create(&raw mut owner_state)?;
+            let menu = resolve_menu(&ShellContextMenuTarget::Background { parent }, owner.hwnd())?;
+            let popup = OwnedMenu::create()?;
+            query_menu(
+                &menu,
+                popup.get(),
+                false,
+                ContextMenuInvocationProfile::Explorer,
+            )
+        })();
+        tracing::info!(
+            loaded = loaded.is_ok(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "Shell context menu handler catalog loaded by a throwaway query"
+        );
+    });
 }
 
 /// Queries a menu in a disposable worker without presenting or invoking it.
@@ -2547,6 +2667,7 @@ pub fn query_snapshot_in_worker_with_profile(
     unsafe { OleInitialize(None) }
         .map_err(|error| native_menu_error("initialize broker context menu snapshot", &error))?;
     let _apartment = OleApartment;
+    ensure_handler_catalog_loaded(target);
     let mut owner_state = MenuOwnerState { menu3: None };
     let owner = OwnerWindow::create(&raw mut owner_state)?;
     let menu = resolve_menu(target, owner.hwnd())?;

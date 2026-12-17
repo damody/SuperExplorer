@@ -46,11 +46,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut handshaken = false;
     let mut last_request_id = 0_u64;
     let mut prepared_worker: Option<PreparedWorker> = None;
-    // The context-menu lane keeps its spare worker warm: Shell handler DLLs are loaded before
-    // the next right-click arrives instead of on it.
+    // The context-menu lane keeps a pool of warm spares: Shell handler DLLs are loaded before
+    // the next right-click arrives instead of on it. Other lanes keep one unwarmed spare.
     let prewarm_context_menu =
         std::env::var_os(explorer_extension_broker::PREWARM_CONTEXT_MENU_ENV)
             .is_some_and(|value| value == "1");
+    let mut pool: Option<WorkerPool> = None;
     let mut active_preview: Option<ActivePreview> = None;
     let mut preview_quarantine =
         explorer_extension_broker::QuarantineRegistry::new(2, Duration::from_secs(60), 256);
@@ -67,7 +68,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let (response, shutdown) = match request.kind {
                 MessageKind::Hello if !handshaken && request_number == 0 => {
                     handshaken = true;
-                    prepared_worker = prepare_worker(prewarm_context_menu).ok();
+                    if prewarm_context_menu {
+                        pool = Some(WorkerPool::start(CONTEXT_MENU_SPARES));
+                    } else {
+                        prepared_worker = prepare_worker(false).ok();
+                    }
                     (
                         Frame::new(
                             MessageKind::HelloAck,
@@ -112,8 +117,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         terminal(nonce, request.request_id, "preview-quarantined")
                     } else if preview_session_start {
                         drop(active_preview.take());
-                        let worker = take_worker(&mut prepared_worker, prewarm_context_menu, false);
-                        let replacement = replace_worker(&prepared_worker, prewarm_context_menu);
+                        let worker = take_worker(&mut prepared_worker, pool.as_ref(), false);
+                        let replacement = replace_worker(&prepared_worker, pool.is_some());
                         let (response, session) =
                             start_preview_session(&request, nonce, &mut output, worker);
                         active_preview = session;
@@ -124,9 +129,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             payload.operation
                                 == explorer_extension_protocol::OperationClass::ContextMenu
                         });
-                        let worker =
-                            take_worker(&mut prepared_worker, prewarm_context_menu, context_menu);
-                        let replacement = replace_worker(&prepared_worker, prewarm_context_menu);
+                        let worker = take_worker(&mut prepared_worker, pool.as_ref(), context_menu);
+                        let replacement = replace_worker(&prepared_worker, pool.is_some());
                         let response = run_worker(&request, nonce, &mut output, worker);
                         restore_worker(&mut prepared_worker, replacement);
                         if let Some(digest) = preview_digest
@@ -533,29 +537,210 @@ impl Drop for PreparedWorker {
     }
 }
 
-/// Takes the spare worker for this request. A prewarmed spare has loaded third-party Shell
-/// extensions, so any other operation gets a fresh, unwarmed worker instead.
+/// Takes the spare worker for this request.
+///
+/// On the context-menu lane a context menu gets the warmest pooled spare, or a fresh prewarming
+/// worker when the pool is empty. A prewarmed spare has loaded third-party Shell extensions, so
+/// any other operation on that lane gets a fresh, unwarmed worker instead.
 fn take_worker(
     prepared: &mut Option<PreparedWorker>,
-    prewarm_context_menu: bool,
+    pool: Option<&WorkerPool>,
     context_menu: bool,
 ) -> Option<PreparedWorker> {
-    if prewarm_context_menu && !context_menu {
-        return prepare_worker(false).ok();
+    if let Some(pool) = pool {
+        if !context_menu {
+            return prepare_worker(false).ok();
+        }
+        return pool.take().or_else(|| prepare_worker(true).ok());
     }
-    prepared
-        .take()
-        .or_else(|| prepare_worker(prewarm_context_menu).ok())
+    prepared.take().or_else(|| prepare_worker(false).ok())
 }
 
-/// Starts a replacement spare when the current one was consumed.
+/// Starts a replacement spare when the current one was consumed. A pooled lane refills on its
+/// own thread instead.
 fn replace_worker(
     prepared: &Option<PreparedWorker>,
-    prewarm_context_menu: bool,
+    pooled: bool,
 ) -> Option<std::thread::JoinHandle<Result<PreparedWorker, ()>>> {
-    prepared
-        .is_none()
-        .then(|| std::thread::spawn(move || prepare_worker(prewarm_context_menu)))
+    (!pooled && prepared.is_none()).then(|| std::thread::spawn(|| prepare_worker(false)))
+}
+
+/// Prewarmed spares the context-menu lane keeps. One warm spare covers a single right-click;
+/// the second covers the next right-click while the first replacement is still loading
+/// handlers (that takes about 1.4 s). A warm spare costs about 12 MB private memory.
+const CONTEXT_MENU_SPARES: usize = 2;
+
+/// How long a refill waits after a spare was handed out (or the lane started) while another
+/// warm spare is still available.
+///
+/// A spare is handed out exactly when a menu starts. That menu's own Shell query then needs
+/// 75-330 ms warm, and its real rows replace the remembered ones within about 550 ms. A new
+/// spare starting meanwhile loads the same handler DLLs cold (about 1.4 s of CPU and disk), so
+/// it waits until that query is done. With no warm spare left it starts at once, since the
+/// next right-click would otherwise get a cold worker.
+const REFILL_DELAY: Duration = Duration::from_millis(700);
+
+/// How often a full pool checks that its spares are still alive. A spare can die while
+/// loading a third-party handler; a dead one is also dropped whenever a spare is taken.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// When the pool should start its next spare: `None` when it is full, otherwise the time left
+/// to wait.
+fn refill_delay(alive: usize, capacity: usize, since_activity: Duration) -> Option<Duration> {
+    if alive >= capacity {
+        return None;
+    }
+    if alive == 0 {
+        return Some(Duration::ZERO);
+    }
+    Some(REFILL_DELAY.saturating_sub(since_activity))
+}
+
+/// The spare that has been prewarming longest. Every spare starts warming when it starts, so
+/// the oldest is the warmest.
+fn warmest_spare(started: &[Instant]) -> Option<usize> {
+    started
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, started)| **started)
+        .map(|(index, _)| index)
+}
+
+struct Spare {
+    worker: PreparedWorker,
+    started: Instant,
+}
+
+struct PoolState {
+    spares: Vec<Spare>,
+    /// When a spare was last handed out, or when the pool started.
+    last_activity: Instant,
+    closed: bool,
+}
+
+impl PoolState {
+    /// Drops spares that already exited; their Drop reaps the process.
+    fn prune_dead(&mut self) {
+        self.spares
+            .retain_mut(|spare| matches!(spare.worker.child.try_wait(), Ok(None)));
+    }
+}
+
+type SharedPool = std::sync::Arc<(std::sync::Mutex<PoolState>, std::sync::Condvar)>;
+
+/// Prewarmed context-menu spares, refilled by one background thread so a refill never blocks
+/// the request loop.
+///
+/// Every spare is in its own kill-on-close Job Object owned by this broker: dropping the pool
+/// (shutdown, stdin EOF when the app exits or crashes) kills and reaps them, and if the broker
+/// itself dies (crash, installer quiesce) the kernel closes those Job handles and kills them.
+struct WorkerPool {
+    shared: SharedPool,
+    refill: Option<std::thread::JoinHandle<()>>,
+}
+
+fn lock_pool(shared: &SharedPool) -> std::sync::MutexGuard<'_, PoolState> {
+    shared
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl WorkerPool {
+    fn start(capacity: usize) -> Self {
+        let shared: SharedPool = std::sync::Arc::new((
+            std::sync::Mutex::new(PoolState {
+                spares: Vec::with_capacity(capacity),
+                last_activity: Instant::now(),
+                closed: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let refill_shared = std::sync::Arc::clone(&shared);
+        let refill = std::thread::Builder::new()
+            .name("context-menu-spare-refill".to_owned())
+            .spawn(move || refill_pool(&refill_shared, capacity))
+            .ok();
+        Self { shared, refill }
+    }
+
+    /// Hands out the warmest live spare and wakes the refill thread.
+    fn take(&self) -> Option<PreparedWorker> {
+        let mut state = lock_pool(&self.shared);
+        state.prune_dead();
+        let started = state
+            .spares
+            .iter()
+            .map(|spare| spare.started)
+            .collect::<Vec<_>>();
+        let index = warmest_spare(&started)?;
+        let spare = state.spares.swap_remove(index);
+        state.last_activity = Instant::now();
+        drop(state);
+        self.shared.1.notify_all();
+        Some(spare.worker)
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        lock_pool(&self.shared).closed = true;
+        self.shared.1.notify_all();
+        if let Some(refill) = self.refill.take() {
+            let _ = refill.join();
+        }
+        // Dropping each PreparedWorker kills and reaps its process.
+        lock_pool(&self.shared).spares.clear();
+    }
+}
+
+fn refill_pool(shared: &SharedPool, capacity: usize) {
+    let mut state = lock_pool(shared);
+    loop {
+        if state.closed {
+            return;
+        }
+        state.prune_dead();
+        let wait = refill_delay(state.spares.len(), capacity, state.last_activity.elapsed());
+        match wait {
+            None => {
+                state = shared
+                    .1
+                    .wait_timeout(state, PRUNE_INTERVAL)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+            Some(wait) if !wait.is_zero() => {
+                state = shared
+                    .1
+                    .wait_timeout(state, wait)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+            Some(_) => {
+                drop(state);
+                let worker = prepare_worker(true);
+                state = lock_pool(shared);
+                match worker {
+                    // A worker started after shutdown began is dropped (killed) right here.
+                    Ok(worker) if !state.closed => state.spares.push(Spare {
+                        worker,
+                        started: Instant::now(),
+                    }),
+                    Ok(_) => return,
+                    // Spawning failed (executable missing, Job limits): retry later rather
+                    // than spinning; requests still fall back to a fresh worker.
+                    Err(()) => {
+                        state = shared
+                            .1
+                            .wait_timeout(state, PRUNE_INTERVAL)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .0;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn restore_worker(
@@ -717,6 +902,43 @@ fn nonce_from_environment() -> Result<SessionNonce, Box<dyn std::error::Error>> 
         *slot = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)?;
     }
     Ok(SessionNonce(bytes))
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::{REFILL_DELAY, refill_delay, warmest_spare};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_full_pool_does_not_refill() {
+        assert_eq!(refill_delay(2, 2, Duration::ZERO), None);
+        assert_eq!(refill_delay(3, 2, Duration::from_secs(60)), None);
+    }
+
+    #[test]
+    fn an_empty_pool_refills_at_once_even_right_after_a_take() {
+        assert_eq!(refill_delay(0, 2, Duration::ZERO), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_pool_with_a_warm_spare_waits_for_the_handed_out_menu_query() {
+        assert_eq!(refill_delay(1, 2, Duration::ZERO), Some(REFILL_DELAY));
+        assert_eq!(
+            refill_delay(1, 2, Duration::from_millis(200)),
+            REFILL_DELAY.checked_sub(Duration::from_millis(200))
+        );
+        assert_eq!(refill_delay(1, 2, REFILL_DELAY * 3), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn the_oldest_spare_is_handed_out_first() {
+        let now = Instant::now();
+        let older = now.checked_sub(Duration::from_secs(3)).unwrap_or(now);
+        assert_eq!(warmest_spare(&[]), None);
+        assert_eq!(warmest_spare(&[now]), Some(0));
+        assert_eq!(warmest_spare(&[now, older]), Some(1));
+        assert_eq!(warmest_spare(&[older, now]), Some(0));
+    }
 }
 
 #[cfg(all(test, windows))]

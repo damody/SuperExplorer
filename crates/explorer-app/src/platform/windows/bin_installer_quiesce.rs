@@ -310,7 +310,23 @@ fn wait_until_absent(target: &Path, timeout: Duration) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
+
+    /// Starts a copied `cmd.exe` that stays alive without starting any process of its own.
+    ///
+    /// `cmd /k` waits for commands on its stdin, which the returned `Child` keeps open. It exits
+    /// when it is terminated, or on EOF once the test drops the `Child` (a panic included).
+    /// `cmd /c ping -t` used to be the idle helper, but terminating the copied `cmd.exe` left
+    /// its `ping.exe` child running forever and holding the fixture directory open.
+    fn start_idle(exe: &Path) -> Child {
+        Command::new(exe)
+            .args(["/d", "/q", "/k"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start idle helper")
+    }
 
     #[test]
     fn quiesce_only_matches_install_directory_image() {
@@ -337,20 +353,8 @@ mod tests {
         .expect("empty quiesce");
         assert!(message.contains("initial=0"));
 
-        let mut target = Command::new(&target_exe)
-            .args(["/d", "/c", "ping.exe -t 127.0.0.1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start target");
-        let mut outside = Command::new(&outside_exe)
-            .args(["/d", "/c", "ping.exe -t 127.0.0.1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start outside");
+        let mut target = start_idle(&target_exe);
+        let mut outside = start_idle(&outside_exe);
         thread::sleep(Duration::from_millis(400));
         run(vec![
             "--install-directory".into(),
@@ -382,24 +386,15 @@ mod tests {
         fs::create_dir_all(&outside_root).expect("outside root");
         let cmd =
             PathBuf::from(env::var("SystemRoot").expect("SystemRoot")).join("System32/cmd.exe");
-        let start = |exe: &Path| {
-            Command::new(exe)
-                .args(["/d", "/c", "ping.exe -t 127.0.0.1"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("start helper")
-        };
         let mut inside = Vec::new();
         for name in HELPER_FILE_NAMES {
             let exe = target_root.join(name);
             fs::copy(&cmd, &exe).expect("copy helper");
-            inside.push(start(&exe));
+            inside.push(start_idle(&exe));
         }
         let outside_exe = outside_root.join(HELPER_FILE_NAMES[0]);
         fs::copy(&cmd, &outside_exe).expect("copy outside helper");
-        let mut outside = start(&outside_exe);
+        let mut outside = start_idle(&outside_exe);
         thread::sleep(Duration::from_millis(400));
         let message = run(vec![
             "--install-directory".into(),

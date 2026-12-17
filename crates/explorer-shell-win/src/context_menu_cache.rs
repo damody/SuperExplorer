@@ -72,6 +72,263 @@ pub(crate) struct MenuNames {
 pub(crate) struct MenuCacheContext {
     pub(crate) key: String,
     pub(crate) names: MenuNames,
+    pub(crate) app_rows: AppRows,
+}
+
+/// The application-owned rows the context menu appends after the Shell's own, in that order.
+/// They depend on request state, so a remembered menu of another request may need them changed.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "one independent flag per application-owned row"
+)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct AppRows {
+    pub(crate) paste: bool,
+    pub(crate) open_file_location: bool,
+    pub(crate) bookmark: bool,
+    pub(crate) close_lock_owners: bool,
+}
+
+impl AppRows {
+    fn from_request(request: &ContextMenuRequest) -> Self {
+        let item_menu = matches!(request.target, ShellContextMenuTarget::Items { .. });
+        Self {
+            paste: request.paste_available,
+            open_file_location: item_menu && request.open_file_location,
+            bookmark: item_menu,
+            close_lock_owners: item_menu && request.close_lock_owners,
+        }
+    }
+
+    fn labels(self) -> impl Iterator<Item = &'static str> {
+        [
+            (self.paste, APP_ROW_LABELS[0]),
+            (self.open_file_location, APP_ROW_LABELS[1]),
+            (self.bookmark, APP_ROW_LABELS[2]),
+            (self.close_lock_owners, APP_ROW_LABELS[3]),
+        ]
+        .into_iter()
+        .filter_map(|(shown, label)| shown.then_some(label))
+    }
+}
+
+/// Exact labels of the application-owned rows, as `show_with_presenter` appends them. The
+/// Shell's own Paste carries a mnemonic ("貼上(&P)"), so it never equals the app's "貼上".
+const APP_ROW_LABELS: [&str; 4] = ["貼上", "開啟檔案路徑", "加入書籤", "關閉所有鎖定的程序"];
+
+fn is_app_row(entry: &CachedEntry) -> bool {
+    matches!(entry, CachedEntry::Item { label, submenu: None, .. }
+        if APP_ROW_LABELS.contains(&label.as_str()))
+}
+
+/// Replaces the trailing application-owned block of a remembered menu with the rows `rows`
+/// asks for. The block is the run after the last top-level separator when every row in it is
+/// application-owned; a menu without one (a background without Paste) gets one appended.
+pub(crate) fn adjust_app_rows(mut entries: Vec<CachedEntry>, rows: AppRows) -> Vec<CachedEntry> {
+    if let Some(separator) = entries
+        .iter()
+        .rposition(|entry| matches!(entry, CachedEntry::Separator))
+        && separator + 1 < entries.len()
+        && entries[separator + 1..].iter().all(is_app_row)
+    {
+        entries.truncate(separator);
+    }
+    let mut labels = rows.labels().peekable();
+    if labels.peek().is_some() {
+        entries.push(CachedEntry::Separator);
+        entries.extend(labels.map(|label| CachedEntry::Item {
+            label: label.to_owned(),
+            disabled: false,
+            checked: false,
+            submenu: None,
+        }));
+    }
+    entries
+}
+
+/// The parts of a cache key that decide which remembered menus are close to it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct KeyParts<'a> {
+    profile: char,
+    flags: [char; 3],
+    target: &'a str,
+}
+
+fn parse_key(key: &str) -> Option<KeyParts<'_>> {
+    let (head, target) = key.split_once(':')?;
+    let mut characters = head.chars();
+    let profile = characters.next()?;
+    let flags = [characters.next()?, characters.next()?, characters.next()?];
+    (characters.next().is_none() && !target.is_empty()).then_some(KeyParts {
+        profile,
+        flags,
+        target,
+    })
+}
+
+/// `("1" | "n", kinds)` when the target is files only: each kind an extension or `noext`.
+fn file_target(target: &str) -> Option<(&str, &str)> {
+    let (count, kinds) = target.split_once(':')?;
+    kinds
+        .split(',')
+        .all(|kind| kind.starts_with('.') || kind == "noext")
+        .then_some((count, kinds))
+}
+
+/// How far `candidate`'s remembered menu is from what `wanted` will show; lower is nearer.
+///
+/// * Same target and profile, other request flags: the Shell rows are identical, only the
+///   application-owned rows differ, and [`adjust_app_rows`] fixes those: 1-3.
+/// * Same target, other profile (Shift adds extended verbs): 11-13.
+/// * Files of another extension, same single/multiple selection: a last resort, since the
+///   Shell rows of another file type differ a little: 101-113.
+///
+/// `None` for anything else (a folder for a file, a background for a folder, ...): their menus
+/// differ so much that today's quick commands are the better preview.
+fn fallback_rank(wanted: KeyParts<'_>, candidate: KeyParts<'_>) -> Option<u32> {
+    let flag_difference = wanted
+        .flags
+        .iter()
+        .zip(candidate.flags)
+        .map(|(wanted, candidate)| u32::from(*wanted != candidate))
+        .sum::<u32>();
+    let profile_difference = if wanted.profile == candidate.profile {
+        0
+    } else {
+        10
+    };
+    let distance = flag_difference + profile_difference;
+    if wanted.target == candidate.target {
+        return (distance > 0).then_some(distance);
+    }
+    let (wanted_count, _) = file_target(wanted.target)?;
+    let (candidate_count, _) = file_target(candidate.target)?;
+    (wanted_count == candidate_count).then_some(100 + distance)
+}
+
+/// Picks the nearest remembered key for `wanted` among `candidates` (key, last written).
+/// Ties go to the most recently written menu.
+pub(crate) fn choose_fallback<'a>(
+    wanted: &str,
+    candidates: &'a [(String, std::time::SystemTime)],
+) -> Option<(&'a str, u32)> {
+    let wanted = parse_key(wanted)?;
+    candidates
+        .iter()
+        .filter_map(|(key, written)| {
+            let rank = fallback_rank(wanted, parse_key(key)?)?;
+            Some((key.as_str(), rank, *written))
+        })
+        .min_by(|left, right| left.1.cmp(&right.1).then(right.2.cmp(&left.2)))
+        .map(|(key, rank, _)| (key, rank))
+}
+
+/// Same-target keys that differ only in profile or request flags.
+fn sibling_keys(wanted: KeyParts<'_>) -> Vec<String> {
+    let mut keys = Vec::with_capacity(16);
+    for profile in ['n', 'x'] {
+        for bits in 0_u8..8 {
+            let flag = |bit: u8, name: char| if bits & bit != 0 { name } else { '-' };
+            keys.push(format!(
+                "{profile}{}{}{}:{}",
+                flag(1, 'p'),
+                flag(2, 'o'),
+                flag(4, 'l'),
+                wanted.target
+            ));
+        }
+    }
+    keys
+}
+
+/// Upper bound on cache files read while looking for another extension's menu.
+const MAXIMUM_SCANNED_FILES: usize = 256;
+
+/// Keys and write times of remembered menus that could stand in for `key`. Same-target
+/// siblings are found by name (at most 16 metadata reads); the directory is scanned for other
+/// extensions only for a file target that has no sibling.
+fn fallback_candidates(directory: &Path, key: &str) -> Vec<(String, std::time::SystemTime)> {
+    let Some(wanted) = parse_key(key) else {
+        return Vec::new();
+    };
+    let written = |path: &Path| {
+        std::fs::metadata(path)
+            .ok()
+            .filter(|metadata| metadata.len() <= MAXIMUM_FILE_BYTES)
+            .and_then(|metadata| metadata.modified().ok())
+    };
+    let mut candidates = sibling_keys(wanted)
+        .into_iter()
+        .filter(|candidate| candidate != key)
+        .filter_map(|candidate| {
+            let time = written(&cache_file(directory, &candidate))?;
+            Some((candidate, time))
+        })
+        .collect::<Vec<_>>();
+    if !candidates.is_empty() || file_target(wanted.target).is_none() {
+        return candidates;
+    }
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return candidates;
+    };
+    for entry in entries.flatten().take(MAXIMUM_SCANNED_FILES) {
+        let path = entry.path();
+        if path.extension().is_none_or(|extension| extension != "menu") {
+            continue;
+        }
+        let Some(time) = written(&path) else {
+            continue;
+        };
+        let Some(header) = read_header(&path) else {
+            continue;
+        };
+        if header != key {
+            candidates.push((header, time));
+        }
+    }
+    candidates
+}
+
+/// The key a cache file was written for (its first line).
+fn read_header(path: &Path) -> Option<String> {
+    use std::io::{BufRead as _, Read as _};
+    let file = std::fs::File::open(path).ok()?;
+    let mut line = String::new();
+    std::io::BufReader::new(file)
+        .take(1024)
+        .read_line(&mut line)
+        .ok()?;
+    line.trim_end_matches(['\r', '\n'])
+        .strip_prefix("key\t")
+        .map(str::to_owned)
+}
+
+/// Where a preview's rows came from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PreviewSource {
+    /// This exact request shape was remembered.
+    Exact,
+    /// The nearest remembered shape, with its [`fallback_rank`].
+    Nearest(u32),
+}
+
+/// The remembered rows for this right-click: its own, or else the nearest remembered shape
+/// with the application-owned rows changed to this request. Rows only ever preview; a picked
+/// row is still resolved by label path against the real menu.
+pub(crate) fn load_preview(
+    context: &MenuCacheContext,
+) -> Option<(Vec<CachedEntry>, PreviewSource)> {
+    if let Some(entries) = load(&context.key) {
+        return Some((entries, PreviewSource::Exact));
+    }
+    let directory = cache_directory()?;
+    let candidates = fallback_candidates(&directory, &context.key);
+    let (key, rank) = choose_fallback(&context.key, &candidates)?;
+    let entries = load(key)?;
+    Some((
+        adjust_app_rows(entries, context.app_rows),
+        PreviewSource::Nearest(rank),
+    ))
 }
 
 fn useful_name(value: Option<&std::ffi::OsStr>) -> Option<String> {
@@ -274,6 +531,7 @@ pub(crate) fn cache_context(request: &ContextMenuRequest) -> Option<MenuCacheCon
     Some(MenuCacheContext {
         key,
         names: MenuNames::from_request(request),
+        app_rows: AppRows::from_request(request),
     })
 }
 
@@ -800,6 +1058,136 @@ mod tests {
             Some(entries)
         );
         assert_ne!(cache_file(directory, "k"), cache_file(directory, "k2"));
+    }
+
+    fn at(seconds: u64) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn nearest_remembered_menu_prefers_same_target_then_profile_then_another_extension() {
+        let candidates = vec![
+            ("n---:1:.txt".to_owned(), at(9)),
+            ("x---:1:.zip".to_owned(), at(5)),
+            ("np-l:1:.zip".to_owned(), at(1)),
+            ("n-o-:1:dir".to_owned(), at(9)),
+            ("n---:bg".to_owned(), at(9)),
+        ];
+        // Two flags differ but the target is the same: beats the other profile and extension.
+        assert_eq!(
+            choose_fallback("n---:1:.zip", &candidates),
+            Some(("np-l:1:.zip", 2))
+        );
+        assert_eq!(
+            choose_fallback("x-o-:1:.zip", &candidates),
+            Some(("x---:1:.zip", 1))
+        );
+        // Another extension only as the last resort, and never a folder or a background.
+        assert_eq!(
+            choose_fallback("n---:1:.7z", &candidates),
+            Some(("n---:1:.txt", 100))
+        );
+        assert_eq!(
+            choose_fallback("n---:1:dir", &candidates),
+            Some(("n-o-:1:dir", 1))
+        );
+        assert_eq!(choose_fallback("n---:n:.zip", &candidates), None);
+        assert_eq!(
+            choose_fallback("np--:bg", &candidates),
+            Some(("n---:bg", 1))
+        );
+        assert_eq!(choose_fallback("n---:1:drive", &candidates), None);
+        // The exact key is not a fallback of itself; malformed keys match nothing.
+        assert_eq!(choose_fallback("n---:1:.txt", &candidates[..1]), None);
+        assert_eq!(choose_fallback("garbage", &candidates), None);
+    }
+
+    #[test]
+    fn equally_near_remembered_menus_prefer_the_newest() {
+        let candidates = vec![
+            ("n---:1:.txt".to_owned(), at(1)),
+            ("n---:1:.md".to_owned(), at(7)),
+            ("n---:1:noext".to_owned(), at(3)),
+        ];
+        assert_eq!(
+            choose_fallback("n---:1:.rs", &candidates),
+            Some(("n---:1:.md", 100))
+        );
+    }
+
+    #[test]
+    fn application_rows_follow_this_request() {
+        let shell = vec![
+            leaf("開啟(&O)"),
+            leaf("貼上(&P)"),
+            CachedEntry::Separator,
+            leaf("內容(&R)"),
+        ];
+        let with = |labels: &[&str]| {
+            let mut entries = shell.clone();
+            if !labels.is_empty() {
+                entries.push(CachedEntry::Separator);
+                entries.extend(labels.iter().map(|label| leaf(label)));
+            }
+            entries
+        };
+        let item = AppRows {
+            bookmark: true,
+            ..AppRows::default()
+        };
+        let all = AppRows {
+            paste: true,
+            open_file_location: true,
+            bookmark: true,
+            close_lock_owners: true,
+        };
+        // Rows are replaced in the fixed order the real menu appends them.
+        assert_eq!(
+            adjust_app_rows(with(&["加入書籤"]), all),
+            with(&["貼上", "開啟檔案路徑", "加入書籤", "關閉所有鎖定的程序"])
+        );
+        assert_eq!(
+            adjust_app_rows(with(&["貼上", "開啟檔案路徑", "加入書籤"]), item),
+            with(&["加入書籤"])
+        );
+        // A background without Paste has no block; one is added or nothing changes. The
+        // Shell's own "貼上(&P)" and the rows before the last separator are never touched.
+        assert_eq!(adjust_app_rows(shell.clone(), AppRows::default()), shell);
+        let paste = AppRows {
+            paste: true,
+            ..AppRows::default()
+        };
+        assert_eq!(adjust_app_rows(shell.clone(), paste), with(&["貼上"]));
+        assert_eq!(adjust_app_rows(with(&["貼上"]), AppRows::default()), shell);
+    }
+
+    #[test]
+    fn fallback_candidates_find_siblings_by_name_and_scan_only_for_other_extensions() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let directory = fixture.path();
+        let write = |key: &str| {
+            std::fs::write(cache_file(directory, key), encode(key, &[leaf("x")])).expect("write");
+        };
+        write("n---:1:.txt");
+        write("n-o-:1:dir");
+        let keys = |key: &str| {
+            let mut keys = fallback_candidates(directory, key)
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>();
+            keys.sort();
+            keys
+        };
+        assert_eq!(keys("n---:1:.zip"), ["n---:1:.txt", "n-o-:1:dir"]);
+        assert_eq!(keys("np--:1:dir"), ["n-o-:1:dir"]);
+        assert!(keys("n---:bg").is_empty());
+        write("np--:1:.zip");
+        // A sibling exists, so the directory is not scanned.
+        assert_eq!(keys("n---:1:.zip"), ["np--:1:.zip"]);
+        assert_eq!(
+            read_header(&cache_file(directory, "np--:1:.zip")).as_deref(),
+            Some("np--:1:.zip")
+        );
     }
 
     struct Menu(HMENU);

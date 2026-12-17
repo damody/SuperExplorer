@@ -13,12 +13,13 @@ use windows::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
             AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BITMAP, BLACK_BRUSH, BLENDFUNCTION, BeginPaint,
-            CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateFontIndirectW,
-            CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DEFAULT_PITCH,
-            DRAWSTATE_FLAGS, DSS_DISABLED, DSS_NORMAL, DST_BITMAP, DeleteDC, DeleteObject,
-            DrawStateW, DrawTextW, EndPaint, FillRect, GetMonitorInfoW, GetObjectW, GetStockObject,
-            HBRUSH, HDC, HGDIOBJ, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-            MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject, SetBkMode,
+            BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
+            CreateCompatibleDC, CreateFontIndirectW, CreateFontW, CreateSolidBrush,
+            DEFAULT_CHARSET, DEFAULT_GUI_FONT, DEFAULT_PITCH, DRAWSTATE_FLAGS, DSS_DISABLED,
+            DSS_NORMAL, DST_BITMAP, DeleteDC, DeleteObject, DrawStateW, DrawTextW, EndPaint,
+            FillRect, GetMonitorInfoW, GetObjectW, GetStockObject, HBRUSH, HDC, HGDIOBJ, HMONITOR,
+            InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+            OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, ScreenToClient, SelectObject, SetBkMode,
             SetTextColor, TRANSPARENT, UpdateWindow,
         },
         System::{
@@ -36,13 +37,13 @@ use windows::{
                 MFS_CHECKED, MFS_DISABLED, MFS_GRAYED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_BITMAP,
                 MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, MSG, NONCLIENTMETRICSW,
                 RegisterClassW, SPI_GETNONCLIENTMETRICS, SW_SHOW, SW_SHOWNOACTIVATE,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetForegroundWindow,
-                SetLayeredWindowAttributes, SetMenuItemInfoW, SetWindowLongPtrW, SetWindowPos,
-                ShowWindow, TranslateMessage, WM_ACTIVATEAPP, WM_CANCELMODE, WM_CHAR, WM_DESTROY,
-                WM_ERASEBKGND, WM_GETDLGCODE, WM_INITMENUPOPUP, WM_KEYDOWN, WM_LBUTTONDOWN,
-                WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_RBUTTONDOWN,
-                WNDCLASSW, WS_BORDER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-                WS_EX_TOPMOST, WS_POPUP,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+                SetForegroundWindow, SetLayeredWindowAttributes, SetMenuItemInfoW,
+                SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_ACTIVATEAPP,
+                WM_CANCELMODE, WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE, WM_INITMENUPOPUP,
+                WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+                WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW, WS_BORDER, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
@@ -243,6 +244,9 @@ struct PopupState {
     content_height: i32,
     scroll_y: i32,
     selected: Option<usize>,
+    /// The highlight follows the mouse (true) or the keyboard (false). After the rows change,
+    /// a mouse highlight belongs to the row under the cursor, a keyboard one to its label.
+    selected_by_mouse: bool,
     pressed: Option<usize>,
     result: i32,
     replacement_point: Option<POINT>,
@@ -511,6 +515,7 @@ fn present_level(
         content_height,
         scroll_y: 0,
         selected: None,
+        selected_by_mouse: false,
         pressed: None,
         result: 0,
         replacement_point: None,
@@ -602,7 +607,7 @@ fn present_level(
             && let Ok(update) = updates.try_recv()
         {
             if let Some((next_origin, next_width)) =
-                apply_progressive_update(&mut state, update, point, owner)
+                apply_progressive_update(&mut state, update, point, owner, origin)
             {
                 origin = next_origin;
                 width = next_width;
@@ -726,13 +731,20 @@ fn present_level(
     })
 }
 
-/// Replaces the quick rows with the authoritative menu in the live popup. Returns the new
-/// origin and width when the popup now presents `menu`.
+/// Replaces the quick or remembered rows with the authoritative menu in the live popup.
+/// Returns the new origin and width when the popup now presents `menu`.
+///
+/// When the rows look and lie exactly as before (the usual case with a remembered preview),
+/// only command ids, handles and icons change: highlight, pressed row, scroll position and
+/// shadows stay, and only rows that look different are repainted. Otherwise the popup keeps
+/// the edge it was anchored to and scrolls rather than jumping, keeps the highlighted row by
+/// label, and moves its shadows instead of recreating them.
 fn apply_progressive_update(
     state: &mut PopupState,
     update: ProgressiveUpdate,
     point: POINT,
     owner: HWND,
+    origin: POINT,
 ) -> Option<(POINT, i32)> {
     let ProgressiveUpdate::Menu {
         menu,
@@ -744,6 +756,7 @@ fn apply_progressive_update(
         return None;
     };
     state.awaiting_update = false;
+    let started = std::time::Instant::now();
     let dpi = state.dpi;
     let (rows, width, content_height) = match materialize(menu, dpi) {
         Ok(materialized) => materialized,
@@ -757,64 +770,304 @@ fn apply_progressive_update(
             return None;
         }
     };
-    let work = monitor_work_area(point);
-    let height = work.map_or(content_height, |work| {
-        let shadow_margin = scale(8, dpi);
-        content_height.min(
-            (work.bottom - work.top)
-                .saturating_sub(shadow_margin)
-                .max(scale(ROW_HEIGHT, dpi)),
-        )
-    });
-    let origin = work.map_or_else(
-        || clamp_to_monitor(point, width, height),
-        |work| clamp_popup_to_work_area(point, width, height, work, dpi),
-    );
+    let old_labels = selectable_labels(&state.rows);
+    let new_labels = selectable_labels(&rows);
+    let pressed = map_row_by_label(&old_labels, state.pressed, &new_labels);
     state.menu = menu;
-    state.rows = rows;
     state.owner = command_owner;
+    state.merged = true;
+    if width == state.width
+        && content_height == state.content_height
+        && let Some(changed) = changed_rows(&state.rows, &rows)
+    {
+        // Same geometry: swap identities in place and repaint only what looks different.
+        let mut dirty = changed;
+        let selected = if state.selected_by_mouse {
+            state
+                .selected
+                .filter(|index| new_labels.get(*index).is_some_and(Option::is_some))
+        } else {
+            map_row_by_label(&old_labels, state.selected, &new_labels)
+        };
+        dirty.extend(state.selected);
+        dirty.extend(selected);
+        dirty.extend(state.pressed);
+        state.rows = rows;
+        state.selected = selected;
+        state.pressed = pressed;
+        let spans = row_spans(&state.rows);
+        for index in dirty {
+            if let Some((top, height)) = spans.get(index).copied()
+                && let Some(rect) =
+                    visible_row_rect(top, height, state.scroll_y, state.width, state.height)
+            {
+                let _ = unsafe { InvalidateRect(Some(state.hwnd), Some(&raw const rect), false) };
+            }
+        }
+        tracing::info!(
+            seamless = true,
+            rows = state.rows.len(),
+            apply_us = started.elapsed().as_micros(),
+            "progressive context menu merged the Shell menu"
+        );
+        return None;
+    }
+    let work = monitor_work_area(point);
+    let (next_origin, height) = work.map_or_else(
+        || {
+            let origin = clamp_to_monitor(point, width, content_height);
+            (origin, content_height)
+        },
+        |work| stable_placement(origin, point, width, content_height, work, dpi),
+    );
+    let mouse_selection = state.selected_by_mouse;
+    let hovered = state
+        .selected
+        .and_then(|index| state.rows.get(index))
+        .map(|row| {
+            row.top
+                .saturating_sub(state.scroll_y)
+                .saturating_add(origin.y.saturating_sub(next_origin.y))
+        });
+    let mapped = map_row_by_label(&old_labels, state.selected, &new_labels);
+    let shown_height = state.height;
+    state.rows = rows;
     state.width = width;
     state.height = height;
     state.content_height = content_height;
+    state.pressed = pressed;
+    let maximum_scroll = content_height.saturating_sub(height).max(0);
     state.scroll_y = 0;
     state.selected = None;
-    state.pressed = None;
-    state.merged = true;
-    for shadow in state.shadows.drain(..) {
-        let _ = unsafe { DestroyWindow(shadow) };
+    if let Some(index) = mapped {
+        if mouse_selection {
+            // Keep the hovered row under the cursor when scrolling can do that.
+            if let (Some(visible_top), Some(row)) = (hovered, state.rows.get(index)) {
+                let scroll = row.top.saturating_sub(visible_top);
+                if (0..=maximum_scroll).contains(&scroll) {
+                    state.scroll_y = scroll;
+                    state.selected = Some(index);
+                }
+            }
+        } else {
+            state.selected = Some(index);
+            ensure_row_visible(state, index);
+        }
     }
     unsafe {
         let _ = SetWindowPos(
             state.hwnd,
             Some(HWND_TOPMOST),
-            origin.x,
-            origin.y,
+            next_origin.x,
+            next_origin.y,
             width,
             height,
             SWP_NOACTIVATE,
         );
     }
-    if let Ok(instance) = unsafe { GetModuleHandleW(None) } {
-        state.shadows = create_shadows(owner, origin, width, height, HINSTANCE(instance.0));
-        for shadow in &state.shadows {
-            let _ = unsafe { ShowWindow(*shadow, SW_SHOWNOACTIVATE) };
+    if mouse_selection && state.selected.is_none() {
+        // The rows under the cursor changed: highlight whatever is there now.
+        let mut cursor = POINT::default();
+        if unsafe { GetCursorPos(&raw mut cursor) }.is_ok()
+            && unsafe { ScreenToClient(state.hwnd, &raw mut cursor) }.as_bool()
+            && cursor.x >= 0
+            && cursor.x < width
+        {
+            state.selected = hit_test(&state.rows, cursor.y.saturating_add(state.scroll_y))
+                .filter(|index| new_labels.get(*index).is_some_and(Option::is_some));
+        }
+    }
+    if !move_shadows(&state.shadows, next_origin, width, height) {
+        for shadow in state.shadows.drain(..) {
+            let _ = unsafe { DestroyWindow(shadow) };
+        }
+        if let Ok(instance) = unsafe { GetModuleHandleW(None) } {
+            state.shadows =
+                create_shadows(owner, next_origin, width, height, HINSTANCE(instance.0));
+            for shadow in &state.shadows {
+                let _ = unsafe { ShowWindow(*shadow, SW_SHOWNOACTIVATE) };
+            }
         }
     }
     let _ = unsafe { InvalidateRect(Some(state.hwnd), None, false) };
-    tracing::debug!(
+    tracing::info!(
+        seamless = false,
         rows = state.rows.len(),
-        width,
-        height,
+        moved_px = next_origin.y.saturating_sub(origin.y),
+        resized_px = height.saturating_sub(shown_height),
+        apply_us = started.elapsed().as_micros(),
         "progressive context menu merged the Shell menu"
     );
-    Some((origin, width))
+    Some((next_origin, width))
 }
 
+/// Normalized labels of the rows a highlight or press can land on; `None` for separators and
+/// disabled rows.
+fn selectable_labels(rows: &[Row]) -> Vec<Option<String>> {
+    rows.iter()
+        .map(|row| {
+            (!row.separator() && !row.disabled()).then(|| {
+                crate::context_menu_cache::normalize_label(&String::from_utf16_lossy(&row.text))
+            })
+        })
+        .collect()
+}
+
+/// The row in `new` with the label of `old[index]`. Repeated labels match by occurrence, so the
+/// second "Open" stays the second one.
+fn map_row_by_label(
+    old: &[Option<String>],
+    index: Option<usize>,
+    new: &[Option<String>],
+) -> Option<usize> {
+    let label = old.get(index?)?.as_ref()?;
+    let occurrence = old[..index?]
+        .iter()
+        .filter(|candidate| candidate.as_ref() == Some(label))
+        .count();
+    new.iter()
+        .enumerate()
+        .filter(|(_, candidate)| candidate.as_ref() == Some(label))
+        .nth(occurrence)
+        .map(|(position, _)| position)
+}
+
+fn row_spans(rows: &[Row]) -> Vec<(i32, i32)> {
+    rows.iter().map(|row| (row.top, row.height)).collect()
+}
+
+/// Rows whose appearance differs between two materializations with the same layout, or `None`
+/// when the layout itself (row count, positions, heights) differs.
+fn changed_rows(old: &[Row], new: &[Row]) -> Option<Vec<usize>> {
+    if row_spans(old) != row_spans(new) {
+        return None;
+    }
+    Some(
+        old.iter()
+            .zip(new)
+            .enumerate()
+            .filter(|(_, (old, new))| {
+                old.text != new.text
+                    || old.state != new.state
+                    || old.kind != new.kind
+                    || old.bitmap != new.bitmap
+                    || old.submenu.is_invalid() != new.submenu.is_invalid()
+            })
+            .map(|(index, _)| index)
+            .collect(),
+    )
+}
+
+/// The client rectangle a row occupies at `scroll_y`, clipped to the view; `None` when it is
+/// scrolled out of view.
+fn visible_row_rect(
+    top: i32,
+    height: i32,
+    scroll_y: i32,
+    width: i32,
+    view_height: i32,
+) -> Option<RECT> {
+    let top = top.saturating_sub(scroll_y);
+    let bottom = top.saturating_add(height);
+    (bottom > 0 && top < view_height && width > 0).then_some(RECT {
+        left: 0,
+        top: top.max(0),
+        right: width,
+        bottom: bottom.min(view_height),
+    })
+}
+
+/// Rectangles to repaint when the highlight moves from `old` to `new`.
+fn hover_invalidation(
+    spans: &[(i32, i32)],
+    old: Option<usize>,
+    new: Option<usize>,
+    scroll_y: i32,
+    width: i32,
+    view_height: i32,
+) -> Vec<RECT> {
+    if old == new {
+        return Vec::new();
+    }
+    [old, new]
+        .into_iter()
+        .flatten()
+        .filter_map(|index| spans.get(index))
+        .filter_map(|(top, height)| visible_row_rect(*top, *height, scroll_y, width, view_height))
+        .collect()
+}
+
+fn invalidate_hover(state: &PopupState, old: Option<usize>, new: Option<usize>) {
+    for rect in hover_invalidation(
+        &row_spans(&state.rows),
+        old,
+        new,
+        state.scroll_y,
+        state.width,
+        state.height,
+    ) {
+        let _ = unsafe { InvalidateRect(Some(state.hwnd), Some(&raw const rect), false) };
+    }
+}
+
+/// Fewest rows a popup kept at its shown position must still show before it is moved instead.
+const STABLE_MINIMUM_ROWS: i32 = 8;
+
+/// Where a popup goes when its rows change after it was shown at `shown`.
+///
+/// A popup jumping (hundreds of pixels up, to fit a taller menu below the cursor) is far more
+/// disorienting than one that scrolls, so it stays where it is, as tall as the work area allows
+/// below that edge, as long as that still shows the whole menu or at least
+/// [`STABLE_MINIMUM_ROWS`] rows. Only a popup that would become a sliver is placed afresh, the
+/// way a new popup at `point` would be. Horizontally it moves only to stay on screen.
+fn stable_placement(
+    shown: POINT,
+    point: POINT,
+    width: i32,
+    content_height: i32,
+    work: RECT,
+    dpi: u32,
+) -> (POINT, i32) {
+    let fresh_height = content_height.min(
+        (work.bottom - work.top)
+            .saturating_sub(scale(8, dpi))
+            .max(scale(ROW_HEIGHT, dpi)),
+    );
+    let fresh = clamp_popup_to_work_area(point, width, fresh_height, work, dpi);
+    let right_shadow = scale(i32::from(VISUAL.right_shadow_extent), dpi);
+    let bottom_shadow = scale(i32::from(VISUAL.bottom_shadow_extent), dpi);
+    let x = shown
+        .x
+        .min(
+            work.right
+                .saturating_sub(width)
+                .saturating_sub(right_shadow),
+        )
+        .max(work.left);
+    let available = work
+        .bottom
+        .saturating_sub(bottom_shadow)
+        .saturating_sub(shown.y);
+    let usable = fresh_height.min(scale(ROW_HEIGHT * STABLE_MINIMUM_ROWS, dpi) + scale(6, dpi));
+    if shown.y >= work.top && available >= usable {
+        return (POINT { x, y: shown.y }, fresh_height.min(available));
+    }
+    (fresh, fresh_height)
+}
+
+/// Lets the submenu's `IContextMenu3` fill it before it is shown.
+///
+/// This blocks the popup until the owner's thread has handled the message. A lazy Shell
+/// submenu costs 2-95 ms the first time it is filled (Open with, Send to; New took 330 ms in a
+/// cold process) and microseconds afterwards, so the progressive Shell thread fills them in the
+/// background right after delivering its menu (see `ProgressiveProducer::present`) and this
+/// call is normally cheap by the time a user opens one.
 fn initialize_submenu(
     owner: HWND,
     submenu: windows::Win32::UI::WindowsAndMessaging::HMENU,
     index: usize,
 ) {
+    let started = std::time::Instant::now();
     unsafe {
         SendMessageW(
             owner,
@@ -823,6 +1076,10 @@ fn initialize_submenu(
             Some(LPARAM(index as isize)),
         );
     }
+    tracing::debug!(
+        elapsed_us = started.elapsed().as_micros(),
+        "popup submenu initialized by its owner"
+    );
 }
 
 fn create_menu_font(dpi: u32) -> windows::Win32::Graphics::Gdi::HFONT {
@@ -967,6 +1224,38 @@ fn ensure_class() -> Result<PCWSTR, PopupUnsupportedReason> {
     Ok(w!("SuperExplorer.ImmersivePopup.v1"))
 }
 
+/// Screen rectangles and opacities of the seven shadow strips around a popup: four below it,
+/// three along its right edge.
+fn shadow_rects(origin: POINT, width: i32, height: i32) -> Vec<(RECT, u8)> {
+    let strip = |x: i32, y: i32, w: i32, h: i32| RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    };
+    let mut rects = Vec::with_capacity(7);
+    for (index, alpha) in [30_u8, 22, 15, 8].into_iter().enumerate() {
+        let offset = i32::try_from(index).unwrap_or(0) * 2;
+        rects.push((
+            strip(origin.x + 2, origin.y + height + offset, width + 5, 2),
+            alpha,
+        ));
+    }
+    for (index, alpha) in [26_u8, 17, 9].into_iter().enumerate() {
+        let offset = i32::try_from(index).unwrap_or(0) * 2;
+        rects.push((
+            strip(
+                origin.x + width + offset,
+                origin.y + 5,
+                2,
+                (height - 8).max(1),
+            ),
+            alpha,
+        ));
+    }
+    rects
+}
+
 fn create_shadows(
     owner: HWND,
     origin: POINT,
@@ -976,40 +1265,17 @@ fn create_shadows(
 ) -> Vec<HWND> {
     let mut windows = Vec::new();
     let style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TOPMOST;
-    for (index, alpha) in [30_u8, 22, 15, 8].into_iter().enumerate() {
-        let offset = i32::try_from(index).unwrap_or(0) * 2;
+    for (rect, alpha) in shadow_rects(origin, width, height) {
         if let Ok(window) = unsafe {
             CreateWindowExW(
                 style,
                 w!("SuperExplorer.ImmersivePopupShadow.v1"),
                 w!(""),
                 WS_POPUP,
-                origin.x + 2,
-                origin.y + height + offset,
-                width + 5,
-                2,
-                Some(owner),
-                None,
-                Some(instance),
-                None,
-            )
-        } {
-            let _ = unsafe { SetLayeredWindowAttributes(window, COLORREF(0), alpha, LWA_ALPHA) };
-            windows.push(window);
-        }
-    }
-    for (index, alpha) in [26_u8, 17, 9].into_iter().enumerate() {
-        let offset = i32::try_from(index).unwrap_or(0) * 2;
-        if let Ok(window) = unsafe {
-            CreateWindowExW(
-                style,
-                w!("SuperExplorer.ImmersivePopupShadow.v1"),
-                w!(""),
-                WS_POPUP,
-                origin.x + width + offset,
-                origin.y + 5,
-                2,
-                (height - 8).max(1),
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
                 Some(owner),
                 None,
                 Some(instance),
@@ -1021,6 +1287,29 @@ fn create_shadows(
         }
     }
     windows
+}
+
+/// Moves existing shadow strips to a popup's new rectangle. Returns false when some strip is
+/// missing (its creation failed), in which case the caller recreates them.
+fn move_shadows(shadows: &[HWND], origin: POINT, width: i32, height: i32) -> bool {
+    let rects = shadow_rects(origin, width, height);
+    if shadows.len() != rects.len() {
+        return false;
+    }
+    for (shadow, (rect, _)) in shadows.iter().zip(rects) {
+        let _ = unsafe {
+            SetWindowPos(
+                *shadow,
+                None,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        };
+    }
+    true
 }
 
 unsafe extern "system" fn shadow_proc(
@@ -1068,9 +1357,12 @@ unsafe extern "system" fn window_proc(
             let next = hit_test(&state.rows, y.saturating_add(state.scroll_y))
                 .filter(|index| !state.rows[*index].separator());
             if next != state.selected {
+                // Only the two rows whose highlight changed are repainted, not the whole popup.
+                let previous = state.selected;
                 state.selected = next;
-                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                invalidate_hover(state, previous, next);
             }
+            state.selected_by_mouse = true;
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -1080,9 +1372,11 @@ unsafe extern "system" fn window_proc(
                 state.result = -1;
             } else if let Some(index) = hit_test(&state.rows, y.saturating_add(state.scroll_y)) {
                 if !state.rows[index].separator() && !state.rows[index].disabled() {
+                    let previous = state.selected;
                     state.selected = Some(index);
+                    state.selected_by_mouse = true;
                     state.pressed = Some(index);
-                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                    invalidate_hover(state, previous, Some(index));
                 }
             }
             LRESULT(0)
@@ -1148,14 +1442,17 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_KEYDOWN => {
+            let (previous, scroll) = (state.selected, state.scroll_y);
             match wparam.0 as u32 {
                 0x1B => state.result = -1,
                 0x26 => {
                     move_selection(state, -1);
+                    state.selected_by_mouse = false;
                     ensure_selection_visible(state);
                 }
                 0x28 => {
                     move_selection(state, 1);
+                    state.selected_by_mouse = false;
                     ensure_selection_visible(state);
                 }
                 0x20 | 0x27 | 0x0D => {
@@ -1165,7 +1462,11 @@ unsafe extern "system" fn window_proc(
                 }
                 _ => {}
             }
-            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            if state.scroll_y == scroll {
+                invalidate_hover(state, previous, state.selected);
+            } else {
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            }
             LRESULT(0)
         }
         WM_GETDLGCODE => LRESULT(4),
@@ -1347,12 +1648,82 @@ fn mnemonic_match(rows: &[Row], pressed: Option<char>) -> Option<usize> {
     matches.next().is_none().then_some(first)
 }
 
+/// An off-screen copy of the popup client area, so a repaint never shows a half-drawn frame
+/// (background filled, text not yet drawn) on screen. Created per paint: a popup paints only
+/// when its highlight or rows change, and the small bitmap costs far less than that frame.
+struct BackBuffer {
+    dc: HDC,
+    bitmap: HGDIOBJ,
+    previous: HGDIOBJ,
+}
+
+impl BackBuffer {
+    fn new(window_dc: HDC, width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let dc = unsafe { CreateCompatibleDC(Some(window_dc)) };
+        if dc.is_invalid() {
+            return None;
+        }
+        let bitmap = unsafe { CreateCompatibleBitmap(window_dc, width, height) };
+        if bitmap.is_invalid() {
+            let _ = unsafe { DeleteDC(dc) };
+            return None;
+        }
+        let previous = unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) };
+        Some(Self {
+            dc,
+            bitmap: HGDIOBJ(bitmap.0),
+            previous,
+        })
+    }
+}
+
+impl Drop for BackBuffer {
+    fn drop(&mut self) {
+        // Deselect before deleting: a bitmap selected into a DC cannot be deleted.
+        unsafe {
+            let _ = SelectObject(self.dc, self.previous);
+            let _ = DeleteObject(self.bitmap);
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
 fn paint(hwnd: HWND, state: &PopupState) {
     let mut paint = PAINTSTRUCT::default();
-    let dc = unsafe { BeginPaint(hwnd, &raw mut paint) };
+    let window_dc = unsafe { BeginPaint(hwnd, &raw mut paint) };
     let mut client = RECT::default();
     let _ = unsafe { GetClientRect(hwnd, &raw mut client) };
-    fill(dc, &client, surface(state.dark));
+    let dirty = paint.rcPaint;
+    let buffer = BackBuffer::new(window_dc, client.right, client.bottom);
+    // Without a back buffer (GDI exhausted) draw directly, as before.
+    let dc = buffer.as_ref().map_or(window_dc, |buffer| buffer.dc);
+    draw_popup(dc, &dirty, state);
+    if let Some(buffer) = buffer.as_ref() {
+        let _ = unsafe {
+            BitBlt(
+                window_dc,
+                dirty.left,
+                dirty.top,
+                dirty.right - dirty.left,
+                dirty.bottom - dirty.top,
+                Some(buffer.dc),
+                dirty.left,
+                dirty.top,
+                SRCCOPY,
+            )
+        };
+    }
+    drop(buffer);
+    let _ = unsafe { EndPaint(hwnd, &raw const paint) };
+}
+
+/// Draws the rows that intersect `dirty` (client coordinates) into `dc`.
+fn draw_popup(dc: HDC, dirty: &RECT, state: &PopupState) {
+    let dirty = *dirty;
+    fill(dc, &dirty, surface(state.dark));
     let old_font = unsafe { SelectObject(dc, state.font) };
     let _ = unsafe { SetBkMode(dc, TRANSPARENT) };
     for (index, row) in state.rows.iter().enumerate() {
@@ -1363,7 +1734,7 @@ fn paint(hwnd: HWND, state: &PopupState) {
             right: state.width,
             bottom: visible_top.saturating_add(row.height),
         };
-        if rect.bottom <= 0 || rect.top >= state.height {
+        if rect.bottom <= dirty.top.max(0) || rect.top >= dirty.bottom.min(state.height) {
             continue;
         }
         if row.separator() {
@@ -1446,7 +1817,6 @@ fn paint(hwnd: HWND, state: &PopupState) {
     }
     unsafe {
         let _ = SelectObject(dc, old_font);
-        let _ = EndPaint(hwnd, &paint);
     }
 }
 
@@ -1847,6 +2217,7 @@ mod tests {
             content_height: 68,
             scroll_y: 0,
             selected: None,
+            selected_by_mouse: false,
             pressed: None,
             result: 0,
             replacement_point: None,
@@ -2022,6 +2393,149 @@ mod tests {
         assert_ne!(divider_color(false), divider_color(true));
         assert_eq!(ROW_HEIGHT, 23);
         assert_eq!(ICON_SLOT, 42);
+    }
+
+    fn labels(values: &[Option<&str>]) -> Vec<Option<String>> {
+        values
+            .iter()
+            .map(|value| value.map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn highlight_and_press_follow_their_label_and_occurrence_into_new_rows() {
+        let old = labels(&[Some("Open"), None, Some("Copy"), Some("Open")]);
+        let new = labels(&[Some("Open"), Some("Cut"), Some("Copy"), None, Some("Open")]);
+        assert_eq!(map_row_by_label(&old, Some(2), &new), Some(2));
+        // The second "Open" stays the second one.
+        assert_eq!(map_row_by_label(&old, Some(3), &new), Some(4));
+        assert_eq!(map_row_by_label(&old, Some(0), &new), Some(0));
+        // A separator, an absent label, or nothing selected maps to nothing.
+        assert_eq!(map_row_by_label(&old, Some(1), &new), None);
+        assert_eq!(map_row_by_label(&old, None, &new), None);
+        let gone = labels(&[Some("Paste")]);
+        assert_eq!(map_row_by_label(&old, Some(2), &gone), None);
+        // A row that became disabled can no longer hold the highlight or the press.
+        let disabled = labels(&[Some("Open"), None, None, Some("Open")]);
+        assert_eq!(map_row_by_label(&old, Some(2), &disabled), None);
+    }
+
+    #[test]
+    fn same_layout_rows_repaint_only_what_looks_different() {
+        let row =
+            |id, top, text: &str| fixture_row(id, 0, 0, top, OwnedPopupActivation::Terminal, text);
+        let preview = vec![row(0xD000, 3, "Open"), row(0xD001, 26, "Copy")];
+        let mut real = vec![row(7, 3, "Open"), row(9, 26, "Copy")];
+        assert_eq!(changed_rows(&preview, &real), Some(Vec::new()));
+        real[1].bitmap = windows::Win32::Graphics::Gdi::HBITMAP(0x55 as *mut c_void);
+        assert_eq!(changed_rows(&preview, &real), Some(vec![1]));
+        real[0].state = MFS_GRAYED.0;
+        assert_eq!(changed_rows(&preview, &real), Some(vec![0, 1]));
+        // Another row count or position is a layout change, not a repaint.
+        assert_eq!(changed_rows(&preview, &real[..1]), None);
+        let shifted = vec![row(7, 3, "Open"), row(9, 30, "Copy")];
+        assert_eq!(changed_rows(&preview, &shifted), None);
+    }
+
+    #[test]
+    fn hover_repaints_only_the_old_and_new_rows_inside_the_view() {
+        let spans = [(3, 23), (26, 9), (35, 23), (58, 23)];
+        let rect = |top, bottom| RECT {
+            left: 0,
+            top,
+            right: 300,
+            bottom,
+        };
+        assert_eq!(
+            hover_invalidation(&spans, Some(0), Some(2), 0, 300, 80),
+            [rect(3, 26), rect(35, 58)]
+        );
+        assert!(hover_invalidation(&spans, Some(2), Some(2), 0, 300, 80).is_empty());
+        assert_eq!(
+            hover_invalidation(&spans, None, Some(3), 0, 300, 80),
+            [rect(58, 80)]
+        );
+        // Scrolled: a row above the view is skipped, the next one is clipped at the top.
+        assert_eq!(
+            hover_invalidation(&spans, Some(0), Some(2), 40, 300, 80),
+            [rect(0, 18)]
+        );
+        assert_eq!(visible_row_rect(100, 23, 0, 300, 80), None);
+    }
+
+    #[test]
+    fn a_shown_popup_keeps_its_edge_and_scrolls_instead_of_jumping() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1_920,
+            bottom: 1_040,
+        };
+        let shown = POINT { x: 600, y: 400 };
+        let cursor = POINT { x: 600, y: 400 };
+        // Growing from one row to a menu taller than the space below: stays, and scrolls.
+        let (origin, height) = stable_placement(shown, cursor, 353, 900, work, 96);
+        assert_eq!(origin, shown);
+        let bottom_shadow = scale(i32::from(VISUAL.bottom_shadow_extent), 96);
+        assert_eq!(height, 1_040 - bottom_shadow - 400);
+        // Fits below: unchanged position, full height.
+        assert_eq!(
+            stable_placement(shown, cursor, 353, 300, work, 96),
+            (shown, 300)
+        );
+        // A popup that was pushed up and now shrinks stays where it is as well.
+        let pushed = POINT { x: 600, y: 200 };
+        assert_eq!(
+            stable_placement(pushed, POINT { x: 600, y: 900 }, 353, 120, work, 96),
+            (pushed, 120)
+        );
+        // Shown near the bottom: keeping it would leave a sliver, so it is placed afresh.
+        let low = POINT { x: 600, y: 1_000 };
+        let (origin, height) = stable_placement(low, low, 353, 595, work, 96);
+        assert_eq!(height, 595);
+        assert_eq!(origin.y, 1_040 - bottom_shadow - 595);
+        // A wider menu still moves left to stay on screen.
+        let right = POINT { x: 1_800, y: 400 };
+        let (origin, _) = stable_placement(right, right, 353, 200, work, 96);
+        let right_shadow = scale(i32::from(VISUAL.right_shadow_extent), 96);
+        assert_eq!(
+            origin,
+            POINT {
+                x: 1_920 - 353 - right_shadow,
+                y: 400
+            }
+        );
+    }
+
+    #[test]
+    fn shadow_strips_follow_the_popup_rectangle() {
+        let rects = shadow_rects(POINT { x: 10, y: 20 }, 300, 200);
+        assert_eq!(rects.len(), 7);
+        assert_eq!(
+            rects[0],
+            (
+                RECT {
+                    left: 12,
+                    top: 220,
+                    right: 317,
+                    bottom: 222
+                },
+                30
+            )
+        );
+        assert_eq!(
+            rects[6],
+            (
+                RECT {
+                    left: 314,
+                    top: 25,
+                    right: 316,
+                    bottom: 217
+                },
+                9
+            )
+        );
+        assert!(!move_shadows(&[], POINT { x: 0, y: 0 }, 1, 1));
     }
 
     #[test]

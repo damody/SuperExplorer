@@ -44,6 +44,10 @@ fn main() {
     let Ok(request) = explorer_extension_protocol::StartPayload::decode(&request) else {
         std::process::exit(12);
     };
+    #[cfg(windows)]
+    if prewarm_context_menu {
+        finish_context_menu_prewarm_for_request();
+    }
     // A prewarmed worker has already loaded third-party Shell extensions with the full token.
     // It may serve only the context-menu operation that needs exactly that trust level.
     if prewarm_context_menu
@@ -108,22 +112,67 @@ fn main() {
 
 /// Worker argument that preloads context-menu handlers while waiting for the request.
 const PREWARM_CONTEXT_MENU: &str = "--prewarm-context-menu";
-#[cfg(windows)]
-const PREWARM_DELAY_MS: u64 = 1_500;
 
+/// Set when this worker's request has arrived; the prewarm stops before its next target.
+#[cfg(windows)]
+static REQUEST_ARRIVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The prewarm thread, kept so its priority can be raised once the request arrives.
+#[cfg(windows)]
+static PREWARM_THREAD: std::sync::OnceLock<std::thread::JoinHandle<()>> =
+    std::sync::OnceLock::new();
+
+/// Starts loading Shell context-menu handlers at once, at below-normal priority.
+///
+/// There is no start-up delay here any more: the broker decides when a spare is started
+/// (it delays refills while a menu it just handed out is still being queried), so by the time
+/// this process runs, nothing of the visible menu competes with it except the CPU, which the
+/// lower priority yields.
 #[cfg(windows)]
 fn start_context_menu_prewarm() {
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("context-menu-prewarm".to_owned())
         .spawn(|| {
-            lower_current_thread_priority();
-            // A spare is spawned exactly when the previous worker starts serving a right-click.
-            // Yield the loader lock and CPU to that visible menu before loading handlers here.
-            std::thread::sleep(std::time::Duration::from_millis(PREWARM_DELAY_MS));
+            set_current_thread_priority(
+                windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            );
             if let Ok(sample) = std::env::current_exe() {
-                let _ = explorer_shell_win::prewarm_context_menu_handlers(&sample);
+                let keep_going = || !REQUEST_ARRIVED.load(std::sync::atomic::Ordering::Acquire);
+                let _ = explorer_shell_win::prewarm_context_menu_handlers(&sample, &keep_going);
             }
         });
+    if let Ok(thread) = spawned {
+        let _ = PREWARM_THREAD.set(thread);
+    }
+}
+
+/// Stops further prewarm targets and lifts the prewarm thread to normal priority.
+///
+/// A spare can be taken while it is still inside a handler's DLL load, holding the loader
+/// lock. Left at below-normal priority it would be starved by the request's own normal-priority
+/// threads, which then wait on that lock: a priority inversion that can make a half-warm worker
+/// slower than a cold one. At normal priority it finishes the one query in flight (the first
+/// one also completes the handler catalog the request's query waits for) and stops.
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "thread priority and process termination are audited Win32 calls"
+)]
+fn finish_context_menu_prewarm_for_request() {
+    use std::os::windows::io::AsRawHandle as _;
+    REQUEST_ARRIVED.store(true, std::sync::atomic::Ordering::Release);
+    if let Some(thread) = PREWARM_THREAD.get()
+        && !thread.is_finished()
+    {
+        // SAFETY: the JoinHandle owns this thread handle for the whole process lifetime (it is
+        // never joined or dropped), and SetThreadPriority only changes scheduling.
+        let _ = unsafe {
+            windows::Win32::System::Threading::SetThreadPriority(
+                windows::Win32::Foundation::HANDLE(thread.as_raw_handle()),
+                windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
+            )
+        };
+    }
 }
 
 #[cfg(windows)]
@@ -131,12 +180,10 @@ fn start_context_menu_prewarm() {
     unsafe_code,
     reason = "thread priority and process termination are audited Win32 calls"
 )]
-fn lower_current_thread_priority() {
-    use windows::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-    };
+fn set_current_thread_priority(priority: windows::Win32::System::Threading::THREAD_PRIORITY) {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
     // SAFETY: the pseudo-handle names the calling thread for the duration of the call.
-    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), priority) };
 }
 
 #[cfg(windows)]
