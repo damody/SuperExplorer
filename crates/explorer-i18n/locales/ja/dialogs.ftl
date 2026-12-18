@@ -240,3 +240,5 @@ dialog-group-name = グループ: { $value }
 dialog-link-target = リンク先: { $value }
 dialog-link-target-missing = (存在しません)
 dialog-permissions-owner-only = これらのアクセス許可を変更できるのは所有者だけです。
+dialog-empty-recycle-bin-prompt = ごみ箱内の { $count } 個の項目をすべて完全に削除しますか？この操作は元に戻せません。
+dialog-empty-recycle-bin-aria = ごみ箱を空にする

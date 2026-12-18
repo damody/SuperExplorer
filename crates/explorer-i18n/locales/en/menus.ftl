@@ -192,3 +192,5 @@ a11y-column-level = Column
 a11y-column-row = Item
 a11y-column-divider = Resize column
 a11y-column-preview = Integrated preview
+menu-restore-from-trash = Restore
+menu-empty-recycle-bin = Empty Recycle Bin

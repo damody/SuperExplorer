@@ -236,3 +236,5 @@ dialog-group-name = Csoport: { $value }
 dialog-link-target = Hivatkozás célja: { $value }
 dialog-link-target-missing = (hiányzik)
 dialog-permissions-owner-only = Ezeket az engedélyeket csak a tulajdonos módosíthatja.
+dialog-empty-recycle-bin-prompt = Permanently delete all items in the Recycle Bin ({ $count })? This action cannot be undone.
+dialog-empty-recycle-bin-aria = Empty Recycle Bin

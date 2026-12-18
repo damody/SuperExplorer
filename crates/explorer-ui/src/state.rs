@@ -129,6 +129,21 @@ fn locations_identify_same_child(
     }
 }
 
+/// Linux: recents stored before namespace roots were labelled carry their raw parsing name
+/// (`shell:MyComputerFolder`); show the localized root name instead. Other platforms keep the
+/// stored name.
+fn linux_namespace_root_display_name(
+    catalog: Catalog,
+    location: &LocationDescriptor,
+    stored: String,
+) -> String {
+    if !cfg!(target_os = "linux") {
+        return stored;
+    }
+    crate::navigation_pane::namespace_root_label(location)
+        .map_or(stored, |(key, _)| catalog.t(key))
+}
+
 fn selection_path_key(path: &std::path::Path) -> String {
     let mut text = path.to_string_lossy().replace('/', "\\");
     if let Some(stripped) = text.strip_prefix(r"\\?\") {
@@ -977,6 +992,8 @@ struct PermanentDeleteConfirmation {
     tab_id: TabId,
     generation: explorer_model::Generation,
     nonce: explorer_common::RequestId,
+    /// Linux in-window mode: confirming empties the whole trash instead of deleting `items`.
+    empty_recycle_bin: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2668,6 +2685,10 @@ impl AppViewState {
         display_name: String,
         now_epoch_seconds: u64,
     ) -> bool {
+        // Linux: Home, Quick access and Favorites are views of the recents, not places in them.
+        if cfg!(target_os = "linux") && location.synthetic_root().is_some() {
+            return false;
+        }
         let payload = location.editable_text();
         if payload.is_empty() || display_name.trim().is_empty() {
             return false;
@@ -2786,11 +2807,19 @@ impl AppViewState {
             .collect(),
             explorer_model::SyntheticRoot::Favorites => Vec::new(),
         };
+        let catalog = self.catalog();
         identities
             .into_iter()
+            .filter(|identity| {
+                !(cfg!(target_os = "linux") && identity.descriptor.synthetic_root().is_some())
+            })
             .map(|identity| explorer_model::FileEntry {
                 id: identity.stable_id,
-                display_name: identity.display_name,
+                display_name: linux_namespace_root_display_name(
+                    catalog,
+                    &identity.descriptor,
+                    identity.display_name,
+                ),
                 location: identity.descriptor,
                 is_container: true,
                 metadata: explorer_model::FileEntryMetadata {
@@ -6282,6 +6311,24 @@ impl AppViewState {
         })
     }
 
+    /// Refreshes every tab that already shows Home, Quick access or Favorites. Those listings are
+    /// built by the UI itself, so tabs restored before the locale, pins and bookmarks were
+    /// configured would otherwise keep labels and rows from the defaults.
+    pub(crate) fn begin_ui_local_listing_refreshes(&mut self) -> Vec<ExplorerCommand> {
+        self.tabs
+            .tabs_mut()
+            .iter_mut()
+            .filter_map(|tab| {
+                let location = tab.history.current()?.location.clone();
+                if location.synthetic_root().is_none() || tab.visible_snapshot().is_none() {
+                    return None;
+                }
+                let context = tab.begin_refresh_request()?;
+                Some(ExplorerCommand::Refresh { context, location })
+            })
+            .collect()
+    }
+
     pub(crate) fn begin_active_location_load(&mut self) -> Option<ExplorerCommand> {
         let location = self.tabs.active_tab().history.current()?.location.clone();
         self.begin_active_navigation(location, false)
@@ -9571,12 +9618,69 @@ impl AppViewState {
             tab_id: tab.id,
             generation: tab.generation,
             nonce: explorer_common::RequestId::new(),
+            empty_recycle_bin: false,
         });
         self.permanent_delete_confirmation_focus = PermanentDeleteDialogTarget::Delete;
         true
     }
 
+    /// Linux in-window mode has no Shell to confirm "Empty Recycle Bin", so the app asks first,
+    /// counting every listed trash row. Returns `false` outside the trash or when it is empty.
+    pub(crate) fn begin_empty_recycle_bin_confirmation(&mut self) -> bool {
+        if self.permanent_delete_confirmation.is_some() || !self.active_is_recycle_bin() {
+            return false;
+        }
+        let tab = self.tabs.active_tab();
+        let items = tab
+            .visible_snapshot()
+            .map(|snapshot| {
+                snapshot
+                    .entries()
+                    .iter()
+                    .map(|entry| ItemDescriptor {
+                        id: entry.id.clone(),
+                        location: entry.location.clone(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if items.is_empty() {
+            return false;
+        }
+        self.permanent_delete_confirmation = Some(PermanentDeleteConfirmation {
+            items,
+            tab_id: tab.id,
+            generation: tab.generation,
+            nonce: explorer_common::RequestId::new(),
+            empty_recycle_bin: true,
+        });
+        self.permanent_delete_confirmation_focus = PermanentDeleteDialogTarget::Delete;
+        true
+    }
+
+    pub(crate) fn permanent_delete_confirmation_empties_recycle_bin(&self) -> bool {
+        self.permanent_delete_confirmation
+            .as_ref()
+            .is_some_and(|confirmation| confirmation.empty_recycle_bin)
+    }
+
+    /// Consumes a confirmed "Empty Recycle Bin" and returns the service's `empty` verb request.
+    pub(crate) fn confirm_empty_recycle_bin(&mut self, owner_window: u64) -> Option<ExplorerCommand> {
+        if !self.permanent_delete_confirmation_empties_recycle_bin() {
+            return None;
+        }
+        let confirmation = self.permanent_delete_confirmation.take()?;
+        let tab = self.tabs.active_tab();
+        if tab.id != confirmation.tab_id || tab.generation != confirmation.generation {
+            return None;
+        }
+        self.begin_empty_recycle_bin_request(owner_window)
+    }
+
     pub(crate) fn confirm_permanent_delete(&mut self) -> Option<FileOperationRequest> {
+        if self.permanent_delete_confirmation_empties_recycle_bin() {
+            return None;
+        }
         let confirmation = self.permanent_delete_confirmation.take()?;
         let tab = self.tabs.active_tab();
         if tab.id != confirmation.tab_id || tab.generation != confirmation.generation {
@@ -25480,6 +25584,50 @@ mod tests {
         assert!(state.set_more_menu_focus(2));
         assert_eq!(state.more_menu_index(), 2);
         assert!(!state.set_more_menu_focus(11));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_home_never_lists_raw_namespace_root_names() {
+        let mut state = AppViewState::with_initial_location(explorer_model::HistoryEntry::new(
+            explorer_model::LocationDescriptor::synthetic(explorer_model::SyntheticRoot::Home),
+            "Home",
+        ));
+        let home =
+            explorer_model::LocationDescriptor::synthetic(explorer_model::SyntheticRoot::Home);
+        assert!(
+            !state.record_recent_location(home.clone(), home.editable_text(), 100),
+            "Home is a view of the recents, not one of them"
+        );
+        // A recent recorded by an older build with the raw parsing name as its label.
+        let this_pc =
+            explorer_model::LocationDescriptor::ParsingName("shell:MyComputerFolder".to_owned());
+        assert!(state.record_recent_location(this_pc.clone(), this_pc.editable_text(), 100));
+        assert!(state.record_recent_location(
+            explorer_model::LocationDescriptor::file_system("/home/u/專案"),
+            "專案".to_owned(),
+            101,
+        ));
+        std::sync::Arc::make_mut(&mut state.recent_items).record(
+            explorer_model::ShellIdentity {
+                stable_id: explorer_model::ShellItemId::from_provider_bytes(
+                    home.editable_text().into_bytes(),
+                )
+                    .expect("id"),
+                descriptor: home,
+                display_name: "super-explorer:home".to_owned(),
+                parsing_name: None,
+                serializable: true,
+                nonserializable_reason: None,
+            },
+            102,
+        );
+        let names = state
+            .synthetic_root_entries(explorer_model::SyntheticRoot::Home, 110)
+            .into_iter()
+            .map(|entry| entry.display_name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["專案", state.catalog().t("nav-this-pc").as_str()]);
     }
 
     #[test]

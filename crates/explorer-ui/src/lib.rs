@@ -598,6 +598,9 @@ fn remote_context_menu_command_dismisses(action: &ExplorerAction) -> bool {
             | ExplorerAction::ExtractSelectedHere
             | ExplorerAction::CloseSelectedLockOwners
             | ExplorerAction::OpenNavigationInNewTab { .. }
+            | ExplorerAction::RestoreSelected
+            | ExplorerAction::RequestPermanentDelete
+            | ExplorerAction::EmptyRecycleBin
     )
 }
 
@@ -2622,6 +2625,14 @@ impl ExplorerRoot {
     /// Draws local file context menus in-window instead of asking the platform Shell (Linux).
     pub fn enable_in_window_local_context_menus(&mut self) {
         self.state.set_in_window_local_context_menus(true);
+    }
+
+    /// Re-lists restored Home / Quick access / Favorites tabs once the locale, pins and bookmarks
+    /// are configured (they were listed while the window was being built).
+    pub fn refresh_ui_local_listings(&mut self) {
+        for command in self.state.begin_ui_local_listing_refreshes() {
+            self.submit_command(command);
+        }
     }
 
     pub fn attach_command_prompt_launcher(&mut self, launcher: CommandPromptLauncher) {
@@ -10152,6 +10163,13 @@ impl ExplorerRoot {
                     .and_then(|path| path.file_name())
                     .map(|name| name.to_string_lossy().into_owned())
                     .filter(|name| !name.is_empty())
+                    .or_else(|| {
+                        // Linux: "This PC" / "Recycle Bin", not their raw parsing names.
+                        cfg!(target_os = "linux")
+                            .then(|| navigation_pane::namespace_root_label(location))
+                            .flatten()
+                            .map(|(key, _)| self.state.catalog().t(key))
+                    })
                     .unwrap_or_else(|| location.editable_text());
                 let _ = self
                     .state
@@ -10517,7 +10535,10 @@ impl ExplorerRoot {
             }
         }
         if action == ExplorerAction::RecycleDeleteSelected {
-            if self.state.selected_items_include_remote() {
+            // Linux trash rows are already trashed: Delete removes them for good, after asking.
+            let in_linux_trash =
+                self.state.in_window_local_context_menus() && self.state.active_is_recycle_bin();
+            if self.state.selected_items_include_remote() || in_linux_trash {
                 let _ = self.state.begin_permanent_delete_confirmation();
             } else if let Some(request) = self.state.recycle_selected_request() {
                 self.execute_file_operation(request);
@@ -10532,6 +10553,14 @@ impl ExplorerRoot {
             self.execute_file_operation(request);
         }
         if action == ExplorerAction::ConfirmPermanentDelete
+            && self.state.permanent_delete_confirmation_empties_recycle_bin()
+        {
+            let (owner_window, _, _) =
+                chrome::context_menu_coordinates(gpui::point(px(0.0), px(0.0)), window);
+            if let Some(command) = self.state.confirm_empty_recycle_bin(owner_window) {
+                self.submit_command(command);
+            }
+        } else if action == ExplorerAction::ConfirmPermanentDelete
             && let Some(request) = self.state.confirm_permanent_delete()
         {
             self.execute_file_operation(request);
@@ -10719,6 +10748,11 @@ impl ExplorerRoot {
                     self.state.begin_extract_here_request(owner_window)
                 }
                 ExplorerAction::RestoreSelected => self.state.begin_restore_request(owner_window),
+                // Linux has no Shell confirmation, so the app's dialog asks before the verb runs.
+                ExplorerAction::EmptyRecycleBin if self.state.in_window_local_context_menus() => {
+                    let _ = self.state.begin_empty_recycle_bin_confirmation();
+                    None
+                }
                 ExplorerAction::EmptyRecycleBin => {
                     self.state.begin_empty_recycle_bin_request(owner_window)
                 }
@@ -14553,6 +14587,9 @@ mod tests {
             ExplorerAction::CopySelectedPaths,
             ExplorerAction::AddSelectedToBookmarks,
             ExplorerAction::ShowPropertiesSelected,
+            ExplorerAction::RestoreSelected,
+            ExplorerAction::RequestPermanentDelete,
+            ExplorerAction::EmptyRecycleBin,
         ] {
             assert!(remote_context_menu_command_dismisses(&action));
         }
@@ -19009,6 +19046,63 @@ mod tests {
             tab.visible_snapshot().map(|value| value.entries().len()),
             Some(1)
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn restored_home_relists_after_the_locale_and_pins_are_configured() {
+        let mut root = ExplorerRoot::new(UiTokens::default());
+        root.configure_locale(
+            explorer_model::AppLocale::ZhTw,
+            None,
+            explorer_model::AppLocale::ZhTw,
+        );
+        let this_pc =
+            explorer_model::LocationDescriptor::ParsingName("shell:MyComputerFolder".to_owned());
+        assert!(
+            root.state
+                .record_recent_location(this_pc.clone(), this_pc.editable_text(), now_seconds())
+        );
+        let command = root
+            .state
+            .begin_active_navigation(
+                explorer_model::LocationDescriptor::synthetic(explorer_model::SyntheticRoot::Home),
+                false,
+            )
+            .expect("home navigation");
+        assert!(root.submit_command(command));
+        let names = |root: &ExplorerRoot| {
+            root.state
+                .tabs()
+                .active_tab()
+                .visible_snapshot()
+                .map(|snapshot| {
+                    snapshot
+                        .entries()
+                        .iter()
+                        .map(|entry| entry.display_name.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(names(&root), ["本機"]);
+
+        root.configure_locale(explorer_model::AppLocale::En, None, explorer_model::AppLocale::En);
+        root.configure_quick_access(vec![explorer_model::PersistedQuickAccessPin {
+            location: explorer_model::LocationDescriptor::file_system("/srv/pinned"),
+            display_name: "pinned".to_owned(),
+            order: 0,
+        }]);
+        root.refresh_ui_local_listings();
+        let mut relisted = names(&root);
+        relisted.sort();
+        assert_eq!(relisted, ["This PC", "pinned"]);
+    }
+
+    fn now_seconds() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |value| value.as_secs())
     }
 
     #[test]

@@ -236,3 +236,5 @@ dialog-group-name = Nhóm: { $value }
 dialog-link-target = Đích liên kết: { $value }
 dialog-link-target-missing = (không tồn tại)
 dialog-permissions-owner-only = Chỉ chủ sở hữu mới có thể thay đổi các quyền này.
+dialog-empty-recycle-bin-prompt = Permanently delete all items in the Recycle Bin ({ $count })? This action cannot be undone.
+dialog-empty-recycle-bin-aria = Empty Recycle Bin

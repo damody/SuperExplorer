@@ -291,3 +291,5 @@ a11y-column-row = Item
 a11y-column-divider = Redimensionar coluna
 a11y-column-preview = Pré-visualização integrada
 menu-theme = Tema
+menu-restore-from-trash = Restore
+menu-empty-recycle-bin = Empty Recycle Bin

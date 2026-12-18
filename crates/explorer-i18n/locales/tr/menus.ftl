@@ -291,3 +291,5 @@ a11y-column-row = Öğe
 a11y-column-divider = Sütun genişliğini değiştir
 a11y-column-preview = Tümleşik önizleme
 menu-theme = Tema
+menu-restore-from-trash = Restore
+menu-empty-recycle-bin = Empty Recycle Bin

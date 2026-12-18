@@ -39,6 +39,9 @@ pub(crate) struct LinuxContextMenuState {
     pub(crate) close_lock_owners: bool,
     /// Set for navigation-pane menus: commands act on this folder, not the file selection.
     pub(crate) navigation_location: Option<explorer_model::LocationDescriptor>,
+    /// The target lives in the trash view: restore / permanently delete / empty instead of the
+    /// file commands.
+    pub(crate) trash: bool,
 }
 
 impl LinuxContextMenuState {
@@ -58,6 +61,12 @@ impl LinuxContextMenuState {
                 .any(|suffix| name.ends_with(suffix))
             })
     }
+}
+
+/// The trash view (`shell:RecycleBinFolder`), whose rows are the stored `…/Trash/files` items.
+pub(crate) fn is_recycle_bin_location(location: &explorer_model::LocationDescriptor) -> bool {
+    matches!(location, explorer_model::LocationDescriptor::ParsingName(value)
+        if value.eq_ignore_ascii_case("shell:RecycleBinFolder"))
 }
 
 #[cfg(target_os = "linux")]
@@ -110,8 +119,11 @@ impl AppViewState {
             }
             explorer_model::ShellContextMenuTarget::Background { parent } => (parent, &[][..]),
         };
-        let Some(parent_path) = parent.path() else {
-            return false;
+        let trash = is_recycle_bin_location(parent);
+        let parent_path = match parent.path() {
+            Some(path) => Some(path.to_path_buf()),
+            None if trash => None,
+            None => return false,
         };
         let paths = items
             .iter()
@@ -125,14 +137,14 @@ impl AppViewState {
             .iter()
             .any(|item| self.context_lock_owner_items.contains(&item.id));
         let item_is_container = paths.len() == 1 && paths[0].is_dir();
-        let terminal_directory = if background {
-            Some(parent_path.to_path_buf())
-        } else if item_is_container {
+        let terminal_directory = if trash {
+            None
+        } else if item_is_container && !background {
             Some(paths[0].clone())
         } else {
-            Some(parent_path.to_path_buf())
+            parent_path
         };
-        let open_with = if background || item_is_container {
+        let open_with = if background || item_is_container || trash {
             Vec::new()
         } else {
             open_with_choices(&paths)
@@ -153,6 +165,7 @@ impl AppViewState {
             open_with_expanded: false,
             set_default: false,
             navigation_location: None,
+            trash,
         });
         true
     }
@@ -181,6 +194,7 @@ impl AppViewState {
             extractable: false,
             close_lock_owners: false,
             navigation_location: Some(location),
+            trash: false,
         });
     }
 
@@ -288,6 +302,127 @@ mod tests {
         assert_eq!(
             menu.terminal_directory.as_deref(),
             Some(std::path::Path::new("/usr"))
+        );
+    }
+
+    fn trash_location() -> explorer_model::LocationDescriptor {
+        explorer_model::LocationDescriptor::ParsingName("shell:RecycleBinFolder".to_owned())
+    }
+
+    /// Linux mode showing the trash with one row per name, rows stored under a fake trash.
+    fn trash_state(names: &[&str]) -> AppViewState {
+        let mut state = AppViewState::with_initial_location(explorer_model::HistoryEntry::new(
+            trash_location(),
+            "Recycle Bin",
+        ));
+        state.set_in_window_local_context_menus(true);
+        let command = state.begin_active_location_load().expect("load command");
+        let context = command.context().expect("context").clone();
+        let _ = state.apply_service_event(explorer_model::ExplorerEvent::LocationResolved {
+            context: context.clone(),
+            metadata: explorer_model::LocationMetadata {
+                descriptor: trash_location(),
+                display_title: "Recycle Bin".to_owned(),
+                can_go_up: false,
+                can_write: false,
+            },
+        });
+        let entries = names
+            .iter()
+            .map(|name| explorer_model::FileEntry {
+                id: explorer_model::ShellItemId::from_provider_bytes(name.as_bytes().to_vec())
+                    .expect("id"),
+                display_name: (*name).to_owned(),
+                location: explorer_model::LocationDescriptor::file_system(format!(
+                    "/home/u/.local/share/Trash/files/{name}"
+                )),
+                is_container: false,
+                metadata: explorer_model::FileEntryMetadata {
+                    namespace_capabilities: explorer_model::NamespaceCapabilities::from_public_bits(
+                        explorer_model::NamespaceCapabilities::RESTORE
+                            | explorer_model::NamespaceCapabilities::DELETE
+                            | explorer_model::NamespaceCapabilities::COPY
+                            | explorer_model::NamespaceCapabilities::CONTEXT_MENU,
+                    ),
+                    ..Default::default()
+                },
+            })
+            .collect();
+        let _ = state.apply_service_event(explorer_model::ExplorerEvent::DirectoryBatch {
+            context: context.clone(),
+            entries,
+        });
+        let _ =
+            state.apply_service_event(explorer_model::ExplorerEvent::DirectoryFinished { context });
+        state
+    }
+
+    #[test]
+    fn trash_rows_and_background_open_the_trash_menu() {
+        let mut state = trash_state(&["a.txt", "b.txt"]);
+        assert!(state.select_row(0));
+        let id = explorer_model::ShellItemId::from_provider_bytes(b"a.txt".to_vec()).unwrap();
+        assert!(
+            state
+                .begin_context_menu_request(Some(id), 7, 1, 2, 30.0, 40.0, true, false)
+                .is_none(),
+            "drawn in-window, never the unsupported Shell popup"
+        );
+        let menu = state.linux_context_menu().expect("trash item menu");
+        assert!(menu.trash && !menu.background);
+        assert_eq!(
+            menu.paths,
+            [PathBuf::from("/home/u/.local/share/Trash/files/a.txt")]
+        );
+        assert!(menu.terminal_directory.is_none() && menu.open_with.is_empty());
+        let Some(explorer_model::ExplorerCommand::ShowContextMenu { request, .. }) =
+            state.begin_restore_request(9)
+        else {
+            panic!("restore crosses the service boundary as the undelete verb");
+        };
+        assert_eq!(request.requested_verb.as_deref(), Some("undelete"));
+
+        state.close_remote_context_menu();
+        assert!(
+            state
+                .begin_context_menu_request(None, 7, 1, 2, 30.0, 40.0, true, false)
+                .is_none()
+        );
+        let menu = state.linux_context_menu().expect("trash background menu");
+        assert!(menu.trash && menu.background);
+    }
+
+    #[test]
+    fn empty_trash_asks_first_and_confirm_sends_the_empty_verb() {
+        let mut state = trash_state(&["a.txt", "b.txt", "c.txt"]);
+        assert!(state.begin_empty_recycle_bin_confirmation());
+        assert_eq!(state.permanent_delete_confirmation_count(), Some(3));
+        assert!(state.permanent_delete_confirmation_empties_recycle_bin());
+        assert!(
+            state.confirm_permanent_delete().is_none(),
+            "emptying never turns into a per-item delete"
+        );
+        assert!(state.cancel_permanent_delete_confirmation());
+        assert!(state.confirm_empty_recycle_bin(5).is_none(), "cancel sends nothing");
+
+        assert!(state.begin_empty_recycle_bin_confirmation());
+        let Some(explorer_model::ExplorerCommand::ShowContextMenu { request, .. }) =
+            state.confirm_empty_recycle_bin(5)
+        else {
+            panic!("confirmed empty sends the service verb");
+        };
+        assert_eq!(request.requested_verb.as_deref(), Some("empty"));
+        assert!(matches!(
+            request.target,
+            explorer_model::ShellContextMenuTarget::Background { ref parent }
+                if *parent == trash_location()
+        ));
+        assert_eq!(state.permanent_delete_confirmation_count(), None);
+
+        let mut empty = trash_state(&[]);
+        assert!(
+            !empty.begin_empty_recycle_bin_confirmation(),
+            "nothing to confirm in an empty trash"
         );
     }
 

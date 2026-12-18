@@ -291,3 +291,5 @@ a11y-column-row = 項目
 a11y-column-divider = 列の幅を変更
 a11y-column-preview = 統合プレビュー
 menu-theme = テーマ
+menu-restore-from-trash = 元に戻す
+menu-empty-recycle-bin = ごみ箱を空にする

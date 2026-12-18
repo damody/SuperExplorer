@@ -982,6 +982,28 @@ fn shared_navigation_items(
     items
 }
 
+/// Catalog key and icon of the namespace roots that have no file-system path (Home, Quick
+/// access, Favorites, This PC, Recycle Bin), so they never surface as raw parsing names.
+pub fn namespace_root_label(location: &LocationDescriptor) -> Option<(&'static str, NavigationIcon)> {
+    if let Some(root) = location.synthetic_root() {
+        return Some(match root {
+            SyntheticRoot::Home => ("nav-home", NavigationIcon::Home),
+            SyntheticRoot::QuickAccess => ("nav-quick-access", NavigationIcon::QuickAccess),
+            SyntheticRoot::Favorites => ("nav-favorites", NavigationIcon::Favorites),
+        });
+    }
+    let LocationDescriptor::ParsingName(value) = location else {
+        return None;
+    };
+    if value.eq_ignore_ascii_case("shell:MyComputerFolder") {
+        Some(("nav-this-pc", NavigationIcon::Computer))
+    } else if value.eq_ignore_ascii_case("shell:RecycleBinFolder") {
+        Some(("nav-recycle-bin", NavigationIcon::RecycleBin))
+    } else {
+        None
+    }
+}
+
 pub fn is_selected(item: &NavigationItem, current: Option<&LocationDescriptor>) -> bool {
     match (item.location.as_ref(), current) {
         (
@@ -1457,6 +1479,28 @@ mod tests {
             "unremembered computers may still appear from Shell enumeration"
         );
         configure_network_navigation_places(Vec::new());
+    }
+
+    #[test]
+    fn namespace_roots_have_catalog_labels_instead_of_parsing_names() {
+        let label = |location: LocationDescriptor| namespace_root_label(&location).map(|(key, _)| key);
+        assert_eq!(
+            label(LocationDescriptor::synthetic(SyntheticRoot::Home)),
+            Some("nav-home")
+        );
+        assert_eq!(
+            label(LocationDescriptor::ParsingName("shell:MyComputerFolder".into())),
+            Some("nav-this-pc")
+        );
+        assert_eq!(
+            label(LocationDescriptor::ParsingName("SHELL:RecycleBinFolder".into())),
+            Some("nav-recycle-bin")
+        );
+        assert_eq!(label(LocationDescriptor::file_system("/home")), None);
+        assert_eq!(
+            label(LocationDescriptor::ParsingName("shell:Downloads".into())),
+            None
+        );
     }
 
     #[test]

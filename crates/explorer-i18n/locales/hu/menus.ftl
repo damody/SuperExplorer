@@ -291,3 +291,5 @@ a11y-column-row = Elem
 a11y-column-divider = Oszlopszélesség módosítása
 a11y-column-preview = Integrált előnézet
 menu-theme = Téma
+menu-restore-from-trash = Restore
+menu-empty-recycle-bin = Empty Recycle Bin

@@ -291,3 +291,5 @@ a11y-column-row = Mục
 a11y-column-divider = Đổi độ rộng cột
 a11y-column-preview = Xem trước tích hợp
 menu-theme = Giao diện
+menu-restore-from-trash = Restore
+menu-empty-recycle-bin = Empty Recycle Bin

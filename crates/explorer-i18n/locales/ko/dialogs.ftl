@@ -236,3 +236,5 @@ dialog-group-name = 그룹: { $value }
 dialog-link-target = 링크 대상: { $value }
 dialog-link-target-missing = (없음)
 dialog-permissions-owner-only = 소유자만 이 권한을 변경할 수 있습니다.
+dialog-empty-recycle-bin-prompt = Permanently delete all items in the Recycle Bin ({ $count })? This action cannot be undone.
+dialog-empty-recycle-bin-aria = Empty Recycle Bin

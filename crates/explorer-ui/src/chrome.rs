@@ -1042,6 +1042,9 @@ impl RenderOnce for ExplorerWindow {
         let permanent_delete_count = self.state.permanent_delete_confirmation_count();
         let permanent_delete_focus = self.state.permanent_delete_confirmation_focus();
         let permanent_delete_is_gdrive = self.state.selected_items_include_gdrive();
+        let permanent_delete_empties_recycle_bin = self
+            .state
+            .permanent_delete_confirmation_empties_recycle_bin();
         let transfer_panel_dismiss = self
             .state
             .transfer_panel_open()
@@ -1446,6 +1449,7 @@ impl RenderOnce for ExplorerWindow {
                     self.state.catalog(),
                     count,
                     permanent_delete_is_gdrive,
+                    permanent_delete_empties_recycle_bin,
                     permanent_delete_focus
                         .unwrap_or(crate::actions::PermanentDeleteDialogTarget::Delete),
                     self.on_action.clone(),
@@ -5620,16 +5624,21 @@ fn permanent_delete_confirmation_dialog(
     catalog: Catalog,
     item_count: usize,
     gdrive_trash: bool,
+    empty_recycle_bin: bool,
     focused_target: crate::actions::PermanentDeleteDialogTarget,
     on_action: Option<ActionCallback>,
 ) -> impl IntoElement {
     let count = item_count as i64;
-    let message = if gdrive_trash {
+    let message = if empty_recycle_bin {
+        t_count(catalog, "dialog-empty-recycle-bin-prompt", count)
+    } else if gdrive_trash {
         t_count(catalog, "dialog-gdrive-trash-prompt", count)
     } else {
         t_count(catalog, "dialog-permanent-delete-prompt", count)
     };
-    let aria = if gdrive_trash {
+    let aria = if empty_recycle_bin {
+        t_count(catalog, "dialog-empty-recycle-bin-aria", count)
+    } else if gdrive_trash {
         t_count(catalog, "dialog-gdrive-trash-aria", count)
     } else {
         t_count(catalog, "dialog-permanent-delete-aria", count)
@@ -11183,10 +11192,19 @@ impl RenderOnce for BreadcrumbAddressEditor {
                 | explorer_model::AddressBarMode::NavigationError
         ) {
             let window_width = f32::from(window.bounds().size.width);
+            let local_heading = breadcrumb_linux_namespace_heading(
+                self.state
+                    .tabs()
+                    .active_tab()
+                    .history
+                    .current()
+                    .map(|entry| &entry.location),
+            );
             return breadcrumb_browse_field(
                 self.tokens,
                 self.state.catalog(),
                 address,
+                local_heading,
                 window_width,
                 self.menu_focus,
                 self.shell_icons,
@@ -11249,6 +11267,7 @@ fn breadcrumb_browse_field(
     tokens: UiTokens,
     catalog: Catalog,
     address: explorer_model::AddressBarState,
+    local_heading: Option<(&'static str, crate::navigation_pane::NavigationIcon)>,
     window_width: f32,
     menu_focus: Option<gpui::FocusHandle>,
     shell_icons: SharedShellIcons,
@@ -11270,7 +11289,8 @@ fn breadcrumb_browse_field(
     let remote_heading = address
         .resolved_ancestry
         .iter()
-        .find_map(|segment| breadcrumb_remote_heading(&segment.location));
+        .find_map(|segment| breadcrumb_remote_heading(&segment.location))
+        .or(local_heading);
     let (hidden_ancestry, visible_ancestry) = breadcrumb_ancestry_partition(
         address
             .resolved_ancestry
@@ -11963,6 +11983,18 @@ fn breadcrumb_child_overlay(
     .with_priority(100)
 }
 
+/// Linux: Home, Quick access, Favorites and the trash have no ancestry, so the address bar names
+/// the view itself instead of falling back to "This PC". Windows keeps the Shell's breadcrumbs.
+fn breadcrumb_linux_namespace_heading(
+    location: Option<&explorer_model::LocationDescriptor>,
+) -> Option<(&'static str, crate::navigation_pane::NavigationIcon)> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    crate::navigation_pane::namespace_root_label(location?)
+        .filter(|(key, _)| *key != "nav-this-pc")
+}
+
 fn breadcrumb_remote_heading(
     location: &explorer_model::LocationDescriptor,
 ) -> Option<(&'static str, crate::navigation_pane::NavigationIcon)> {
@@ -12296,6 +12328,12 @@ fn localized_search_placeholder(
         .and_then(std::ffi::OsStr::to_str)
         .map(str::trim)
         .filter(|name| !name.is_empty());
+    // Linux: Home / Quick access / Recycle Bin have no ancestry of their own, so a stale
+    // breadcrumb would otherwise name the previous place ("Search This PC" on Home).
+    let linux_namespace_root = cfg!(target_os = "linux")
+        .then(|| current.and_then(|entry| crate::navigation_pane::namespace_root_label(&entry.location)))
+        .flatten()
+        .map(|(key, _)| catalog.t(key));
     let breadcrumb_leaf = address
         .resolved_ancestry
         .last()
@@ -12305,6 +12343,7 @@ fn localized_search_placeholder(
         .map(|entry| entry.display_title.trim())
         .filter(|name| !name.is_empty());
     let folder_name = committed_path_leaf
+        .or(linux_namespace_root.as_deref())
         .or(breadcrumb_leaf)
         .or(committed_title)
         .unwrap_or(address_title);
@@ -21950,6 +21989,43 @@ mod tests {
             )),
             "搜尋 下載"
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_namespace_roots_name_themselves_in_the_address_bar_and_search_hint() {
+        let catalog = explorer_i18n::Catalog::new(explorer_i18n::AppLocale::En);
+        let home = explorer_model::HistoryEntry::new(
+            explorer_model::LocationDescriptor::synthetic(explorer_model::SyntheticRoot::Home),
+            "Home",
+        );
+        // The ancestry still holds the previous place, as it does after leaving This PC.
+        let stale = explorer_model::AddressBarState::for_entry(&explorer_model::HistoryEntry::new(
+            explorer_model::LocationDescriptor::file_system("/home/u/old"),
+            "old",
+        ));
+        assert_eq!(
+            strip_isolates(&localized_search_placeholder(Some(&home), "This PC", &stale, catalog)),
+            "Search Home"
+        );
+        let heading = |location: explorer_model::LocationDescriptor| {
+            super::breadcrumb_linux_namespace_heading(Some(&location)).map(|(key, _)| key)
+        };
+        assert_eq!(heading(home.location.clone()), Some("nav-home"));
+        assert_eq!(
+            heading(explorer_model::LocationDescriptor::ParsingName(
+                "shell:RecycleBinFolder".to_owned()
+            )),
+            Some("nav-recycle-bin")
+        );
+        assert_eq!(
+            heading(explorer_model::LocationDescriptor::ParsingName(
+                "shell:MyComputerFolder".to_owned()
+            )),
+            None,
+            "This PC keeps the regular root segment"
+        );
+        assert_eq!(heading(explorer_model::LocationDescriptor::file_system("/tmp")), None);
     }
 
     fn sortable_entry(

@@ -1,7 +1,8 @@
 //! Linux has no Shell context-menu handlers: the popup itself is drawn by GPUI in explorer-ui
 //! (open, open with, cut/copy/paste, rename, delete, compress/extract, terminal, properties).
 //! This module only executes the canonical verbs the UI sends without a popup
-//! (`requested_verb`): compress to ZIP and extract here. Everything else reports Unsupported.
+//! (`requested_verb`): compress to ZIP, extract here, and the trash's restore (`undelete`) and
+//! empty (`empty`, confirmed by the UI first). Everything else reports Unsupported.
 
 use std::{
     fs,
@@ -22,6 +23,10 @@ use crate::{errors::unsupported, service::ServiceContext};
 pub const COMPRESS_TO_ZIP_VERB: &str = "Windows.CompressToZip";
 /// Linux-only verb: extract each selected archive into a sibling folder.
 pub const EXTRACT_HERE_VERB: &str = "superexplorer.extract";
+/// Canonical verb of the Recycle Bin's "Restore" command.
+pub const RESTORE_VERB: &str = "undelete";
+/// Canonical verb of the Recycle Bin's "Empty Recycle Bin" command.
+pub const EMPTY_TRASH_VERB: &str = "empty";
 
 pub(crate) fn show_context_menu(
     service: &Arc<ServiceContext>,
@@ -32,6 +37,9 @@ pub(crate) fn show_context_menu(
         // The UI draws local Linux menus itself and never asks the service for a popup.
         return Err(unsupported("show context menu", "GPUI menu in explorer-ui"));
     };
+    if let Some(job) = trash_verb_job(verb, &request.target) {
+        return spawn_verb_job(service, context, "shell-linux-trash", job);
+    }
     let ShellContextMenuTarget::Items { parent, items } = &request.target else {
         return Err(unsupported(verb_operation(verb), "background verbs"));
     };
@@ -48,7 +56,7 @@ pub(crate) fn show_context_menu(
     if paths.is_empty() || paths.len() != items.len() {
         return Err(unsupported(verb_operation(verb), "non-filesystem items"));
     }
-    let job: Box<dyn FnOnce() -> Result<(), ExplorerError> + Send> = match verb {
+    let job: VerbJob = match verb {
         COMPRESS_TO_ZIP_VERB => Box::new(move || compress_to_zip(&parent, &paths).map(|_| ())),
         EXTRACT_HERE_VERB => Box::new(move || {
             for archive in &paths {
@@ -63,10 +71,21 @@ pub(crate) fn show_context_menu(
             ));
         }
     };
+    spawn_verb_job(service, context, "shell-linux-archive", job)
+}
+
+type VerbJob = Box<dyn FnOnce() -> Result<(), ExplorerError> + Send>;
+
+fn spawn_verb_job(
+    service: &Arc<ServiceContext>,
+    context: &RequestContext,
+    thread_name: &str,
+    job: VerbJob,
+) -> Result<(), ExplorerError> {
     let service = Arc::clone(service);
     let context = context.clone();
     std::thread::Builder::new()
-        .name("shell-linux-archive".to_owned())
+        .name(thread_name.to_owned())
         .spawn(move || {
             let outcome = match job() {
                 Ok(()) => ContextMenuOutcome::Invoked { command_offset: 0 },
@@ -74,14 +93,55 @@ pub(crate) fn show_context_menu(
             };
             service.publish(ExplorerEvent::ContextMenuFinished { context, outcome });
         })
-        .map_err(|error| archive_error("start archive worker", &error))?;
+        .map_err(|error| archive_error("start context menu worker", &error))?;
     Ok(())
+}
+
+/// Restore of trashed items and emptying the trash. `None` leaves the request to the other verbs.
+fn trash_verb_job(verb: &str, target: &ShellContextMenuTarget) -> Option<VerbJob> {
+    match (verb, target) {
+        (RESTORE_VERB, ShellContextMenuTarget::Items { items, .. }) => {
+            let paths = items
+                .iter()
+                .filter_map(|item| item.location.path().map(Path::to_path_buf))
+                .collect::<Vec<_>>();
+            if paths.is_empty()
+                || paths.len() != items.len()
+                || !paths.iter().all(|path| crate::trash::is_trashed_item(path))
+            {
+                return None;
+            }
+            Some(Box::new(move || {
+                first_error(crate::trash::restore_from_trash(&paths).into_iter().filter_map(Result::err))
+            }))
+        }
+        (EMPTY_TRASH_VERB, ShellContextMenuTarget::Background { parent })
+            if crate::trash::is_trash_location(parent) =>
+        {
+            Some(Box::new(|| first_error(crate::trash::empty_trash())))
+        }
+        _ => None,
+    }
+}
+
+/// Reports the first per-item failure; the rest are logged.
+fn first_error(errors: impl IntoIterator<Item = ExplorerError>) -> Result<(), ExplorerError> {
+    let mut errors = errors.into_iter();
+    let Some(first) = errors.next() else {
+        return Ok(());
+    };
+    for error in errors {
+        tracing::warn!(%error, "trash operation failed for another item");
+    }
+    Err(first)
 }
 
 fn verb_operation(verb: &str) -> &'static str {
     match verb {
         COMPRESS_TO_ZIP_VERB => "compress to zip",
         EXTRACT_HERE_VERB => "extract here",
+        RESTORE_VERB => "restore from trash",
+        EMPTY_TRASH_VERB => "empty trash",
         "properties" => "properties",
         _ => "context menu verb",
     }

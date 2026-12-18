@@ -291,3 +291,5 @@ a11y-column-level = 栏
 a11y-column-row = 项目
 a11y-column-divider = 调整栏宽
 a11y-column-preview = 集成预览
+menu-restore-from-trash = 还原
+menu-empty-recycle-bin = 清空回收站

@@ -143,6 +143,11 @@ fn adapt_with_places(
             adapted.push(item);
             continue;
         }
+        if item.id == "quick-access" {
+            // Windows marks an empty Quick access unavailable (its pins come from the Shell); on
+            // Linux it is the app's own list and stays reachable, empty or not.
+            item.availability = NavigationItemAvailability::Available;
+        }
         let is_this_pc = item.id == "this-pc";
         adapted.push(item);
         if is_this_pc {
@@ -229,5 +234,11 @@ mod tests {
         assert!(super::super::is_ejectable_mount(&items[this_pc + 2]));
         assert!(ids.contains(&"recycle-bin"));
         assert!(ids.contains(&"home"));
+        let quick_access = items.iter().find(|item| item.id == "quick-access").unwrap();
+        assert_eq!(
+            quick_access.availability,
+            NavigationItemAvailability::Available,
+            "no pins yet must not show the unavailable icon"
+        );
     }
 }

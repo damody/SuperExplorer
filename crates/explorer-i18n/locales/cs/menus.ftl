@@ -291,3 +291,5 @@ a11y-column-row = Položka
 a11y-column-divider = Změnit šířku sloupce
 a11y-column-preview = Integrovaný náhled
 menu-theme = Motiv
+menu-restore-from-trash = Restore
+menu-empty-recycle-bin = Empty Recycle Bin

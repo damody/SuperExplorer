@@ -41,6 +41,9 @@ pub(super) fn linux_menu_sections(
             ),
         ]];
     }
+    if menu.trash {
+        return trash_menu_sections(catalog, menu.background);
+    }
     if menu.background {
         let mut first = vec![command(
             catalog.t("menu-new-folder"),
@@ -172,6 +175,46 @@ pub(super) fn linux_menu_sections(
         Some(ExplorerIcon::Details),
     ));
     vec![open, edit, archive, tail]
+}
+
+/// Trash rows: restore or permanently delete the items; the background empties the trash. Both
+/// destructive commands go through the app's confirmation dialog.
+fn trash_menu_sections(catalog: Catalog, background: bool) -> Vec<Vec<RemoteMenuCommand>> {
+    if background {
+        return vec![vec![RemoteMenuCommand {
+            label: catalog.t("menu-empty-recycle-bin"),
+            action: ExplorerAction::EmptyRecycleBin,
+            icon: Some(ExplorerIcon::Delete),
+            placement: RemoteMenuPlacement::Text,
+            danger: true,
+        }]];
+    }
+    vec![
+        vec![
+            command(
+                catalog.t("menu-restore-from-trash"),
+                ExplorerAction::RestoreSelected,
+                None,
+            ),
+            RemoteMenuCommand {
+                label: catalog.t("menu-permanent-delete"),
+                action: ExplorerAction::RequestPermanentDelete,
+                icon: Some(ExplorerIcon::Delete),
+                placement: RemoteMenuPlacement::Text,
+                danger: true,
+            },
+        ],
+        vec![command(
+            catalog.t("menu-copy"),
+            ExplorerAction::CopySelected,
+            Some(ExplorerIcon::Copy),
+        )],
+        vec![command(
+            catalog.t("menu-properties"),
+            ExplorerAction::ShowPropertiesSelected,
+            Some(ExplorerIcon::Details),
+        )],
+    ]
 }
 
 /// Rows of the "Open with" flyout: applications (default first, marked), then the toggle that
@@ -389,6 +432,7 @@ mod tests {
             set_default: false,
             extractable: true,
             navigation_location: None,
+            trash: false,
         }
     }
 
@@ -459,6 +503,31 @@ mod tests {
             actions(&linux_menu_sections(catalog, &navigation)),
             ["OpenNavigationInNewTab", "OpenTerminalHere"]
         );
+    }
+
+    #[test]
+    fn trash_menus_restore_delete_and_empty_with_confirmation() {
+        let catalog = Catalog::new(explorer_i18n::AppLocale::En);
+        let mut item = menu();
+        item.trash = true;
+        let sections = linux_menu_sections(catalog, &item);
+        assert_eq!(
+            actions(&sections),
+            [
+                "RestoreSelected",
+                "RequestPermanentDelete",
+                "CopySelected",
+                "ShowPropertiesSelected"
+            ]
+        );
+        assert_eq!(sections[0][0].label, "Restore");
+        assert!(sections[0][1].danger);
+        let mut background = item;
+        background.background = true;
+        let sections = linux_menu_sections(catalog, &background);
+        assert_eq!(actions(&sections), ["EmptyRecycleBin"]);
+        assert_eq!(sections[0][0].label, "Empty Recycle Bin");
+        assert!(sections[0][0].danger);
     }
 
     #[test]

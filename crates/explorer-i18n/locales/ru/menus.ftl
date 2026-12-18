@@ -291,3 +291,5 @@ a11y-column-row = Элемент
 a11y-column-divider = Изменить ширину столбца
 a11y-column-preview = Встроенный просмотр
 menu-theme = Тема
+menu-restore-from-trash = Restore
+menu-empty-recycle-bin = Empty Recycle Bin

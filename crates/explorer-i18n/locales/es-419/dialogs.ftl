@@ -252,3 +252,5 @@ dialog-group-name = Grupo: { $value }
 dialog-link-target = Destino del vínculo: { $value }
 dialog-link-target-missing = (no existe)
 dialog-permissions-owner-only = Solo el propietario puede cambiar estos permisos.
+dialog-empty-recycle-bin-prompt = Permanently delete all items in the Recycle Bin ({ $count })? This action cannot be undone.
+dialog-empty-recycle-bin-aria = Empty Recycle Bin

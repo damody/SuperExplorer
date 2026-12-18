@@ -192,3 +192,5 @@ a11y-column-level = 欄
 a11y-column-row = 項目
 a11y-column-divider = 調整欄寬
 a11y-column-preview = 整合預覽
+menu-restore-from-trash = 還原
+menu-empty-recycle-bin = 清空資源回收筒

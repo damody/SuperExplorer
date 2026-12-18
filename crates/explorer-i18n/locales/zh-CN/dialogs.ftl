@@ -240,3 +240,5 @@ dialog-group-name = 组：{ $value }
 dialog-link-target = 链接目标：{ $value }
 dialog-link-target-missing = （不存在）
 dialog-permissions-owner-only = 只有所有者可以更改这些权限。
+dialog-empty-recycle-bin-prompt = 要永久删除回收站中的全部 { $count } 个项目吗？此操作无法撤销。
+dialog-empty-recycle-bin-aria = 清空回收站

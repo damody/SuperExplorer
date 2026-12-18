@@ -7,7 +7,7 @@ use explorer_common::ExplorerError;
 use explorer_linux_fileops::trash::{Trash, TrashedItem};
 use explorer_model::{
     ExplorerEvent, FileEntry, FileOperationKind, LocationDescriptor, LocationMetadata,
-    RequestContext,
+    NamespaceCapabilities, RequestContext,
 };
 
 use crate::service::ServiceContext;
@@ -36,7 +36,7 @@ pub(crate) fn navigate(
         context: context.clone(),
         metadata: LocationMetadata {
             descriptor: location.clone(),
-            display_title: "垃圾桶".to_owned(),
+            display_title: crate::mounts::catalog().t("nav-recycle-bin"),
             can_go_up: false,
             can_write: false,
         },
@@ -67,7 +67,29 @@ fn trash_entry(item: &TrashedItem) -> Option<FileEntry> {
         .original_path
         .parent()
         .map(|parent| parent.display().to_string());
+    entry.metadata.namespace_capabilities = trashed_capabilities(entry.is_container);
     Some(entry)
+}
+
+/// Trashed rows can be opened, copied, restored or deleted for good; renaming, pinning or dropping
+/// into them would detach the stored file from its `.trashinfo`.
+fn trashed_capabilities(is_container: bool) -> NamespaceCapabilities {
+    let mut bits = NamespaceCapabilities::OPEN
+        | NamespaceCapabilities::CONTEXT_MENU
+        | NamespaceCapabilities::COPY
+        | NamespaceCapabilities::DELETE
+        | NamespaceCapabilities::RESTORE
+        | NamespaceCapabilities::PROPERTIES;
+    if !is_container {
+        bits |= NamespaceCapabilities::THUMBNAIL | NamespaceCapabilities::PREVIEW;
+    }
+    NamespaceCapabilities::from_public_bits(bits)
+}
+
+/// Whether `location` is the trash view (`shell:RecycleBinFolder`).
+pub(crate) fn is_trash_location(location: &LocationDescriptor) -> bool {
+    matches!(location, LocationDescriptor::ParsingName(value)
+        if value.eq_ignore_ascii_case(explorer_linux_system::namespace::TRASH_PARSING_NAME))
 }
 
 /// Moves trashed items (given by their `…/Trash/files/<name>` path) back to where they came from.

@@ -146,3 +146,5 @@ dialog-group-name = 群組：{ $value }
 dialog-link-target = 連結目標：{ $value }
 dialog-link-target-missing = （不存在）
 dialog-permissions-owner-only = 只有擁有者可以變更這些權限。
+dialog-empty-recycle-bin-prompt = 要永久刪除資源回收筒中的全部 { $count } 個項目嗎？此動作無法復原。
+dialog-empty-recycle-bin-aria = 清空資源回收筒

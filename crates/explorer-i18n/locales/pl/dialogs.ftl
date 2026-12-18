@@ -264,3 +264,5 @@ dialog-group-name = Grupa: { $value }
 dialog-link-target = Cel łącza: { $value }
 dialog-link-target-missing = (brak)
 dialog-permissions-owner-only = Tylko właściciel może zmienić te uprawnienia.
+dialog-empty-recycle-bin-prompt = Permanently delete all items in the Recycle Bin ({ $count })? This action cannot be undone.
+dialog-empty-recycle-bin-aria = Empty Recycle Bin
