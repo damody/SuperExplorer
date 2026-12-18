@@ -209,6 +209,10 @@ impl Drop for VirtualMaterializationStoreV1 {
 }
 
 const SEVEN_Z_PROVIDER_V1: &str = "rust-7z:resource";
+/// Generations of the app-owned archive clipboard (Linux); kept far above the platform
+/// clipboard's own counter so the two never collide.
+#[cfg(not(windows))]
+static VIRTUAL_CLIPBOARD_GENERATION_V1: AtomicU64 = AtomicU64::new(1 << 48);
 const MAX_VIRTUAL_MATERIALIZATION_BYTES_V1: u64 = 512 * 1024 * 1024;
 static VIRTUAL_MATERIALIZATION_NONCE_V1: AtomicU64 = AtomicU64::new(1);
 
@@ -715,12 +719,27 @@ impl BrokeredExplorerService {
         context: explorer_model::RequestContext,
         key: explorer_model::ShellIconKey,
     ) -> Result<(), ExplorerServiceError> {
-        let (_, entry) = self
-            .virtual_entry(&key.location)
-            .ok_or(ExplorerServiceError::Internal)?;
-        let synthetic = if entry.is_container {
+        let entry = match self.virtual_entry(&key.location) {
+            Some((_, entry)) => Some(entry),
+            // The archive root itself (breadcrumb / navigation-tree node) has no entry record; it
+            // is a folder. Without this the UI resubmits the failing icon request every frame.
+            None if cfg!(not(windows))
+                && matches!(
+                    &key.location,
+                    explorer_model::LocationDescriptor::Virtual(location)
+                        if location.entry_id.is_none() && location.components.is_empty()
+                ) =>
+            {
+                None
+            }
+            None => return Err(ExplorerServiceError::Internal),
+        };
+        let synthetic = if entry.as_ref().is_none_or(|entry| entry.is_container) {
             PathBuf::from(r"C:\__super_explorer_folder_base__")
-        } else if let Some(extension) = Path::new(&entry.name).extension() {
+        } else if let Some(extension) = entry
+            .as_ref()
+            .and_then(|entry| Path::new(&entry.name).extension())
+        {
             PathBuf::from(format!(
                 r"C:\__super_explorer_virtual__.{}",
                 extension.to_string_lossy()
@@ -1769,6 +1788,49 @@ impl BrokeredExplorerService {
         self.submit_virtual_mutation_steps(context, identity, record, steps)
     }
 
+    /// Linux has no virtual-file clipboard format: copying archive entries keeps them on the
+    /// app-owned clipboard, and pasting into a local folder becomes the extract Copy that
+    /// `submit_virtual_extract_operation` performs.
+    #[cfg(not(windows))]
+    fn submit_virtual_clipboard_copy(
+        &self,
+        context: &explorer_model::RequestContext,
+        request: &explorer_model::DataTransferRequest,
+    ) -> Option<Result<(), ExplorerServiceError>> {
+        let explorer_model::DataTransferRequest::Copy { items } = request else {
+            return None;
+        };
+        if items.is_empty()
+            || !items.iter().all(|item| {
+                matches!(&item.location, explorer_model::LocationDescriptor::Virtual(location)
+                    if location.provider_id == SEVEN_Z_PROVIDER_V1)
+            })
+        {
+            return None;
+        }
+        let generation = VIRTUAL_CLIPBOARD_GENERATION_V1.fetch_add(1, Ordering::Relaxed);
+        let events = [
+            ExplorerEvent::ClipboardChanged {
+                state: explorer_model::ClipboardState::Owned {
+                    mode: explorer_model::ClipboardMode::Copy,
+                    items: items.clone(),
+                    effects: explorer_model::TransferEffects::COPY,
+                    generation,
+                },
+            },
+            ExplorerEvent::OperationFinished {
+                context: context.clone(),
+                outcome: explorer_model::OperationTerminal::Finished,
+            },
+        ];
+        for event in events {
+            if self.sender.send(event).is_err() {
+                return Some(Err(ExplorerServiceError::Disconnected));
+            }
+        }
+        Some(Ok(()))
+    }
+
     fn submit_virtual_extract_operation(
         &self,
         context: explorer_model::RequestContext,
@@ -2490,6 +2552,10 @@ impl ExplorerService for BrokeredExplorerService {
             }
             ExplorerCommand::DataTransfer { context, request } => {
                 if let Some(result) = self.submit_virtual_begin_drag(context.clone(), request) {
+                    return result;
+                }
+                #[cfg(not(windows))]
+                if let Some(result) = self.submit_virtual_clipboard_copy(context, request) {
                     return result;
                 }
             }

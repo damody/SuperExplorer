@@ -122,6 +122,8 @@ headless GNOME Shell（Wayland），8 個外掛從 L5 的 `.deb` 解包目錄載
     rust-exif-rename-command、rust-folder-size-map-view、rust-folder-size-visual-column、rust-lock-owner-column、rust-tokei-code-lines-column
   - `.desktop`、AppStream metainfo、hicolor 圖示 16–512、`/usr/share/doc/superexplorer/`（README、copyright）
 - 驗收的 GUI 量測都直接跑解出來的 `usr/bin/superexplorer`（外掛從相對的 `../lib/superexplorer/plugins` 載入）。
+- 開發版直接跑 `target/release/SuperExplorer` 也要帶外掛時：`scripts/linux/install-dev-plugins.sh`（建 8 個 `.sepack` 並複製到
+  `target/release/plugins/`，可重複執行；`--no-build` 只複製）。之後 `./target/release/SuperExplorer` 啟動就會載入（VERIFY_20261217 §7.6）。
 
 ## 5. 已知限制
 

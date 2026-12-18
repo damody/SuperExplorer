@@ -7554,6 +7554,40 @@ impl AppViewState {
         true
     }
 
+    /// Linux: the platform clipboard only carries real paths, so a paste into an archive's
+    /// virtual folder is sent as the Copy file operation the archive provider handles (Windows
+    /// keeps the Shell paste). Remote providers keep their own paste path.
+    fn linux_archive_paste(
+        &mut self,
+        destination: &LocationDescriptor,
+        items: &[ItemDescriptor],
+        mode: explorer_model::ClipboardMode,
+    ) -> Option<ExplorerCommand> {
+        if !self.in_window_local_context_menus || mode != explorer_model::ClipboardMode::Copy {
+            return None;
+        }
+        let archive = |location: &LocationDescriptor| {
+            matches!(location, LocationDescriptor::Virtual(value)
+                if !matches!(value.provider_id.as_str(), "adb" | "sftp" | "ftp" | "gdrive"))
+        };
+        let local = |location: &LocationDescriptor| matches!(location, LocationDescriptor::FileSystem(_));
+        // Local files into an archive (add) or archive entries into a local folder (extract).
+        let supported = !items.is_empty()
+            && ((archive(destination) && items.iter().all(|item| local(&item.location)))
+                || (local(destination) && items.iter().all(|item| archive(&item.location))));
+        if !supported {
+            return None;
+        }
+        self.last_paste = Some((destination.clone(), Instant::now()));
+        Some(self.queue_file_operation(FileOperationRequest {
+            kind: FileOperationKind::Copy {
+                items: items.to_vec(),
+                destination: destination.clone(),
+            },
+            flags: explorer_model::FileOperationFlags::default(),
+        }))
+    }
+
     fn queue_file_operation(&mut self, request: FileOperationRequest) -> ExplorerCommand {
         let tab = self.tabs.active_tab();
         let context = RequestContext::new(tab.id, tab.generation);
@@ -9527,6 +9561,9 @@ impl AppViewState {
                 return None;
             }
         };
+        if let Some(command) = self.linux_archive_paste(&destination, &items, mode) {
+            return Some(command);
+        }
         let tab = self.tabs.active_tab();
         let context = RequestContext::new(tab.id, tab.generation);
         let kind = match mode {
@@ -19174,6 +19211,85 @@ mod tests {
         assert!(state.expire_paste_notice(Instant::now() + Duration::from_secs(13)));
         assert!(state.paste_notice().is_none());
         assert!(!state.expire_paste_notice(Instant::now() + Duration::from_secs(14)));
+    }
+
+    #[test]
+    fn linux_archive_paste_adds_and_extracts_with_copy_operations() {
+        let archive = explorer_model::LocationDescriptor::try_virtual(
+            "rust-7z:resource",
+            [8; 16],
+            1,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        let archived = explorer_model::ItemDescriptor {
+            id: explorer_model::ShellItemId::from_provider_bytes([4]).unwrap(),
+            location: explorer_model::LocationDescriptor::try_virtual(
+                "rust-7z:resource",
+                [8; 16],
+                1,
+                Some(4),
+                vec!["inside.txt".to_owned()],
+            )
+            .unwrap(),
+        };
+        let local = explorer_model::ItemDescriptor {
+            id: explorer_model::ShellItemId::from_provider_bytes([5]).unwrap(),
+            location: explorer_model::LocationDescriptor::file_system("/tmp/add.txt"),
+        };
+        let folder = explorer_model::LocationDescriptor::file_system("/tmp");
+        let mut state = AppViewState::with_initial_location(explorer_model::HistoryEntry::new(
+            folder.clone(),
+            "tmp",
+        ));
+        let copy_kind = |command: Option<explorer_model::ExplorerCommand>| match command {
+            Some(explorer_model::ExplorerCommand::ExecuteFileOperation { request, .. }) => match request.kind {
+                explorer_model::FileOperationKind::Copy { items, destination } => Some((items, destination)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let copy = explorer_model::ClipboardMode::Copy;
+        assert!(
+            state
+                .linux_archive_paste(&archive, std::slice::from_ref(&local), copy)
+                .is_none(),
+            "Windows mode keeps the Shell paste"
+        );
+        state.set_in_window_local_context_menus(true);
+        assert_eq!(
+            copy_kind(state.linux_archive_paste(&archive, std::slice::from_ref(&local), copy)),
+            Some((vec![local.clone()], archive.clone()))
+        );
+        assert_eq!(
+            copy_kind(state.linux_archive_paste(&folder, std::slice::from_ref(&archived), copy)),
+            Some((vec![archived.clone()], folder.clone()))
+        );
+        assert!(
+            state
+                .linux_archive_paste(
+                    &folder,
+                    std::slice::from_ref(&archived),
+                    explorer_model::ClipboardMode::Cut
+                )
+                .is_none(),
+            "moving out of an archive is not offered"
+        );
+        let sftp = explorer_model::LocationDescriptor::try_virtual(
+            "sftp",
+            [1; 16],
+            1,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(
+            state
+                .linux_archive_paste(&sftp, std::slice::from_ref(&local), copy)
+                .is_none(),
+            "remote providers keep their own paste"
+        );
     }
 
     #[test]
