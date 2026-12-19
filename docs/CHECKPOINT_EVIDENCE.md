@@ -1,5 +1,12 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 SuperDesktop 完整隔離預覽與程序拆解
+
+- 開始選單定位與閒置量測共用獨立 Windows 桌面。測試只啟動限時試用程序，並使用各自的暫存設定。上下停駐各通過十次開始選單開關與定位驗證，暖開首繪中位數分別為 16.64 ms 與 13.92 ms，計時從啟動回呼開始。 [Windows 程序的桌面連線](https://learn.microsoft.com/en-us/windows/desktop/winstation/thread-connection-to-a-desktop)
+- Windows 11 build 26300，以相同的 release SuperDesktop、不同版本的狀態主機交錯執行舊、新、新、舊四輪。每輪暖機 5 秒，採樣 18 次。整棵程序樹平均 CPU 從單一邏輯核心的 8.03–8.40% 降至 2.78–2.90%，狀態主機本身從 7.10–7.78% 降至 2.24%。四輪均正常退出。腳本檢查每筆樣本的各程序數字可加回整棵樹。
+- 四輪都觀察到三個程序：SuperDesktop、通知主機及狀態主機。每輪的總私有記憶體 P95 為 529–537 MiB，其中 SuperDesktop 本體約 523–532 MiB。工作集總和 P95 為 211–212 MiB。這組閒置資料沒有 SuperExplorer 或 MFT 程序。另一次單獨的桌面預覽只有 SuperDesktop 一個程序，私有記憶體 P95 為 469 MiB。兩種預覽的程序配置、取樣與雜湊位於 `SuperDesktop/target/private-preview-baseline-127fa27412d44a68924fdbe4b650ad42`。
+- WinRust 也有由 Explorer 提供桌面、由 WinRust 提供工作列的選裝模式。與 WinRust 實測比較時要記錄這個開關，並以相同功能範圍比較。 [WinRust 原生桌面模式](https://github.com/Lemxy/WinRust/blob/main/docs/native-desktop.md)
+
 ## 2026-12-20 SuperDesktop 工作列視窗切換
 
 - 已顯示的應用程式視窗切到前景時保留現有位置和大小。收到最小化視窗的切換要求時，只執行一次 Windows 還原，避免額外的顯示指令把原先最大化的視窗改回一般大小。 [Windows 視窗顯示狀態](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showwindow)
