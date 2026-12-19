@@ -31,6 +31,9 @@ ${Using:StrFunc} UnStrStr
 !ifndef MFT_SERVICE_EXE
     !error "MFT_SERVICE_EXE must be provided by build_install.lua"
 !endif
+!ifndef SHELL_REVEAL_EXE
+    !error "SHELL_REVEAL_EXE must be provided by build_install.lua"
+!endif
 !ifndef WORKER_EXE
     !error "WORKER_EXE must be provided by build_install.lua"
 !endif
@@ -227,6 +230,7 @@ service_ready_for_files:
     File /oname=explorer-extension-broker.exe "${BROKER_EXE}"
     File /oname=superexplorer-mft-helper.exe "${MFT_HELPER_EXE}"
     File /oname=superexplorer-mft-service.exe "${MFT_SERVICE_EXE}"
+    File /oname=superexplorer-shell-reveal.exe "${SHELL_REVEAL_EXE}"
     File /oname=explorer-extension-worker.exe "${WORKER_EXE}"
     File /oname=Everything64.dll "${EVERYTHING_DLL}"
 
@@ -423,6 +427,7 @@ un.service_ready_for_delete:
     Delete "$INSTDIR\explorer-extension-broker.exe"
     Delete "$INSTDIR\superexplorer-mft-helper.exe"
     Delete "$INSTDIR\superexplorer-mft-service.exe"
+    Delete "$INSTDIR\superexplorer-shell-reveal.exe"
     Delete "$INSTDIR\explorer-extension-worker.exe"
     Delete "$INSTDIR\Everything64.dll"
     Delete "$INSTDIR\plugins\*.sepack"

@@ -8,7 +8,8 @@
 use std::{
     collections::HashMap,
     ffi::c_void,
-    os::windows::ffi::OsStrExt,
+    io::Read as _,
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     ptr,
     sync::{
@@ -24,30 +25,173 @@ use windows::{
             E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, HWND, SHANDLE_PTR,
             VARIANT_BOOL, VARIANT_TRUE,
         },
-        Storage::FileSystem::GetDriveTypeW,
+        Storage::FileSystem::{FILE_TYPE_PIPE, GetDriveTypeW, GetFileType},
         System::{
             Com::{
                 CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IBindCtx, IDispatch, IDispatch_Impl,
                 IServiceProvider, IServiceProvider_Impl,
             },
+            Console::{GetStdHandle, STD_INPUT_HANDLE},
             Ole::IOleWindow_Impl,
+            Threading::{
+                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                QueryFullProcessImageNameW,
+            },
             Variant::{InitVariantFromBuffer, VARIANT},
         },
         UI::{
             Shell::{
-                Common::ITEMIDLIST, ILCombine, ILGetSize, IShellBrowser, IShellBrowser_Impl,
-                IShellView, IShellView_Impl, IShellWindows, IWebBrowser_Impl, IWebBrowser2,
-                IWebBrowser2_Impl, IWebBrowserApp_Impl, SHGetDesktopFolder, SHGetNameFromIDList,
-                SHParseDisplayName, SIGDN_FILESYSPATH, SVSI_SELECT, SWC_BROWSER, ShellWindows,
+                Common::ITEMIDLIST, FOLDERID_Downloads, ILCombine, ILGetSize, IShellBrowser,
+                IShellBrowser_Impl, IShellView, IShellView_Impl, IShellWindows, IWebBrowser_Impl,
+                IWebBrowser2, IWebBrowser2_Impl, IWebBrowserApp_Impl, KF_FLAG_DEFAULT,
+                SHGetDesktopFolder, SHGetKnownFolderPath, SHGetNameFromIDList, SHParseDisplayName,
+                SIGDN_FILESYSPATH, SVSI_SELECT, SWC_BROWSER, ShellWindows,
             },
             WindowsAndMessaging::{
-                DispatchMessageW, IsWindow, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
-                PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage,
+                CreateWindowExW, DestroyWindow, DispatchMessageW, GetWindowThreadProcessId,
+                IsWindow, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+                PeekMessageW, QS_ALLINPUT, TranslateMessage, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_POPUP,
             },
         },
     },
     core::{BOOL, BSTR, GUID, Interface as _, PCWSTR, PWSTR, Result, implement},
 };
+
+/// Runs a session-local Downloads stand-in until its supervising desktop closes
+/// the inherited input pipe. This process owns no durable Shell preferences.
+pub fn run_download_reveal_resident(folder: Option<PathBuf>) -> Result<()> {
+    let input = unsafe { GetStdHandle(STD_INPUT_HANDLE)? };
+    if unsafe { GetFileType(input) } != FILE_TYPE_PIPE {
+        return Err(E_INVALIDARG.into());
+    }
+    let executable = std::env::current_exe()
+        .map_err(|_| E_FAIL)?
+        .with_file_name("SuperExplorer.exe");
+    if !executable.is_file() {
+        return Err(E_INVALIDARG.into());
+    }
+    let _apartment = crate::sta::ApartmentGuard::initialize().map_err(|_| E_FAIL)?;
+    let folder = match folder {
+        Some(folder) => folder,
+        None => {
+            let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None)? };
+            let name = unsafe { crate::native::CoTaskMem::from_raw(raw.0) }.ok_or(E_FAIL)?;
+            PathBuf::from(unsafe { PCWSTR(name.as_ptr()).to_string()? })
+        }
+    };
+    let window = unsafe {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            windows::core::w!("STATIC"),
+            windows::core::w!("SuperExplorer Downloads"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            None,
+            None,
+        )?
+    };
+    let result = (|| {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let monitor = Arc::clone(&stopped);
+        std::thread::Builder::new()
+            .name("superexplorer-reveal-lifecycle".into())
+            .spawn(move || {
+                let _ = std::io::stdin().read(&mut [0_u8]);
+                monitor.store(true, Ordering::Release);
+            })
+            .map_err(|_| E_FAIL)?;
+        let callback_lifecycle = Arc::clone(&stopped);
+        let callback: RevealCallback = Arc::new(move |folder, item| {
+            if callback_lifecycle.load(Ordering::Acquire) {
+                return;
+            }
+            if !reveal_in_open_application(&executable, &folder, &item)
+                && std::process::Command::new(&executable)
+                    .arg("/select,")
+                    .arg(item)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .is_err()
+            {
+                tracing::debug!("could not launch the registered Downloads target");
+            }
+        });
+        let _registration = Registration::open(window.0 as usize as u64, folder, callback)?;
+        while !stopped.load(Ordering::Acquire) {
+            dispatch_pending_messages();
+            let _ =
+                unsafe { MsgWaitForMultipleObjectsEx(None, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+        }
+        Ok(())
+    })();
+    let _ = unsafe { DestroyWindow(window) };
+    result
+}
+
+fn reveal_in_open_application(executable: &Path, folder: &Path, item: &Path) -> bool {
+    let Ok(windows): Result<IShellWindows> =
+        (unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) })
+    else {
+        return false;
+    };
+    let Ok(item) = folder_pidl(item, false) else {
+        return false;
+    };
+    let count = unsafe { windows.Count() }.unwrap_or(0);
+    (0..count).any(|index| {
+        // Explorer and the resident can also be registered for this path.
+        // Reuse only a window owned by the sibling SuperExplorer executable.
+        let target = || -> Result<IShellView> {
+            let dispatch = unsafe { windows.Item(&VARIANT::from(index))? };
+            let browser: IWebBrowser2 = dispatch.cast()?;
+            let location = unsafe { browser.LocationName()? }.to_string();
+            let hwnd = unsafe { browser.HWND()? }.0 as usize as u64;
+            if !windows_path_eq(Path::new(&location), folder)
+                || !belongs_to_application(hwnd, executable)
+            {
+                return Err(E_NOINTERFACE.into());
+            }
+            let document: IServiceProvider = unsafe { browser.Document()? }.cast()?;
+            unsafe { document.QueryService(&IShellView::IID) }
+        };
+        target().is_ok_and(|view| unsafe { view.SelectItem(item.0, SVSI_SELECT.0 as u32) }.is_ok())
+    })
+}
+
+fn belongs_to_application(hwnd: u64, executable: &Path) -> bool {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(window_handle(hwnd), Some(&mut pid)) };
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return false;
+    };
+    let Some(process) = (unsafe { crate::native::OwnedHandle::from_raw(handle) }) else {
+        return false;
+    };
+    let mut wide = [0_u16; 32_768];
+    let mut size = wide.len() as u32;
+    if unsafe {
+        QueryFullProcessImageNameW(
+            process.get(),
+            PROCESS_NAME_WIN32,
+            PWSTR(wide.as_mut_ptr()),
+            &raw mut size,
+        )
+    }
+    .is_err()
+    {
+        return false;
+    }
+    let path = std::ffi::OsString::from_wide(&wide[..size as usize]);
+    windows_path_eq(Path::new(&path), executable)
+}
 
 type RevealCallback = Arc<dyn Fn(PathBuf, PathBuf) + Send + Sync>;
 
@@ -119,14 +263,8 @@ fn run_registrar(receiver: mpsc::Receiver<Update>) {
         return;
     };
     let mut registrations = HashMap::<u64, Registration>::new();
-    let mut message = MSG::default();
     loop {
-        while unsafe { PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
-            unsafe {
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-        }
+        dispatch_pending_messages();
         loop {
             match receiver.try_recv() {
                 Ok(update) => {
@@ -151,6 +289,16 @@ fn run_registrar(receiver: mpsc::Receiver<Update>) {
     }
 }
 
+fn dispatch_pending_messages() {
+    let mut message = MSG::default();
+    while unsafe { PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
 fn window_handle(hwnd: u64) -> HWND {
     HWND(hwnd as usize as *mut c_void)
 }
@@ -163,6 +311,9 @@ struct Registration {
 
 impl Registration {
     fn open(hwnd: u64, folder: PathBuf, callback: RevealCallback) -> Result<Self> {
+        if !folder.is_absolute() || explorer_model::network_unc_parts(&folder).is_some() {
+            return Err(E_INVALIDARG.into());
+        }
         let root = folder.ancestors().last().ok_or(E_INVALIDARG)?;
         let drive: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
         if !matches!(unsafe { GetDriveTypeW(PCWSTR(drive.as_ptr())) }, 2 | 3 | 6) {
@@ -689,8 +840,19 @@ mod tests {
         }
         assert_eq!(
             receive.recv_timeout(Duration::from_secs(3)).unwrap(),
-            (2, second, file),
+            (2, second.clone(), file.clone()),
         );
+        let executable = std::env::current_exe().unwrap();
+        assert!(reveal_in_open_application(&executable, &second, &file));
+        assert_eq!(
+            receive.recv_timeout(Duration::from_secs(3)).unwrap(),
+            (2, second.clone(), file.clone()),
+        );
+        assert!(!reveal_in_open_application(
+            &executable.with_file_name("wrong-executable.exe"),
+            &second,
+            &file,
+        ));
     }
 
     #[test]

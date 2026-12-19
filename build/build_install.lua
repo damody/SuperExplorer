@@ -326,6 +326,7 @@ local function verify_installed_superexplorer(superexplorer_inputs, logs)
         { define = "APP_EXE", name = "SuperExplorer.exe", suffix = "superexplorer" },
         { define = "BROKER_EXE", name = "explorer-extension-broker.exe", suffix = "broker" },
         { define = "WORKER_EXE", name = "explorer-extension-worker.exe", suffix = "worker" },
+        { define = "SHELL_REVEAL_EXE", name = "superexplorer-shell-reveal.exe", suffix = "shell-reveal" },
     }
     for _, binary in ipairs(required) do
         local source = superexplorer_inputs[binary.define]
@@ -406,6 +407,7 @@ local function main()
             BROKER_EXE = path(root, "target", "release", "explorer-extension-broker.exe"),
             MFT_HELPER_EXE = path(root, "target", "release", "superexplorer-mft-helper.exe"),
             MFT_SERVICE_EXE = path(root, "target", "release", "superexplorer-mft-service.exe"),
+            SHELL_REVEAL_EXE = path(root, "target", "release", "superexplorer-shell-reveal.exe"),
             WORKER_EXE = path(root, "target", "release", "explorer-extension-worker.exe"),
             QUIESCE_EXE = path(root, "target", "release", "superexplorer-quiesce.exe"),
             EVERYTHING_DLL = path(root, "target", "release", "Everything64.dll"),
@@ -519,6 +521,7 @@ local function main()
             { superexplorer_inputs.BROKER_EXE, "explorer-extension-broker.exe" },
             { superexplorer_inputs.MFT_HELPER_EXE, "superexplorer-mft-helper.exe" },
             { superexplorer_inputs.MFT_SERVICE_EXE, "superexplorer-mft-service.exe" },
+            { superexplorer_inputs.SHELL_REVEAL_EXE, "superexplorer-shell-reveal.exe" },
             { superexplorer_inputs.WORKER_EXE, "explorer-extension-worker.exe" },
             { superexplorer_inputs.QUIESCE_EXE, "superexplorer-quiesce.exe" },
             { superexplorer_inputs.EVERYTHING_DLL, "Everything64.dll" },

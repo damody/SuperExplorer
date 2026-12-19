@@ -45,6 +45,10 @@ name = "SuperExplorer"
 path = "src/main.rs"
 
 [[bin]]
+name = "superexplorer-shell-reveal"
+path = "src/bin/shell_reveal.rs"
+
+[[bin]]
 name = "superexplorer-mft-helper"
 path = "src/bin/mft_helper.rs"
 

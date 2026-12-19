@@ -107,7 +107,7 @@ pub use process_current_directory::{
 };
 pub use restart_manager::discover_lock_owners_read_only;
 pub use shell_new::{registered_shell_new_items, registered_shell_new_items_in_worker};
-pub use shell_reveal::ShellRevealWindow;
+pub use shell_reveal::{ShellRevealWindow, run_download_reveal_resident};
 pub use sta::{
     ShellDomainDiagnostics, ShellStaEndpointError, ShellStaError, ShellStaHandle, ShellStaState,
     StaResourceSnapshot,

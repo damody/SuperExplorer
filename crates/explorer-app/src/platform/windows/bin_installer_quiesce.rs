@@ -37,10 +37,11 @@ const TARGET_FILE_NAME: &str = "SuperExplorer.exe";
 /// SuperExplorer, but a helper orphaned by a hung session (a deadlocked context-menu worker, or
 /// the broker that owns it) otherwise keeps `explorer-extension-broker.exe` locked and the
 /// install fails with a sharing violation. The MFT Service is stopped separately through the SCM.
-const HELPER_FILE_NAMES: [&str; 3] = [
+const HELPER_FILE_NAMES: [&str; 4] = [
     "explorer-extension-broker.exe",
     "explorer-extension-worker.exe",
     "superexplorer-mft-helper.exe",
+    "superexplorer-shell-reveal.exe",
 ];
 
 pub(crate) fn main() {

@@ -423,6 +423,7 @@ fn remove_installed_files(install_dir: &Path) -> Result<()> {
         "explorer-extension-broker.exe",
         "superexplorer-mft-helper.exe",
         "superexplorer-mft-service.exe",
+        "superexplorer-shell-reveal.exe",
         "explorer-extension-worker.exe",
         "superexplorer-quiesce.exe",
         "Everything64.dll",
