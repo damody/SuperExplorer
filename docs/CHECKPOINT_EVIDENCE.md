@@ -1,5 +1,9 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-19 SuperDesktop 工作列設定鍵盤操作
+
+- 在 Windows 執行隔離的 `taskbar_settings_headful --surface settings-keyboard`。驗證 Space 展開設定區段，Tab 後按 Enter 可切換搜尋圖示，方向鍵略過無法操作的小工具並切換開始選單分類，Tab 後按 Enter 只切換啟動器快捷鍵，Shift+Tab 可回到分類。Page Down 後捲軸由 0 移到約 67%，Escape 關閉測試視窗。測試設定只保留在測試程序內。
+
 ## 2026-12-19 瀏覽器下載選檔與釘選即時更新
 
 - Windows 11 build 26300 與 Microsoft Edge 159.0.4402.55 使用隔離的瀏覽器設定檔，從本機 HTTP 測試頁下載純文字檔，再於 `edge://downloads/all` 點該檔的「開啟所屬資料夾」。當時測試資料夾沒有開啟視窗。由 `fc3f941d` 建置的常駐程序啟動隔離的測試接收端，收到分開的 `/select,` 和完整檔案路徑，與下載目的地逐字相符。
