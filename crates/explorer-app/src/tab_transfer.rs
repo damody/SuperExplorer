@@ -57,13 +57,8 @@ struct PendingMove {
 }
 
 enum PendingDestination {
-    Window {
-        hwnd: HWND,
-        pid: u32,
-    },
+    Window { hwnd: HWND, pid: u32 },
     NewProcess(Child),
-    #[cfg(test)]
-    Fixture,
 }
 
 impl PendingDestination {
@@ -73,8 +68,6 @@ impl PendingDestination {
                 GetPropW(*hwnd, WINDOW_PROPERTY).is_invalid() || window_process(*hwnd) != Some(*pid)
             },
             Self::NewProcess(child) => child.try_wait().is_ok_and(|status| status.is_some()),
-            #[cfg(test)]
-            Self::Fixture => false,
         }
     }
 }
@@ -95,8 +88,10 @@ pub struct WindowTabTransfer {
 
 impl WindowTabTransfer {
     pub fn register(raw_hwnd: u64) -> Option<Self> {
-        let hwnd = HWND(raw_hwnd as usize as *mut _);
-        let root = transfer_root();
+        Self::register_window(HWND(raw_hwnd as usize as *mut _), transfer_root())
+    }
+
+    fn register_window(hwnd: HWND, root: PathBuf) -> Option<Self> {
         let inbox = inbox_path(&root, std::process::id(), hwnd);
         // The value is a marker only. Windows clears the property if the HWND dies.
         unsafe { SetPropW(hwnd, WINDOW_PROPERTY, Some(HANDLE(1usize as *mut _))) }.ok()?;
@@ -409,22 +404,53 @@ fn write_receipt(root: &Path, ticket: Uuid, accepted: bool) {
 mod tests {
     use super::*;
     use explorer_model::{HistoryEntry, LocationDescriptor};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+    };
 
-    fn endpoint(root: &Path, name: &str) -> WindowTabTransfer {
-        WindowTabTransfer {
-            hwnd: HWND::default(),
-            root: root.to_owned(),
-            inbox: root.join(name),
-            pending: HashMap::new(),
-            next_poll: Instant::now(),
+    struct TestWindow(HWND);
+
+    impl TestWindow {
+        fn new() -> Self {
+            Self(unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!("SuperExplorer tab transfer fixture"),
+                    WS_OVERLAPPEDWINDOW,
+                    0,
+                    0,
+                    160,
+                    100,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            })
+        }
+
+        fn register(&self, root: &Path) -> WindowTabTransfer {
+            WindowTabTransfer::register_window(self.0, root.to_owned()).unwrap()
+        }
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            let _ = unsafe { DestroyWindow(self.0) };
         }
     }
 
     #[test]
-    fn moved_tab_is_only_confirmed_by_an_explicit_receipt() {
+    fn moved_tab_reaches_only_the_registered_window_and_requires_a_receipt() {
         let directory = tempfile::tempdir().unwrap();
-        let mut source = endpoint(directory.path(), "source");
-        let mut destination = endpoint(directory.path(), "destination");
+        let source_window = TestWindow::new();
+        let destination_window = TestWindow::new();
+        let control_window = TestWindow::new();
+        let mut source = source_window.register(directory.path());
+        let mut destination = destination_window.register(directory.path());
+        let mut control = control_window.register(directory.path());
         let tab = PersistedTab::from_runtime(&TabState::new(HistoryEntry::new(
             LocationDescriptor::file_system(r"D:\fixture"),
             "fixture",
@@ -432,17 +458,14 @@ mod tests {
         .unwrap();
         let payload = serde_json::to_vec(&tab).unwrap();
         let ticket = Uuid::new_v4();
-        let request = publish_to_inbox(&destination.inbox, ticket, &payload).unwrap();
-        source.pending.insert(
-            ticket,
-            PendingMove {
-                request,
-                destination: PendingDestination::Fixture,
-                deadline: Instant::now() + WAIT_FOR_RECEIPT,
-            },
-        );
+        let pending = source
+            .send_to_window(destination_window.0, ticket, &payload)
+            .unwrap();
+        assert!(pending.request.starts_with(&destination.inbox));
+        source.pending.insert(ticket, pending);
 
         assert!(source.drain().is_empty());
+        assert!(control.drain().is_empty());
         let events = destination.drain();
         assert!(
             matches!(&events[..], [TabTransferEvent::Incoming { ticket: received, tab: received_tab }]
@@ -452,7 +475,7 @@ mod tests {
         assert!(destination.drain().is_empty());
         source.next_poll = Instant::now();
         assert!(source.drain().is_empty());
-        destination.respond(ticket.as_u128(), true);
+        write_receipt(directory.path(), ticket, true);
         source.next_poll = Instant::now();
         assert!(matches!(
             &source.drain()[..],
@@ -461,15 +484,12 @@ mod tests {
         assert!(!receipt_path(directory.path(), ticket).exists());
 
         let unclaimed = Uuid::new_v4();
-        let request = publish_to_inbox(&destination.inbox, unclaimed, &payload).unwrap();
-        source.pending.insert(
-            unclaimed,
-            PendingMove {
-                request: request.clone(),
-                destination: PendingDestination::Fixture,
-                deadline: Instant::now(),
-            },
-        );
+        let mut pending = source
+            .send_to_window(destination_window.0, unclaimed, &payload)
+            .unwrap();
+        let request = pending.request.clone();
+        pending.deadline = Instant::now();
+        source.pending.insert(unclaimed, pending);
         source.next_poll = Instant::now();
         assert!(matches!(
             &source.drain()[..],
@@ -484,31 +504,108 @@ mod tests {
     #[test]
     fn vanished_destination_releases_the_source_before_timeout_and_preserves_written_receipts() {
         let directory = tempfile::tempdir().unwrap();
-        let mut source = endpoint(directory.path(), "source");
+        let source_window = TestWindow::new();
+        let mut source = source_window.register(directory.path());
         for confirm in [false, true] {
             let ticket = Uuid::new_v4();
-            let request = launch_path(directory.path(), ticket);
-            write_atomic(&request, b"test ticket").unwrap();
-            source.pending.insert(
-                ticket,
-                PendingMove {
-                    request: request.clone(),
-                    destination: PendingDestination::Window {
-                        hwnd: HWND::default(),
-                        pid: std::process::id(),
-                    },
-                    deadline: Instant::now() + WAIT_FOR_RECEIPT,
-                },
-            );
+            let destination_window = TestWindow::new();
+            let destination = destination_window.register(directory.path());
+            let pending = source
+                .send_to_window(destination_window.0, ticket, b"test ticket")
+                .unwrap();
+            let request = pending.request.clone();
+            source.pending.insert(ticket, pending);
             if confirm {
                 write_receipt(directory.path(), ticket, true);
             }
+            drop(destination);
+            drop(destination_window);
             source.next_poll = Instant::now();
             assert!(
                 matches!(&source.drain()[..], [TabTransferEvent::Finished { ticket: id, accepted }]
                 if *id == ticket.as_u128() && *accepted == confirm)
             );
             assert!(!request.exists());
+        }
+    }
+
+    const PEER_FIXTURE_ROOT: &str = "SUPEREXPLORER_TAB_TRANSFER_PEER_TEST_ROOT";
+
+    #[test]
+    fn moved_tab_reaches_a_registered_window_in_another_process() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut child = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tab_transfer::tests::receive_tab_in_peer_process",
+                "--ignored",
+            ])
+            .env(PEER_FIXTURE_ROOT, root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let source_window = TestWindow::new();
+        let mut source = source_window.register(root);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let hwnd = loop {
+            if let Ok(raw) = fs::read_to_string(root.join("ready.txt")) {
+                break HWND(raw.parse::<usize>().unwrap() as *mut _);
+            }
+            assert!(
+                Instant::now() < deadline && child.try_wait().unwrap().is_none(),
+                "peer did not register a window"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        assert_eq!(window_process(hwnd), Some(child.id()));
+        assert!(!unsafe { GetPropW(hwnd, WINDOW_PROPERTY) }.is_invalid());
+        let tab = PersistedTab::from_runtime(&TabState::new(HistoryEntry::new(
+            LocationDescriptor::file_system(r"D:\peer fixture"),
+            "peer fixture",
+        )))
+        .unwrap();
+        let ticket = Uuid::new_v4();
+        let sent = source
+            .send_to_window(hwnd, ticket, &serde_json::to_vec(&tab).unwrap())
+            .unwrap();
+        source.pending.insert(ticket, sent);
+        assert!(child.wait().unwrap().success());
+        assert!(
+            matches!(&source.drain()[..], [TabTransferEvent::Finished { ticket: received, accepted: true }]
+            if *received == ticket.as_u128())
+        );
+    }
+
+    #[test]
+    #[ignore = "launched by the native cross-process tab transfer test"]
+    fn receive_tab_in_peer_process() {
+        let Some(root) = env::var_os(PEER_FIXTURE_ROOT).map(PathBuf::from) else {
+            return;
+        };
+        let window = TestWindow::new();
+        let mut endpoint = window.register(&root);
+        write_atomic(
+            &root.join("ready.txt"),
+            (window.0.0 as usize).to_string().as_bytes(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let [TabTransferEvent::Incoming { ticket, tab }] = endpoint.drain().as_slice() {
+                assert_eq!(
+                    tab.current.location,
+                    LocationDescriptor::file_system(r"D:\peer fixture")
+                );
+                write_receipt(&root, Uuid::from_u128(*ticket), true);
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no tab arrived at the peer window"
+            );
+            std::thread::sleep(Duration::from_millis(15));
         }
     }
 }
