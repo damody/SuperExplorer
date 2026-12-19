@@ -51,10 +51,10 @@ use windows::{
                 SIGDN_FILESYSPATH, SVSI_SELECT, SWC_BROWSER, ShellWindows,
             },
             WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, DispatchMessageW, GetWindowThreadProcessId,
-                IsWindow, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
-                PeekMessageW, QS_ALLINPUT, TranslateMessage, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-                WS_POPUP,
+                CreateWindowExW, DestroyWindow, DispatchMessageW, GW_HWNDNEXT, GetForegroundWindow,
+                GetTopWindow, GetWindow, GetWindowThreadProcessId, IsWindow, MSG,
+                MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
+                QS_ALLINPUT, TranslateMessage, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
             },
         },
     },
@@ -141,34 +141,86 @@ pub fn run_download_reveal_resident(folder: Option<PathBuf>) -> Result<()> {
     result
 }
 
-fn reveal_in_open_application(executable: &Path, folder: &Path, item: &Path) -> bool {
-    let Ok(windows): Result<IShellWindows> =
-        (unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) })
-    else {
+/// Tries the registered folder of another window running this executable.
+/// Callers can fall back to their normal tab handoff when there is no match.
+pub fn reveal_in_registered_application(folder: &Path, item: &Path) -> bool {
+    let Ok(executable) = std::env::current_exe() else {
         return false;
     };
+    let Ok(_apartment) = crate::sta::ApartmentGuard::initialize() else {
+        return false;
+    };
+    reveal_in_open_application(&executable, folder, item)
+}
+
+fn reveal_in_open_application(executable: &Path, folder: &Path, item: &Path) -> bool {
+    if !folder.is_absolute()
+        || !item
+            .parent()
+            .is_some_and(|parent| windows_path_eq(parent, folder))
+    {
+        return false;
+    }
     let Ok(item) = folder_pidl(item, false) else {
         return false;
     };
+    application_folder_browsers(executable, folder)
+        .into_iter()
+        .any(|(_, browser)| {
+            let target = || -> Result<IShellView> {
+                let document: IServiceProvider = unsafe { browser.Document()? }.cast()?;
+                unsafe { document.QueryService(&IShellView::IID) }
+            };
+            target()
+                .is_ok_and(|view| unsafe { view.SelectItem(item.0, SVSI_SELECT.0 as u32) }.is_ok())
+        })
+}
+
+fn application_folder_browsers(executable: &Path, folder: &Path) -> Vec<(u64, IWebBrowser2)> {
+    let Ok(windows): Result<IShellWindows> =
+        (unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) })
+    else {
+        return Vec::new();
+    };
     let count = unsafe { windows.Count() }.unwrap_or(0);
-    (0..count).any(|index| {
-        // Explorer and the resident can also be registered for this path.
-        // Reuse only a window owned by the sibling SuperExplorer executable.
-        let target = || -> Result<IShellView> {
-            let dispatch = unsafe { windows.Item(&VARIANT::from(index))? };
-            let browser: IWebBrowser2 = dispatch.cast()?;
-            let location = unsafe { browser.LocationName()? }.to_string();
-            let hwnd = unsafe { browser.HWND()? }.0 as usize as u64;
-            if !windows_path_eq(Path::new(&location), folder)
-                || !belongs_to_application(hwnd, executable)
-            {
-                return Err(E_NOINTERFACE.into());
+    let mut candidates = (0..count)
+        .filter_map(|index| {
+            let dispatch = unsafe { windows.Item(&VARIANT::from(index)) }.ok()?;
+            let browser: IWebBrowser2 = dispatch.cast().ok()?;
+            let hwnd = unsafe { browser.HWND() }.ok()?.0 as usize as u64;
+            // Explorer and the Downloads resident can also register the path.
+            if !belongs_to_application(hwnd, executable) {
+                return None;
             }
-            let document: IServiceProvider = unsafe { browser.Document()? }.cast()?;
-            unsafe { document.QueryService(&IShellView::IID) }
-        };
-        target().is_ok_and(|view| unsafe { view.SelectItem(item.0, SVSI_SELECT.0 as u32) }.is_ok())
-    })
+            let location = unsafe { browser.LocationName() }.ok()?.to_string();
+            windows_path_eq(Path::new(&location), folder).then_some((hwnd, browser))
+        })
+        .collect::<Vec<_>>();
+    if candidates.len() > 1 {
+        let foreground = unsafe { GetForegroundWindow() }.0 as usize as u64;
+        let order = desktop_window_order();
+        candidates.sort_by_key(|(hwnd, _)| {
+            (
+                *hwnd != foreground,
+                order.get(hwnd).copied().unwrap_or(usize::MAX),
+            )
+        });
+    }
+    candidates
+}
+
+fn desktop_window_order() -> HashMap<u64, usize> {
+    let mut order = HashMap::new();
+    let mut current = unsafe { GetTopWindow(None) }.ok();
+    // Bound the walk because windows can be destroyed or reorder during it.
+    for rank in 0..4096 {
+        let Some(hwnd) = current else { break };
+        if order.insert(hwnd.0 as usize as u64, rank).is_some() {
+            break;
+        }
+        current = unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.ok();
+    }
+    order
 }
 
 fn belongs_to_application(hwnd: u64, executable: &Path) -> bool {
@@ -951,7 +1003,7 @@ mod tests {
             (2, second.clone(), file.clone()),
         );
         let executable = std::env::current_exe().unwrap();
-        assert!(reveal_in_open_application(&executable, &second, &file));
+        assert!(reveal_in_registered_application(&second, &file));
         assert_eq!(
             receive.recv_timeout(Duration::from_secs(3)).unwrap(),
             (2, second.clone(), file.clone()),
@@ -961,6 +1013,7 @@ mod tests {
             &second,
             &file,
         ));
+        assert!(!reveal_in_registered_application(&first, &file));
 
         first_registration.set_folder(Some(&navigated));
         wait_for_registration(&navigated, first_window.id());
@@ -970,6 +1023,34 @@ mod tests {
             &first_file
         ));
         wait_for_registration(&second, second_window.id());
+
+        first_registration.set_folder(Some(&second));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let browsers = application_folder_browsers(&executable, &second);
+            if [first_window.id(), second_window.id()]
+                .iter()
+                .all(|expected| browsers.iter().any(|(hwnd, _)| hwnd == expected))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "both windows must publish the same folder"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let order = desktop_window_order();
+        let expected = if order[&first_window.id()] < order[&second_window.id()] {
+            1
+        } else {
+            2
+        };
+        assert!(reveal_in_registered_application(&second, &file));
+        assert_eq!(
+            receive.recv_timeout(Duration::from_secs(3)).unwrap(),
+            (expected, second.clone(), file.clone()),
+        );
     }
 
     #[test]

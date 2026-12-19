@@ -163,7 +163,12 @@ fn run(
             let forwarded = match target {
                 #[cfg(windows)]
                 OpenTarget::Reveal(_) => {
-                    explorer_intercept::forward_reusing_tab(location, selected_item)
+                    let paths = location
+                        .path()
+                        .zip(selected_item.as_ref().and_then(|item| item.path()));
+                    paths.is_some_and(|(folder, file)| {
+                        explorer_shell_win::reveal_in_registered_application(folder, file)
+                    }) || explorer_intercept::forward_reusing_tab(location, selected_item)
                 }
                 _ => explorer_intercept::forward_tab_to_running_instance(location, selected_item),
             };
