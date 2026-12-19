@@ -1,5 +1,10 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 SuperDesktop 安裝器試用入口
+
+- 兩種安裝器完成頁的「試用 SuperDesktop」預設不勾選。桌面及一般開始選單捷徑啟動試用。開始選單的「SuperDesktop Shell」捷徑供使用者明確選擇接管。試用的工作列右鍵可直接關閉試用，只有正式 Shell 模式提供回到預設 Explorer 的選項。
+- 桌面版與合併版均以 NSIS 3.12、`/WX` 和 release 檔案成功封裝至 `target/installer-preview-ed4a0f73ed284d2e9e5789e668b5aa05`。兩組建置契約與 188 項 Rust 測試通過。相同的 release 執行檔在隱藏試用完成十次開始選單開關，紀錄位於 `SuperDesktop/target/start-after-installer-preview-0ce3d4641f834c50b84ebe37c19406af`。實際安裝與升級使用隔離 Windows 環境另行驗收。
+
 ## 2026-12-20 SuperDesktop 工作列停駐位置
 
 - 工作列設定可切換頂端和底部，舊設定預設為底部。開始選單、工作列預覽、右鍵選單和系統面板會朝螢幕內側開啟。程式預覽使用 Windows 工作區邊緣，Shell 模式使用螢幕邊緣。
