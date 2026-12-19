@@ -1,5 +1,12 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 工作列時鐘同步與閒置複測
+
+- 工作列按 Windows 本機時間的秒界線取樣，收到校時通知或從睡眠恢復時會立即重新取樣。畫面仍顯示秒數。狀態主機只更新時間戳時，工作列略過該次畫面同步。系統面板開啟時仍在原有間隔處理控制項狀態。 [Windows 本機時間](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getlocaltime) [Windows 校時通知](https://learn.microsoft.com/en-us/windows/win32/sysinfo/wm-timechange)
+- 340 項單元測試通過，涵蓋跨日、即時校時、相同秒數及只有狀態時間戳改變。Windows 原生視窗測試也驗證校時通知與顯示幾何、睡眠恢復通知各自保留。
+- 在保留 Windows 桌面的隔離試用，依舊、新、新、舊交錯量測，提供程式的執行檔雜湊相同。每輪暖機 5 秒並採樣 18 次，均觀察到三個程序。整棵程序樹平均 CPU 為單一邏輯核心的 5.10–6.25% 與 5.91–6.11%，SuperDesktop 本體分別為 1.87–2.34% 與 1.49–2.34%。總私有記憶體 P95 分別為 130.04–131.17 MiB 與 130.36–130.66 MiB。本次量測的 CPU 範圍有重疊。
+- 另一次開啟診斷記錄的 30 秒試用捕捉到 30 次時鐘更新。暖機後的間隔為 990–1056 ms，整個工作列共進行 86 次畫面同步。實際開始按鈕十次開關的暖開首繪中位數為 14 ms、最大 24 ms。量測位於 `SuperDesktop/target/taskbar-clock-idle-025e50e156204caaaf9706592c0d57c9`。
+
 ## 2026-12-20 工作列點擊使用即時視窗狀態
 
 - 按下單一視窗的工作列按鈕時，會核對該按鈕記錄的視窗控制代碼與程序，並讀取當下的前景及最小化狀態。點擊已在前景的視窗才會切換為最小化。這條路徑直接讀取目標視窗。 [Windows 前景視窗限制](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)
