@@ -1,5 +1,10 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 SuperDesktop 唯讀系統效能
+
+- 工作列右鍵新增「系統效能」，顯示 CPU、實體記憶體用量和程序數。視窗開啟後才開始背景取樣，間隔一秒。多個工作列共用一個檢視，關閉視窗即停止取樣。Windows 有多個處理器群組時，CPU 欄位會標示取樣的群組。 [Windows GetSystemTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getsystemtimes)
+- 190 項 Windows 測試通過。隔離 release 預覽驗證重複開啟共用同一個視窗、取得實際系統數值與正常關閉。紀錄位於 `SuperDesktop/target/system-performance-a83969dd37644ebf8fa8c987a90c0af4`。同版完成十次開始選單開關，暖開首幀中位數 13.95 ms，計時範圍為啟動器回呼至 GPUI 首繪。紀錄位於 `SuperDesktop/target/start-after-performance-a83969dd37644ebf8fa8c987a90c0af4`。
+
 ## 2026-12-20 SuperDesktop 通知套件註冊與回復
 
 - 安裝器先暫存新版檔案並備份已安裝的 SuperDesktop 檔案。同版本且登錄健康的通知套件沿用原登錄。其他版本交由 Windows 套件部署更新。出現部署錯誤時回復舊檔案，若登錄已改變則嘗試回到先前的套件版本。回復未完成時保留備份。 [Microsoft 外部位置套件文件](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/grant-identity-to-nonpackaged-apps)
