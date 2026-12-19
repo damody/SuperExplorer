@@ -5517,6 +5517,15 @@ impl ExplorerRoot {
         }
     }
 
+    /// Applies system theme changes even while the Explorer window is idle.
+    pub fn observe_windows_appearance(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.observe_window_appearance(window, |root, window, cx| {
+            root.sync_windows_appearance(window);
+            cx.notify();
+        })
+        .detach();
+    }
+
     /// Updates the live catalog locale; callers should `cx.notify()` for a redraw.
     pub fn set_locale(&mut self, locale: explorer_model::AppLocale) {
         self.state.set_locale(locale);
@@ -9909,7 +9918,30 @@ impl ExplorerRoot {
             self.preview_thumbnail_failed = false;
         }
         if durable_action {
-            self.notify_durable_state();
+            let saved = self.notify_durable_state();
+            if saved
+                && matches!(
+                    action,
+                    ExplorerAction::ToggleTheme | ExplorerAction::SetColorTheme(_)
+                )
+            {
+                // The session stores a single application theme. Peers must use the current
+                // choice so closing an older window cannot save a previous choice over it.
+                let theme = self.state.current_color_theme();
+                let source_id = window.window_handle().window_id();
+                let peers = cx.windows();
+                for peer in peers
+                    .into_iter()
+                    .filter_map(|handle| handle.downcast::<Self>())
+                {
+                    if peer.window_id() != source_id {
+                        let _ = peer.update(cx, |root, _, cx| {
+                            root.configure_color_theme(theme);
+                            cx.notify();
+                        });
+                    }
+                }
+            }
         }
         if let Some(scope) = self.state.take_confirmed_session_reset() {
             let accepted = self
@@ -19122,6 +19154,77 @@ mod tests {
                 .count(),
             2,
             "a missed or failed dynamic icon is retried on reconciliation"
+        );
+    }
+
+    #[gpui::test]
+    fn app_theme_override_is_saved_and_shared_with_other_windows(cx: &mut gpui::TestAppContext) {
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let saved_changes = saved.clone();
+        let owner = cx.add_window(move |window, cx| {
+            let mut root = ExplorerRoot::default();
+            root.observe_windows_appearance(window, cx);
+            root.attach_durable_state_observer(
+                Arc::new(move |_, _, _, _, _, _, theme| {
+                    saved_changes.lock().expect("theme writes").push(theme);
+                    true
+                }),
+                window,
+                cx,
+            );
+            root
+        });
+        let peer = cx.add_window(|window, cx| {
+            let root = ExplorerRoot::default();
+            root.observe_windows_appearance(window, cx);
+            root
+        });
+        for handle in [owner, peer] {
+            handle
+                .update(cx, |root, _, _| {
+                    assert_eq!(
+                        root.state.current_color_theme(),
+                        crate::theme::ColorTheme::FollowWindows
+                    );
+                    assert_eq!(root.tokens.theme.mode, ThemeMode::Light);
+                })
+                .expect("open window");
+        }
+        owner
+            .update(cx, |root, window, cx| {
+                root.dispatch_action_for_test(
+                    ExplorerAction::SetColorTheme(crate::theme::ColorTheme::OneDark),
+                    ActionSource::Keyboard,
+                    window,
+                    cx,
+                );
+            })
+            .expect("choose a custom palette");
+        peer.update(cx, |root, _, _| {
+            assert_eq!(
+                root.state.current_color_theme(),
+                crate::theme::ColorTheme::OneDark
+            );
+            assert_eq!(root.tokens.theme.mode, ThemeMode::Dark);
+        })
+        .expect("peer follows the saved preference");
+        owner
+            .update(cx, |root, window, cx| {
+                root.dispatch_action_for_test(
+                    ExplorerAction::SetColorTheme(crate::theme::ColorTheme::FollowWindows),
+                    ActionSource::Keyboard,
+                    window,
+                    cx,
+                );
+            })
+            .expect("return to the system theme");
+        peer.update(cx, |root, _, _| {
+            assert_eq!(root.tokens.theme.mode, ThemeMode::Light)
+        })
+        .expect("peer resumes following Windows");
+        assert_eq!(
+            saved.lock().expect("saved preferences").as_slice(),
+            &[None, Some("one-dark".to_owned()), None]
         );
     }
 

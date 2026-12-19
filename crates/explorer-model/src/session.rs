@@ -518,7 +518,7 @@ pub struct PersistedSessionPayload {
     /// Explicit UI language. `None` follows the Windows display language.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<AppLocale>,
-    /// Named color theme id (`windows-light`, `one-dark`, …). `None` is Windows Light.
+    /// Named color theme id (`windows-light`, `one-dark`, …). `None` follows Windows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
     /// Every remembered window, ordered from oldest-written to most-recently-written.

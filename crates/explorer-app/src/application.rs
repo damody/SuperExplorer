@@ -6443,6 +6443,7 @@ fn create_focused_explorer_root(
     }));
     root.attach_text_inputs(cx);
     root.attach_focus_handle(focus_handle);
+    root.observe_windows_appearance(window, cx);
     let focus_reporter = crate::mft_focus::FocusWindowReporterV1::new();
     focus_reporter.set_focused(window.is_window_active());
     cx.observe_window_activation(window, move |_, window, _| {
