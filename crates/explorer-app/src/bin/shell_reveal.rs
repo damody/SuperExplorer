@@ -5,7 +5,13 @@
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     let folders = std::env::args_os().skip(1).map(std::path::PathBuf::from);
-    if explorer_shell_win::run_download_reveal_resident(folders).is_err() {
+    let pinned_folders = || {
+        explorer_app::session_store::WindowsSessionStore::from_environment(
+            explorer_common::RoadmapLimits::default(),
+        )
+        .map_or_else(|_| Vec::new(), |store| store.pinned_local_paths())
+    };
+    if explorer_shell_win::run_download_reveal_resident(folders, pinned_folders).is_err() {
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS

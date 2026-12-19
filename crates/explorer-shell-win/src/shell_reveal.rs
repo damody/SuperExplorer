@@ -62,9 +62,12 @@ use windows::{
     core::{BOOL, BSTR, GUID, Interface as _, PCWSTR, PWSTR, Result, implement},
 };
 
-/// Registers explicit fixture folders, or the user's known folders when
-/// the caller supplies none. The supervising desktop owns the input pipe.
-pub fn run_download_reveal_resident(folders: impl IntoIterator<Item = PathBuf>) -> Result<()> {
+/// Registers explicit fixture folders or the user's known and pinned folders.
+/// The supervising desktop owns the input pipe.
+pub fn run_download_reveal_resident(
+    folders: impl IntoIterator<Item = PathBuf>,
+    pinned_folders: impl FnOnce() -> Vec<PathBuf>,
+) -> Result<()> {
     let input = unsafe { GetStdHandle(STD_INPUT_HANDLE)? };
     if unsafe { GetFileType(input) } != FILE_TYPE_PIPE {
         return Err(E_INVALIDARG.into());
@@ -77,11 +80,11 @@ pub fn run_download_reveal_resident(folders: impl IntoIterator<Item = PathBuf>) 
     }
     let _apartment = crate::sta::ApartmentGuard::initialize().map_err(|_| E_FAIL)?;
     let folders: Vec<_> = folders.into_iter().collect();
-    let folders = if folders.is_empty() {
-        known_reveal_folders()
-    } else {
-        folders
-    };
+    let mut folders = folders;
+    if folders.is_empty() {
+        folders = known_reveal_folders();
+        folders.extend(pinned_folders());
+    }
 
     let stopped = Arc::new(AtomicBool::new(false));
     let wake = Arc::new(create_wake_event()?);

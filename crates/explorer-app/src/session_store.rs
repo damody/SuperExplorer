@@ -10,8 +10,8 @@ use std::{
 
 use explorer_common::RoadmapLimits;
 use explorer_model::{
-    PersistedSessionEnvelope, SessionLoadOutcome, SessionLoadSource, SessionResetScope,
-    SessionStore, SessionStoreError,
+    LocationDescriptor, PersistedSessionEnvelope, SessionLoadOutcome, SessionLoadSource,
+    SessionResetScope, SessionStore, SessionStoreError,
 };
 
 const STATE_DIRECTORY: [&str; 3] = ["RustGpuiExplorer", "state", "v1"];
@@ -52,6 +52,29 @@ impl WindowsSessionStore {
             #[cfg(test)]
             fault: None,
         }
+    }
+
+    /// Reads local Quick Access paths without modifying or quarantining session files.
+    pub fn pinned_local_paths(&self) -> Vec<PathBuf> {
+        let snapshot = [self.current_path(), self.backup_path()]
+            .into_iter()
+            .find_map(|path| self.read_snapshot(&path).ok().flatten());
+        snapshot.map_or_else(Vec::new, |snapshot| {
+            snapshot
+                .envelope
+                .payload
+                .quick_access
+                .into_iter()
+                .filter_map(|pin| match pin.location {
+                    LocationDescriptor::FileSystem(path)
+                        if path.is_absolute() && explorer_model::network_unc_parts(&path).is_none() =>
+                    {
+                        Some(path)
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
     }
 
     fn current_path(&self) -> PathBuf {
@@ -623,6 +646,31 @@ mod tests {
             .filter_map(Result::ok)
             .any(|entry| entry.file_name().to_string_lossy().contains(".corrupt."));
         assert!(retained);
+    }
+
+    #[test]
+    fn pinned_local_paths_respects_empty_current_and_reads_backup_without_quarantine() {
+        let directory = TempDir::new().expect("temporary directory");
+        let limits = RoadmapLimits::default();
+        let store = WindowsSessionStore::at_root(directory.path().join("state"), limits);
+        let local = directory.path().join("釘選資料夾");
+        let original = snapshot(1);
+        let mut payload = original.payload;
+        payload.quick_access.push(PersistedQuickAccessPin {
+            location: LocationDescriptor::FileSystem(local.clone()),
+            display_name: "釘選資料夾".to_owned(),
+            order: 1,
+        });
+        let pinned =
+            PersistedSessionEnvelope::new(1, original.provenance, payload, limits).unwrap();
+        store.save(&pinned).unwrap();
+        assert_eq!(store.pinned_local_paths(), [local.clone()]);
+
+        store.save(&snapshot(2)).unwrap();
+        assert!(store.pinned_local_paths().is_empty());
+        fs::write(store.current_path(), b"broken current").unwrap();
+        assert_eq!(store.pinned_local_paths(), [local]);
+        assert_eq!(fs::read(store.current_path()).unwrap(), b"broken current");
     }
 
     #[test]
