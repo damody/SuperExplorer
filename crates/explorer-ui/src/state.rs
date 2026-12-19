@@ -10119,6 +10119,31 @@ impl AppViewState {
         command
     }
 
+    pub(crate) fn reveal_in_registered_window(
+        &mut self,
+        location: LocationDescriptor,
+        item: LocationDescriptor,
+    ) -> Option<ExplorerCommand> {
+        if !self
+            .tabs
+            .active_tab()
+            .history
+            .current()
+            .is_some_and(|entry| locations_identify_same_child(&entry.location, &location))
+        {
+            return self.open_intercepted_tab(location, Some(item));
+        }
+        let command = if self.presentation_row_for_location(&item).is_some() {
+            None
+        } else {
+            // A just-downloaded file may not be in the current viewport yet.
+            self.begin_active_navigation(location, true)
+        };
+        self.queue_leave_selection(item);
+        self.focus(FocusSurface::FileView);
+        command
+    }
+
     /// Remembers the tab [`Self::open_intercepted_tab`] just opened under the
     /// interceptor's `request_id`.
     pub fn remember_intercepted_tab(&mut self, request_id: u64, location: LocationDescriptor) {
@@ -26843,6 +26868,22 @@ mod tests {
             explorer_model::WindowEventOutcome::Applied
         );
         (state, folder)
+    }
+
+    #[test]
+    fn registered_shell_selection_reuses_the_matching_tab_and_refreshes_a_new_file() {
+        let (mut state, folder) = intercepted_tab_with_rows(46);
+        let tab_id = state.tabs().active_tab_id();
+        let tab_count = state.tabs().tabs().len();
+        let shown = explorer_model::LocationDescriptor::file_system(r"C:\fixture\zzz");
+        assert!(state.reveal_in_registered_window(folder.clone(), shown).is_none());
+        assert_eq!(focused_display_name(&state).as_deref(), Some("zzz"));
+        let new = explorer_model::LocationDescriptor::file_system(r"C:\fixture\download.txt");
+        let refresh = state.reveal_in_registered_window(folder, new.clone());
+        assert!(matches!(refresh, Some(explorer_model::ExplorerCommand::Refresh { .. })));
+        assert_eq!(state.pending_leave_selection.as_ref().unwrap().child, new);
+        assert_eq!(state.tabs().active_tab_id(), tab_id);
+        assert_eq!(state.tabs().tabs().len(), tab_count);
     }
 
     #[test]

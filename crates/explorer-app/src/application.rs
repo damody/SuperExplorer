@@ -6325,15 +6325,42 @@ fn create_explorer_root(
         // from an in-process handler and abort while GPUI drops jump-list paths.
         crate::shell::open_default_detached(location).map_err(|error| error.to_string())
     }));
-    root.attach_live_window_publisher(Arc::new(|tabs, active| {
+    let intercept_window_hwnd = gpui_window_hwnd(window);
+    #[cfg(windows)]
+    let registered_selection = Arc::new(Mutex::new(None));
+    #[cfg(windows)]
+    let shell_reveal = {
+        let selection = Arc::clone(&registered_selection);
+        explorer_shell_win::ShellRevealWindow::new(intercept_window_hwnd, move |folder, item| {
+            if let Ok(mut pending) = selection.lock() {
+                *pending = Some(explorer_ui::InterceptedTabEvent::RegisteredSelection {
+                    location: explorer_model::LocationDescriptor::file_system(folder),
+                    item: explorer_model::LocationDescriptor::file_system(item),
+                });
+            }
+        })
+    };
+    root.attach_live_window_publisher(Arc::new(move |tabs, active| {
+        #[cfg(windows)]
+        shell_reveal.set_folder(tabs.get(active).and_then(|(location, _)| location.path()));
         crate::explorer_handoff::publish_live_window(tabs, active);
     }));
     root.attach_handoff_to_file_explorer(Arc::new(|tabs, active| {
         crate::explorer_handoff::handoff_all_windows(tabs, active)
     }));
-    let intercept_window_hwnd = gpui_window_hwnd(window);
     root.attach_intercepted_tab_source(
-        Arc::new(move || crate::explorer_intercept::drain_intercepted_tabs(intercept_window_hwnd)),
+        Arc::new(move || {
+            let events = crate::explorer_intercept::drain_intercepted_tabs(intercept_window_hwnd);
+            #[cfg(windows)]
+            if let Ok(mut pending) = registered_selection.lock()
+                && let Some(selection) = pending.take()
+            {
+                let mut events = events;
+                events.push(selection);
+                return events;
+            }
+            events
+        }),
         Arc::new(move || {
             crate::explorer_intercept::activate_window_for_intercepted_tabs(intercept_window_hwnd);
         }),

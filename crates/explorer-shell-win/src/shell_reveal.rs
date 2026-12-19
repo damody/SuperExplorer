@@ -1,0 +1,716 @@
+//! Registers local folder windows for the shell's "Show in folder" request.
+
+#![expect(
+    unsafe_code,
+    reason = "IShellWindows and Shell PIDLs require Win32 COM"
+)]
+
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    os::windows::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    ptr,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+};
+
+use windows::{
+    Win32::{
+        Foundation::{
+            E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, HWND, SHANDLE_PTR,
+            VARIANT_BOOL, VARIANT_TRUE,
+        },
+        Storage::FileSystem::GetDriveTypeW,
+        System::{
+            Com::{
+                CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IBindCtx, IDispatch, IDispatch_Impl,
+                IServiceProvider, IServiceProvider_Impl,
+            },
+            Ole::IOleWindow_Impl,
+            Variant::{InitVariantFromBuffer, VARIANT},
+        },
+        UI::{
+            Shell::{
+                Common::ITEMIDLIST, ILCombine, ILGetSize, IShellBrowser, IShellBrowser_Impl,
+                IShellView, IShellView_Impl, IShellWindows, IWebBrowser_Impl, IWebBrowser2,
+                IWebBrowser2_Impl, IWebBrowserApp_Impl, SHGetDesktopFolder, SHGetNameFromIDList,
+                SHParseDisplayName, SIGDN_FILESYSPATH, SVSI_SELECT, SWC_BROWSER, ShellWindows,
+            },
+            WindowsAndMessaging::{
+                DispatchMessageW, IsWindow, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
+                PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage,
+            },
+        },
+    },
+    core::{BOOL, BSTR, GUID, Interface as _, PCWSTR, PWSTR, Result, implement},
+};
+
+type RevealCallback = Arc<dyn Fn(PathBuf, PathBuf) + Send + Sync>;
+
+/// Publishes the active folder of one live window. The registration follows
+/// that window's lifetime, and delivers requests only to its own callback.
+pub struct ShellRevealWindow {
+    hwnd: u64,
+    folder: Mutex<Option<PathBuf>>,
+    callback: RevealCallback,
+}
+
+impl ShellRevealWindow {
+    pub fn new(hwnd: u64, callback: impl Fn(PathBuf, PathBuf) + Send + Sync + 'static) -> Self {
+        Self {
+            hwnd,
+            folder: Mutex::new(None),
+            callback: Arc::new(callback),
+        }
+    }
+
+    pub fn set_folder(&self, folder: Option<&Path>) {
+        let folder = folder.filter(|path| path.is_absolute()).map(Path::to_owned);
+        let Ok(mut current) = self.folder.lock() else {
+            return;
+        };
+        if *current == folder || self.hwnd == 0 {
+            return;
+        }
+        *current = folder.clone();
+        if let Some(sender) = registrar() {
+            let _ = sender.send(Update {
+                hwnd: self.hwnd,
+                folder,
+                callback: Arc::clone(&self.callback),
+            });
+        }
+    }
+}
+
+impl Drop for ShellRevealWindow {
+    fn drop(&mut self) {
+        self.set_folder(None);
+    }
+}
+
+struct Update {
+    hwnd: u64,
+    folder: Option<PathBuf>,
+    callback: RevealCallback,
+}
+
+static REGISTRAR: OnceLock<Option<mpsc::Sender<Update>>> = OnceLock::new();
+
+fn registrar() -> Option<&'static mpsc::Sender<Update>> {
+    REGISTRAR
+        .get_or_init(|| {
+            let (sender, receiver) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("superexplorer-shell-reveal".into())
+                .spawn(move || run_registrar(receiver))
+                .ok()?;
+            Some(sender)
+        })
+        .as_ref()
+}
+
+fn run_registrar(receiver: mpsc::Receiver<Update>) {
+    let Ok(_apartment) = crate::sta::ApartmentGuard::initialize() else {
+        return;
+    };
+    let mut registrations = HashMap::<u64, Registration>::new();
+    let mut message = MSG::default();
+    loop {
+        while unsafe { PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        loop {
+            match receiver.try_recv() {
+                Ok(update) => {
+                    registrations.remove(&update.hwnd);
+                    if let Some(folder) = update.folder {
+                        match Registration::open(update.hwnd, folder, update.callback) {
+                            Ok(registration) => {
+                                registrations.insert(update.hwnd, registration);
+                            }
+                            Err(error) => {
+                                tracing::debug!(%error, "could not register Shell reveal window")
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return,
+            }
+        }
+        registrations.retain(|hwnd, _| unsafe { IsWindow(Some(window_handle(*hwnd))) }.as_bool());
+        let _ = unsafe { MsgWaitForMultipleObjectsEx(None, 25, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+    }
+}
+
+fn window_handle(hwnd: u64) -> HWND {
+    HWND(hwnd as usize as *mut c_void)
+}
+
+struct Registration {
+    shell: IShellWindows,
+    cookies: Vec<i32>,
+    target: Arc<RevealTarget>,
+}
+
+impl Registration {
+    fn open(hwnd: u64, folder: PathBuf, callback: RevealCallback) -> Result<Self> {
+        let root = folder.ancestors().last().ok_or(E_INVALIDARG)?;
+        let drive: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
+        if !matches!(unsafe { GetDriveTypeW(PCWSTR(drive.as_ptr())) }, 2 | 3 | 6) {
+            return Err(E_INVALIDARG.into());
+        }
+        let shell: IShellWindows = unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)? };
+        let target = Arc::new(RevealTarget {
+            hwnd,
+            folder,
+            callback,
+            active: AtomicBool::new(true),
+        });
+        let mut registration = Self {
+            shell,
+            cookies: Vec::new(),
+            target,
+        };
+        for desktop_spelling in [false, true] {
+            if let Err(error) = registration.register_location(desktop_spelling) {
+                tracing::debug!(%error, desktop_spelling, "could not register Shell folder spelling");
+            }
+        }
+        if registration.cookies.is_empty() {
+            return Err(E_FAIL.into());
+        }
+        Ok(registration)
+    }
+
+    fn register_location(&mut self, desktop_spelling: bool) -> Result<()> {
+        let pidl = folder_pidl(&self.target.folder, desktop_spelling)?;
+        let location = unsafe { InitVariantFromBuffer(pidl.0.cast(), ILGetSize(Some(pidl.0)))? };
+        let browser: IWebBrowser2 = RevealBrowser {
+            target: Arc::clone(&self.target),
+        }
+        .into();
+        let dispatch: IDispatch = browser.cast()?;
+        let cookie = unsafe {
+            self.shell
+                .Register(&dispatch, self.target.hwnd as i32, SWC_BROWSER)?
+        };
+        if let Err(error) = unsafe { self.shell.OnNavigate(cookie, &raw const location) } {
+            let _ = unsafe { self.shell.Revoke(cookie) };
+            return Err(error);
+        }
+        self.cookies.push(cookie);
+        Ok(())
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.target.active.store(false, Ordering::Release);
+        for cookie in self.cookies.drain(..) {
+            let _ = unsafe { self.shell.Revoke(cookie) };
+        }
+    }
+}
+
+struct OwnedPidl(*mut ITEMIDLIST);
+
+impl Drop for OwnedPidl {
+    fn drop(&mut self) {
+        unsafe { CoTaskMemFree(Some(self.0.cast())) };
+    }
+}
+
+fn folder_pidl(folder: &Path, desktop_spelling: bool) -> Result<OwnedPidl> {
+    let mut raw = ptr::null_mut();
+    let mut name: Vec<_> = folder.as_os_str().encode_wide().collect();
+    if desktop_spelling && !name.last().is_some_and(|&c| c == u16::from(b'\\')) {
+        name.push(u16::from(b'\\'));
+    }
+    name.push(0);
+    unsafe {
+        if desktop_spelling {
+            SHGetDesktopFolder()?.ParseDisplayName(
+                HWND::default(),
+                None::<&IBindCtx>,
+                PWSTR(name.as_mut_ptr()),
+                None,
+                &raw mut raw,
+                ptr::null_mut(),
+            )?;
+        } else {
+            SHParseDisplayName(
+                PCWSTR(name.as_ptr()),
+                None::<&IBindCtx>,
+                &raw mut raw,
+                0,
+                None,
+            )?;
+        }
+    }
+    if raw.is_null() {
+        Err(E_FAIL.into())
+    } else {
+        Ok(OwnedPidl(raw))
+    }
+}
+
+struct RevealTarget {
+    hwnd: u64,
+    folder: PathBuf,
+    callback: RevealCallback,
+    active: AtomicBool,
+}
+
+impl RevealTarget {
+    fn select(&self, child: *const ITEMIDLIST) -> Result<()> {
+        if child.is_null()
+            || !self.active.load(Ordering::Acquire)
+            || !unsafe { IsWindow(Some(window_handle(self.hwnd))) }.as_bool()
+        {
+            return Err(E_INVALIDARG.into());
+        }
+        // SelectItem normally supplies a child PIDL. The absolute spelling is
+        // accepted only when it identifies an item directly in this folder.
+        let parent = folder_pidl(&self.folder, false)?;
+        let combined = OwnedPidl(unsafe { ILCombine(Some(parent.0), Some(child)) });
+        let item = self
+            .local_item(combined.0)
+            .or_else(|| self.local_item(child))
+            .ok_or(E_INVALIDARG)?;
+        tracing::info!(hwnd = self.hwnd, "registered Shell reveal selected an item");
+        (self.callback)(self.folder.clone(), item);
+        Ok(())
+    }
+
+    fn local_item(&self, pidl: *const ITEMIDLIST) -> Option<PathBuf> {
+        if pidl.is_null() {
+            return None;
+        }
+        let name = unsafe { SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH).ok()? };
+        let owned = unsafe { crate::native::CoTaskMem::from_raw(name.0)? };
+        let path = PathBuf::from(unsafe { PCWSTR(owned.as_ptr()).to_string().ok()? });
+        let parent = path.parent()?;
+        windows_path_eq(parent, &self.folder).then_some(path)
+    }
+}
+
+fn windows_path_eq(a: &Path, b: &Path) -> bool {
+    use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+    let a: Vec<_> = a.as_os_str().encode_wide().collect();
+    let b: Vec<_> = b.as_os_str().encode_wide().collect();
+    unsafe { CompareStringOrdinal(&a, &b, true) == CSTR_EQUAL }
+}
+
+#[implement(IWebBrowser2, IServiceProvider)]
+struct RevealBrowser {
+    target: Arc<RevealTarget>,
+}
+
+#[implement(IDispatch, IServiceProvider)]
+struct RevealDocument {
+    target: Arc<RevealTarget>,
+}
+
+#[implement(IShellBrowser)]
+struct RevealShellBrowser {
+    target: Arc<RevealTarget>,
+}
+
+#[implement(IShellView)]
+struct RevealView {
+    target: Arc<RevealTarget>,
+}
+
+// The Shell calls a small subset of these standard COM interfaces. Reject
+// everything unrelated to identifying this window and revealing a file.
+macro_rules! unsupported {
+    ($(fn $name:ident($($arg:tt)*) -> $result:ty;)*) => {
+        $(fn $name($($arg)*) -> $result { Err(E_NOTIMPL.into()) })*
+    };
+}
+
+fn query_reveal_service(
+    target: &Arc<RevealTarget>,
+    iid: *const GUID,
+    output: *mut *mut c_void,
+) -> Result<()> {
+    if iid.is_null() || output.is_null() {
+        return Err(E_POINTER.into());
+    }
+    unsafe { output.write(ptr::null_mut()) };
+    let iid = unsafe { &*iid };
+    if *iid == IShellBrowser::IID {
+        let browser: IShellBrowser = RevealShellBrowser {
+            target: Arc::clone(target),
+        }
+        .into();
+        return unsafe { browser.query(iid, output).ok() };
+    }
+    if *iid == IShellView::IID {
+        let view: IShellView = RevealView {
+            target: Arc::clone(target),
+        }
+        .into();
+        return unsafe { view.query(iid, output).ok() };
+    }
+    Err(E_NOINTERFACE.into())
+}
+
+impl IServiceProvider_Impl for RevealBrowser_Impl {
+    fn QueryService(
+        &self,
+        _: *const GUID,
+        iid: *const GUID,
+        output: *mut *mut c_void,
+    ) -> Result<()> {
+        query_reveal_service(&self.target, iid, output)
+    }
+}
+
+impl IServiceProvider_Impl for RevealDocument_Impl {
+    fn QueryService(
+        &self,
+        _: *const GUID,
+        iid: *const GUID,
+        output: *mut *mut c_void,
+    ) -> Result<()> {
+        query_reveal_service(&self.target, iid, output)
+    }
+}
+
+impl IDispatch_Impl for RevealBrowser_Impl {
+    fn GetTypeInfoCount(&self) -> Result<u32> {
+        Ok(0)
+    }
+    unsupported! {
+        fn GetTypeInfo(&self, _: u32, _: u32) -> Result<windows::Win32::System::Com::ITypeInfo>;
+        fn GetIDsOfNames(&self, _: *const GUID, _: *const PCWSTR, _: u32, _: u32, _: *mut i32) -> Result<()>;
+        fn Invoke(&self, _: i32, _: *const GUID, _: u32, _: windows::Win32::System::Com::DISPATCH_FLAGS, _: *const windows::Win32::System::Com::DISPPARAMS, _: *mut VARIANT, _: *mut windows::Win32::System::Com::EXCEPINFO, _: *mut u32) -> Result<()>;
+    }
+}
+
+impl IDispatch_Impl for RevealDocument_Impl {
+    fn GetTypeInfoCount(&self) -> Result<u32> {
+        Ok(0)
+    }
+    unsupported! {
+        fn GetTypeInfo(&self, _: u32, _: u32) -> Result<windows::Win32::System::Com::ITypeInfo>;
+        fn GetIDsOfNames(&self, _: *const GUID, _: *const PCWSTR, _: u32, _: u32, _: *mut i32) -> Result<()>;
+        fn Invoke(&self, _: i32, _: *const GUID, _: u32, _: windows::Win32::System::Com::DISPATCH_FLAGS, _: *const windows::Win32::System::Com::DISPPARAMS, _: *mut VARIANT, _: *mut windows::Win32::System::Com::EXCEPINFO, _: *mut u32) -> Result<()>;
+    }
+}
+
+impl IWebBrowser_Impl for RevealBrowser_Impl {
+    fn Document(&self) -> Result<IDispatch> {
+        Ok(RevealDocument {
+            target: Arc::clone(&self.target),
+        }
+        .into())
+    }
+    fn LocationName(&self) -> Result<BSTR> {
+        Ok(BSTR::from(self.target.folder.to_string_lossy().as_ref()))
+    }
+    fn LocationURL(&self) -> Result<BSTR> {
+        Ok(BSTR::from(format!(
+            "file:///{}",
+            self.target.folder.to_string_lossy().replace('\\', "/")
+        )))
+    }
+    unsupported! {
+        fn GoBack(&self) -> Result<()>;
+        fn GoForward(&self) -> Result<()>;
+        fn GoHome(&self) -> Result<()>;
+        fn GoSearch(&self) -> Result<()>;
+        fn Navigate(&self, _: &BSTR, _: *const VARIANT, _: *const VARIANT, _: *const VARIANT, _: *const VARIANT) -> Result<()>;
+        fn Refresh(&self) -> Result<()>;
+        fn Refresh2(&self, _: *const VARIANT) -> Result<()>;
+        fn Stop(&self) -> Result<()>;
+        fn Application(&self) -> Result<IDispatch>;
+        fn Parent(&self) -> Result<IDispatch>;
+        fn Container(&self) -> Result<IDispatch>;
+        fn TopLevelContainer(&self) -> Result<VARIANT_BOOL>;
+        fn Type(&self) -> Result<BSTR>;
+        fn Left(&self) -> Result<i32>;
+        fn SetLeft(&self, _: i32) -> Result<()>;
+        fn Top(&self) -> Result<i32>;
+        fn SetTop(&self, _: i32) -> Result<()>;
+        fn Width(&self) -> Result<i32>;
+        fn SetWidth(&self, _: i32) -> Result<()>;
+        fn Height(&self) -> Result<i32>;
+        fn SetHeight(&self, _: i32) -> Result<()>;
+        fn Busy(&self) -> Result<VARIANT_BOOL>;
+    }
+}
+
+impl IWebBrowserApp_Impl for RevealBrowser_Impl {
+    fn HWND(&self) -> Result<SHANDLE_PTR> {
+        Ok(SHANDLE_PTR(self.target.hwnd as isize))
+    }
+    fn Visible(&self) -> Result<VARIANT_BOOL> {
+        Ok(VARIANT_TRUE)
+    }
+    unsupported! {
+        fn Quit(&self) -> Result<()>;
+        fn ClientToWindow(&self, _: *mut i32, _: *mut i32) -> Result<()>;
+        fn PutProperty(&self, _: &BSTR, _: &VARIANT) -> Result<()>;
+        fn GetProperty(&self, _: &BSTR) -> Result<VARIANT>;
+        fn Name(&self) -> Result<BSTR>;
+        fn FullName(&self) -> Result<BSTR>;
+        fn Path(&self) -> Result<BSTR>;
+        fn SetVisible(&self, _: VARIANT_BOOL) -> Result<()>;
+        fn StatusBar(&self) -> Result<VARIANT_BOOL>;
+        fn SetStatusBar(&self, _: VARIANT_BOOL) -> Result<()>;
+        fn StatusText(&self) -> Result<BSTR>;
+        fn SetStatusText(&self, _: &BSTR) -> Result<()>;
+        fn ToolBar(&self) -> Result<i32>;
+        fn SetToolBar(&self, _: i32) -> Result<()>;
+        fn MenuBar(&self) -> Result<VARIANT_BOOL>;
+        fn SetMenuBar(&self, _: VARIANT_BOOL) -> Result<()>;
+        fn FullScreen(&self) -> Result<VARIANT_BOOL>;
+        fn SetFullScreen(&self, _: VARIANT_BOOL) -> Result<()>;
+    }
+}
+
+impl IWebBrowser2_Impl for RevealBrowser_Impl {
+    unsupported! {
+        fn Navigate2(&self, _: *const VARIANT, _: *const VARIANT, _: *const VARIANT, _: *const VARIANT, _: *const VARIANT) -> Result<()>;
+        fn QueryStatusWB(&self, _: windows::Win32::System::Ole::OLECMDID) -> Result<windows::Win32::System::Ole::OLECMDF>;
+        fn ExecWB(&self, _: windows::Win32::System::Ole::OLECMDID, _: windows::Win32::System::Ole::OLECMDEXECOPT, _: *const VARIANT, _: *mut VARIANT) -> Result<()>;
+        fn ShowBrowserBar(&self, _: *const VARIANT, _: *const VARIANT, _: *const VARIANT) -> Result<()>;
+        fn ReadyState(&self) -> Result<windows::Win32::System::Ole::READYSTATE>;
+        fn Offline(&self) -> Result<VARIANT_BOOL>;
+        fn SetOffline(&self, _: VARIANT_BOOL) -> Result<()>;
+        fn Silent(&self) -> Result<VARIANT_BOOL>;
+        fn SetSilent(&self, _: VARIANT_BOOL) -> Result<()>;
+        fn RegisterAsBrowser(&self) -> Result<VARIANT_BOOL>;
+        fn SetRegisterAsBrowser(&self, _: VARIANT_BOOL) -> Result<()>;
+        fn RegisterAsDropTarget(&self) -> Result<VARIANT_BOOL>;
+        fn SetRegisterAsDropTarget(&self, _: VARIANT_BOOL) -> Result<()>;
+        fn TheaterMode(&self) -> Result<VARIANT_BOOL>;
+        fn SetTheaterMode(&self, _: VARIANT_BOOL) -> Result<()>;
+        fn AddressBar(&self) -> Result<VARIANT_BOOL>;
+        fn SetAddressBar(&self, _: VARIANT_BOOL) -> Result<()>;
+        fn Resizable(&self) -> Result<VARIANT_BOOL>;
+        fn SetResizable(&self, _: VARIANT_BOOL) -> Result<()>;
+    }
+}
+
+impl IOleWindow_Impl for RevealShellBrowser_Impl {
+    fn GetWindow(&self) -> Result<HWND> {
+        Ok(window_handle(self.target.hwnd))
+    }
+    unsupported! {
+        fn ContextSensitiveHelp(&self, _: BOOL) -> Result<()>;
+    }
+}
+
+impl IOleWindow_Impl for RevealView_Impl {
+    fn GetWindow(&self) -> Result<HWND> {
+        Ok(window_handle(self.target.hwnd))
+    }
+    unsupported! {
+        fn ContextSensitiveHelp(&self, _: BOOL) -> Result<()>;
+    }
+}
+
+impl IShellBrowser_Impl for RevealShellBrowser_Impl {
+    fn QueryActiveShellView(&self) -> Result<IShellView> {
+        Ok(RevealView {
+            target: Arc::clone(&self.target),
+        }
+        .into())
+    }
+    unsupported! {
+        fn InsertMenusSB(&self, _: windows::Win32::UI::WindowsAndMessaging::HMENU, _: *mut windows::Win32::System::Ole::OLEMENUGROUPWIDTHS) -> Result<()>;
+        fn SetMenuSB(&self, _: windows::Win32::UI::WindowsAndMessaging::HMENU, _: isize, _: HWND) -> Result<()>;
+        fn RemoveMenusSB(&self, _: windows::Win32::UI::WindowsAndMessaging::HMENU) -> Result<()>;
+        fn SetStatusTextSB(&self, _: &PCWSTR) -> Result<()>;
+        fn EnableModelessSB(&self, _: BOOL) -> Result<()>;
+        fn TranslateAcceleratorSB(&self, _: *const MSG, _: u16) -> Result<()>;
+        fn BrowseObject(&self, _: *const ITEMIDLIST, _: u32) -> Result<()>;
+        fn GetViewStateStream(&self, _: u32) -> Result<windows::Win32::System::Com::IStream>;
+        fn GetControlWindow(&self, _: u32) -> Result<HWND>;
+        fn SendControlMsg(&self, _: u32, _: u32, _: windows::Win32::Foundation::WPARAM, _: windows::Win32::Foundation::LPARAM, _: *mut windows::Win32::Foundation::LRESULT) -> Result<()>;
+        fn OnViewWindowActive(&self, _: windows::core::Ref<'_, IShellView>) -> Result<()>;
+        fn SetToolbarItems(&self, _: *const windows::Win32::UI::Controls::TBBUTTON, _: u32, _: u32) -> Result<()>;
+    }
+}
+
+impl IShellView_Impl for RevealView_Impl {
+    fn TranslateAccelerator(&self, _: *const MSG) -> windows::core::HRESULT {
+        E_NOTIMPL
+    }
+    fn UIActivate(&self, _: u32) -> Result<()> {
+        Ok(())
+    }
+    fn SelectItem(&self, pidl: *const ITEMIDLIST, flags: u32) -> Result<()> {
+        if flags & SVSI_SELECT.0 as u32 != 0 {
+            self.target.select(pidl)
+        } else {
+            Ok(())
+        }
+    }
+    unsupported! {
+        fn EnableModeless(&self, _: BOOL) -> Result<()>;
+        fn Refresh(&self) -> Result<()>;
+        fn CreateViewWindow(&self, _: windows::core::Ref<'_, IShellView>, _: *const windows::Win32::UI::Shell::FOLDERSETTINGS, _: windows::core::Ref<'_, IShellBrowser>, _: *const windows::Win32::Foundation::RECT) -> Result<HWND>;
+        fn DestroyViewWindow(&self) -> Result<()>;
+        fn GetCurrentInfo(&self) -> Result<windows::Win32::UI::Shell::FOLDERSETTINGS>;
+        fn AddPropertySheetPages(&self, _: u32, _: windows::Win32::UI::Controls::LPFNSVADDPROPSHEETPAGE, _: windows::Win32::Foundation::LPARAM) -> Result<()>;
+        fn SaveViewState(&self) -> Result<()>;
+        fn GetItemObject(&self, _: &windows::Win32::UI::Shell::_SVGIO, _: *const GUID, _: *mut *mut c_void) -> Result<()>;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use windows::Win32::UI::{
+        Shell::{SHOpenFolderAndSelectItems, SWFO_NEEDDISPATCH},
+        WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        },
+    };
+
+    struct TestWindow(HWND);
+
+    impl TestWindow {
+        fn new() -> Self {
+            Self(unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    windows::core::w!("STATIC"),
+                    windows::core::w!("SuperExplorer Shell reveal test"),
+                    WS_OVERLAPPEDWINDOW,
+                    0,
+                    0,
+                    160,
+                    100,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            })
+        }
+
+        fn id(&self) -> u64 {
+            self.0.0 as usize as u64
+        }
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    fn wait_for_registration(folder: &Path, expected: u64) {
+        let shell: IShellWindows =
+            unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).unwrap() };
+        let pidl = folder_pidl(folder, false).unwrap();
+        let location =
+            unsafe { InitVariantFromBuffer(pidl.0.cast(), ILGetSize(Some(pidl.0))).unwrap() };
+        let desktop = VARIANT::default();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let mut hwnd = 0;
+            let result = unsafe {
+                shell.FindWindowSW(
+                    &raw const location,
+                    &raw const desktop,
+                    SWC_BROWSER,
+                    &raw mut hwnd,
+                    SWFO_NEEDDISPATCH,
+                )
+            };
+            if result.is_ok() && hwnd as u64 == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Shell did not find expected window {expected}; last result {result:?}, hwnd={hwnd}"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    #[test]
+    #[ignore = "runs the native desktop Shell reveal API on two scoped test windows"]
+    fn native_reveal_resolves_two_registered_windows_by_folder() {
+        let _apartment = crate::sta::ApartmentGuard::initialize().unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let first = temporary.path().join("first");
+        let second = temporary.path().join("下載 資料");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let file = second.join("報告 å.txt");
+        std::fs::write(&file, "fixture").unwrap();
+        let first_window = TestWindow::new();
+        let second_window = TestWindow::new();
+        let (send, receive) = mpsc::channel();
+        let first_sender = send.clone();
+        let first_registration = ShellRevealWindow::new(first_window.id(), move |folder, item| {
+            let _ = first_sender.send((1, folder, item));
+        });
+        let second_registration =
+            ShellRevealWindow::new(second_window.id(), move |folder, item| {
+                let _ = send.send((2, folder, item));
+            });
+        first_registration.set_folder(Some(&first));
+        second_registration.set_folder(Some(&second));
+        wait_for_registration(&first, first_window.id());
+        wait_for_registration(&second, second_window.id());
+        let absolute_item = folder_pidl(&file, false).unwrap();
+        unsafe { SHOpenFolderAndSelectItems(absolute_item.0, None, 0).unwrap() };
+        assert_eq!(
+            receive.recv_timeout(Duration::from_secs(3)).unwrap(),
+            (2, second.clone(), file.clone()),
+        );
+        assert!(receive.try_recv().is_err());
+
+        // Chromium looks up its parent with the desktop folder parser and
+        // supplies the absolute file PIDL in the selection array.
+        let browser_parent = folder_pidl(&second, true).unwrap();
+        unsafe {
+            SHOpenFolderAndSelectItems(browser_parent.0, Some(&[absolute_item.0.cast_const()]), 0)
+                .unwrap();
+        }
+        assert_eq!(
+            receive.recv_timeout(Duration::from_secs(3)).unwrap(),
+            (2, second, file),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a running SuperExplorer fixture window and an absolute fixture file"]
+    fn native_reveal_finds_a_running_application_window() {
+        let _apartment = crate::sta::ApartmentGuard::initialize().unwrap();
+        let item = std::env::var_os("SUPEREXPLORER_REVEAL_FIXTURE_FILE")
+            .map(PathBuf::from)
+            .expect("fixture file");
+        let hwnd = std::env::var("SUPEREXPLORER_REVEAL_FIXTURE_HWND")
+            .expect("fixture window handle")
+            .parse::<u64>()
+            .unwrap();
+        let folder = item.parent().expect("fixture parent");
+        wait_for_registration(folder, hwnd);
+        let browser_parent = folder_pidl(folder, true).unwrap();
+        let absolute_item = folder_pidl(&item, false).unwrap();
+        unsafe {
+            SHOpenFolderAndSelectItems(browser_parent.0, Some(&[absolute_item.0.cast_const()]), 0)
+                .unwrap();
+        }
+    }
+}

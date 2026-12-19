@@ -1789,6 +1789,11 @@ pub enum InterceptedTabEvent {
         location: explorer_model::LocationDescriptor,
         item: explorer_model::LocationDescriptor,
     },
+    /// Selects a file through this window's registered Shell folder.
+    RegisteredSelection {
+        location: explorer_model::LocationDescriptor,
+        item: explorer_model::LocationDescriptor,
+    },
 }
 pub type InterceptedTabSource = Arc<dyn Fn() -> Vec<InterceptedTabEvent> + Send + Sync>;
 /// Brings the window that just opened intercepted tabs to the foreground.
@@ -5574,6 +5579,15 @@ impl ExplorerRoot {
                     selected_late |= self
                         .state
                         .apply_late_intercepted_selection(request_id, &location, item);
+                }
+                InterceptedTabEvent::RegisteredSelection { location, item } => {
+                    took_request = true;
+                    if let Some(command) = self.state.reveal_in_registered_window(location, item) {
+                        self.submit_command(command);
+                        opened = true;
+                    } else {
+                        selected_late = true;
+                    }
                 }
             }
         }

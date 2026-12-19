@@ -43,6 +43,7 @@ mod icon;
 mod icon_disk_cache;
 mod icon_raw_cache;
 mod immersive_popup;
+mod shell_reveal;
 pub use bc7_codec::{Bc7PipelineStatsV1, bc7_pipeline_stats};
 pub use bc7_pipeline::{Bc7JobStatsV1, job_stats as bc7_job_stats};
 pub use icon_disk_cache::{
@@ -106,6 +107,7 @@ pub use process_current_directory::{
 };
 pub use restart_manager::discover_lock_owners_read_only;
 pub use shell_new::{registered_shell_new_items, registered_shell_new_items_in_worker};
+pub use shell_reveal::ShellRevealWindow;
 pub use sta::{
     ShellDomainDiagnostics, ShellStaEndpointError, ShellStaError, ShellStaHandle, ShellStaState,
     StaResourceSnapshot,
