@@ -291,8 +291,22 @@ impl Engine<'_, '_> {
             FileOperationKind::PermanentDelete { items, .. } => {
                 Ok(self.per_item(items, None, Engine::remove_tree))
             }
-            FileOperationKind::CreateShortcut { items } => {
-                Ok(self.per_item(items, None, |_, path| create_link(path).map(|_| ())))
+            FileOperationKind::CreateShortcut { items, destination } => {
+                let destination = destination
+                    .as_ref()
+                    .map(|location| {
+                        location.path().ok_or_else(|| {
+                            input(
+                                "create link",
+                                "無法在這裡建立連結。",
+                                "shortcut destination is not a local folder",
+                            )
+                        })
+                    })
+                    .transpose()?;
+                Ok(self.per_item(items, None, |_, path| {
+                    create_link(path, destination).map(|_| ())
+                }))
             }
             FileOperationKind::Rename { item, new_name } => {
                 let decision = self.decision;
@@ -843,7 +857,7 @@ fn validate_request(request: &FileOperationRequest) -> Result<(), ExplorerError>
         | FileOperationKind::Move { items, .. }
         | FileOperationKind::RecycleDelete { items }
         | FileOperationKind::PermanentDelete { items, .. }
-        | FileOperationKind::CreateShortcut { items }
+        | FileOperationKind::CreateShortcut { items, .. }
             if items.is_empty() =>
         {
             Err(input(
@@ -936,7 +950,7 @@ fn create_new_item(target: &Path, recipe: &ShellNewItemRecipe) -> Result<(), Exp
 }
 
 /// Creates `Link to <name>` (numbered if taken) next to `path`, like Nautilus "Make Link".
-fn create_link(path: &Path) -> Result<PathBuf, ExplorerError> {
+fn create_link(path: &Path, destination: Option<&Path>) -> Result<PathBuf, ExplorerError> {
     let name = path.file_name().ok_or_else(|| {
         input(
             "create link",
@@ -946,7 +960,11 @@ fn create_link(path: &Path) -> Result<PathBuf, ExplorerError> {
     })?;
     let mut link_name = OsString::from("Link to ");
     link_name.push(name);
-    let mut link = path.with_file_name(link_name);
+    let mut link = if let Some(destination) = destination {
+        destination.join(link_name)
+    } else {
+        path.with_file_name(link_name)
+    };
     if fs::symlink_metadata(&link).is_ok() {
         link = unique_sibling(&link);
     }

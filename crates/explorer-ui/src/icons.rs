@@ -207,6 +207,8 @@ pub fn remote_file_icon(
 pub enum ExplorerIcon {
     Back,
     Forward,
+    Undo,
+    Redo,
     Up,
     Refresh,
     New,
@@ -233,9 +235,11 @@ pub enum ExplorerIcon {
 }
 
 impl ExplorerIcon {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 27] = [
         Self::Back,
         Self::Forward,
+        Self::Undo,
+        Self::Redo,
         Self::Up,
         Self::Refresh,
         Self::New,
@@ -265,6 +269,8 @@ impl ExplorerIcon {
         match self {
             Self::Back => "back",
             Self::Forward => "forward",
+            Self::Undo => "undo",
+            Self::Redo => "redo",
             Self::Up => "up",
             Self::Refresh => "refresh",
             Self::New => "new",

@@ -1175,7 +1175,9 @@ pub struct AppViewState {
     last_session_reset: Option<explorer_model::SessionResetScope>,
     session_reset_notice: Option<String>,
     pending_context_menu: Option<RequestContext>,
+    pending_file_history: Option<explorer_common::RequestId>,
     pending_context_hit: Option<ShellItemId>,
+    right_drag_hover: Option<RightDragHover>,
     pending_context_extended_verbs: bool,
     queued_context_menu: Option<(RequestContext, explorer_model::ContextMenuRequest)>,
     pending_context_menu_command: Option<ExplorerCommand>,
@@ -1566,8 +1568,16 @@ pub(crate) struct PendingRightDrop {
     paths: Vec<std::path::PathBuf>,
     destination: LocationDescriptor,
     pub allowed: explorer_model::TransferEffects,
+    pub point: (f32, f32),
     tab_id: TabId,
     generation: explorer_model::Generation,
+}
+
+#[derive(Clone, Debug)]
+struct RightDragHover {
+    column: Option<usize>,
+    item: ShellItemId,
+    point: (f32, f32),
 }
 
 /// One tab inside a saved window, in left-to-right presentation order.
@@ -1806,7 +1816,9 @@ impl AppViewState {
             last_session_reset: None,
             session_reset_notice: None,
             pending_context_menu: None,
+            pending_file_history: None,
             pending_context_hit: None,
+            right_drag_hover: None,
             pending_context_extended_verbs: false,
             queued_context_menu: None,
             pending_context_menu_command: None,
@@ -6280,6 +6292,88 @@ impl AppViewState {
         self.pending_right_drop.as_ref()
     }
 
+    pub(crate) fn right_drag_active(&self) -> bool {
+        self.pending_context_hit.is_some()
+            && matches!(
+                self.drag_session.state(),
+                explorer_model::DragSessionState::Dragging {
+                    button: explorer_model::DragButton::Right,
+                    ..
+                }
+            )
+    }
+
+    pub(crate) fn note_right_drag_hover(
+        &mut self,
+        point: (f32, f32),
+        item: Option<(Option<usize>, ShellItemId)>,
+    ) {
+        if self.right_drag_active()
+            && let Some((column, item)) = item
+        {
+            self.right_drag_hover = Some(RightDragHover {
+                column,
+                item,
+                point,
+            });
+        }
+    }
+
+    pub(crate) fn place_pending_right_drop(&mut self, x: f32, y: f32) {
+        if let Some(drop) = self.pending_right_drop.as_mut() {
+            drop.point = (x, y);
+        }
+    }
+
+    /// If the real button release reaches GPUI instead of OLE, resolve the right
+    /// drag against the receiving row, using the same deferred choice as an OLE drop.
+    pub(crate) fn finish_unclaimed_right_drag(
+        &mut self,
+        column_index: Option<usize>,
+        item_id: Option<&ShellItemId>,
+        point: (f32, f32),
+    ) -> bool {
+        if !self.right_drag_active() {
+            return false;
+        }
+        // GPUI capture can deliver a mouse-up-out closure belonging to the
+        // pressed row. The hovered row's hitbox owns the actual drop target.
+        let hover = self.right_drag_hover.take().filter(|hover| {
+            (hover.point.0 - point.0).abs() <= 8.0 && (hover.point.1 - point.1).abs() <= 8.0
+        });
+        let (column_index, item_id) = hover.as_ref().map_or((column_index, item_id), |hover| {
+            (hover.column, Some(&hover.item))
+        });
+        let paths = self
+            .selected_items()
+            .into_iter()
+            .map(|item| item.location.path().map(std::path::Path::to_path_buf))
+            .collect::<Option<Vec<_>>>();
+        if let Some(paths) = paths {
+            let row = item_id.and_then(|id| self.directory_presentation()?.visible_position(id));
+            let destination =
+                column_index.and_then(|index| self.column_drop_destination(index, item_id));
+            let allowed = explorer_model::TransferEffects {
+                copy: true,
+                move_item: true,
+                link: cfg!(windows),
+            };
+            if column_index.is_none() || destination.is_some() {
+                self.queue_external_drop_resolved(
+                    paths,
+                    if column_index.is_none() { row } else { None },
+                    destination,
+                    explorer_model::DragEffect::Copy,
+                    true,
+                    allowed,
+                );
+                self.place_pending_right_drop(point.0, point.1);
+            }
+        }
+        self.cancel_drag();
+        true
+    }
+
     #[cfg(test)]
     fn tabs_mut(&mut self) -> &mut ExplorerWindowState {
         &mut self.tabs
@@ -7183,6 +7277,9 @@ impl AppViewState {
                 matches!(outcome, explorer_model::ContextMenuOutcome::Invoked { .. }),
             );
             self.pending_context_menu = None;
+            if self.pending_file_history == Some(context.request_id) {
+                self.pending_file_history = None;
+            }
             self.context_menu_error = match outcome {
                 explorer_model::ContextMenuOutcome::Failed { error } => Some(error.clone()),
                 explorer_model::ContextMenuOutcome::Cancelled
@@ -8839,6 +8936,11 @@ impl AppViewState {
         self.pending_context_menu.is_some()
     }
 
+    pub(crate) fn accepts_file_history_terminal(&self, context: &RequestContext) -> bool {
+        self.pending_file_history == Some(context.request_id)
+            && self.pending_context_menu.as_ref() == Some(context)
+    }
+
     pub(crate) fn cancel_pending_context_menu(&mut self) -> Option<ExplorerCommand> {
         self.queued_context_menu = None;
         let context = self.pending_context_menu.as_ref()?;
@@ -8871,12 +8973,29 @@ impl AppViewState {
     }
 
     pub(crate) fn begin_undo_request(&mut self, owner_window: u64) -> Option<ExplorerCommand> {
+        self.begin_file_history_request(owner_window, "undo")
+    }
+
+    pub(crate) fn begin_redo_request(&mut self, owner_window: u64) -> Option<ExplorerCommand> {
+        self.begin_file_history_request(owner_window, "redo")
+    }
+
+    fn begin_file_history_request(
+        &mut self,
+        owner_window: u64,
+        verb: &'static str,
+    ) -> Option<ExplorerCommand> {
         let tab = self.tabs.active_tab();
+        let parent = tab.history.current()?.location.clone();
+        if parent.path().is_none()
+            || self.in_window_local_context_menus
+            || self.pending_context_menu.is_some()
+        {
+            return None;
+        }
         let context = RequestContext::new(tab.id, tab.generation);
         let request = explorer_model::ContextMenuRequest {
-            target: explorer_model::ShellContextMenuTarget::Background {
-                parent: tab.history.current()?.location.clone(),
-            },
+            target: explorer_model::ShellContextMenuTarget::Background { parent },
             owner_window,
             point: explorer_model::MenuPoint { x: 0, y: 0 },
             keyboard_invoked: true,
@@ -8886,9 +9005,10 @@ impl AppViewState {
             paste_available: false,
             open_file_location: false,
             close_lock_owners: false,
-            requested_verb: Some("undo".to_owned()),
+            requested_verb: Some(verb.to_owned()),
             deadline_ms: 2_000,
         };
+        self.pending_file_history = Some(context.request_id);
         self.pending_context_menu = Some(context.clone());
         Some(ExplorerCommand::ShowContextMenu { context, request })
     }
@@ -9263,7 +9383,7 @@ impl AppViewState {
                 allowed_effects: explorer_model::TransferEffects {
                     copy: true,
                     move_item: true,
-                    link: false,
+                    link: cfg!(windows) && button == explorer_model::DragButton::Right,
                 },
                 button,
             },
@@ -9281,6 +9401,7 @@ impl AppViewState {
         );
         self.pending_drag_command = None;
         self.pending_context_hit = None;
+        self.right_drag_hover = None;
         self.pending_context_extended_verbs = false;
         let finished = self
             .drag_session
@@ -9295,6 +9416,28 @@ impl AppViewState {
 
     pub(crate) fn take_pending_drag_command(&mut self) -> Option<ExplorerCommand> {
         self.pending_drag_command.take()
+    }
+
+    pub(crate) fn take_pending_drag_command_for_pointer(
+        &mut self,
+        outside_window: bool,
+    ) -> Option<ExplorerCommand> {
+        if !outside_window
+            && matches!(
+                self.pending_drag_command,
+                Some(ExplorerCommand::DataTransfer {
+                    request: explorer_model::DataTransferRequest::BeginDrag {
+                        button: explorer_model::DragButton::Right,
+                        ..
+                    },
+                    ..
+                })
+            )
+        {
+            // The captured release can open the choice menu directly for an internal drop.
+            return None;
+        }
+        self.take_pending_drag_command()
     }
 
     pub(crate) fn queue_external_drop(
@@ -9326,7 +9469,8 @@ impl AppViewState {
     ) {
         self.drop_target_row = None;
         self.drag_session.reset();
-        if let Some(entry) = destination_row.and_then(|row| self.presentation_entry(row))
+        if !right_button
+            && let Some(entry) = destination_row.and_then(|row| self.presentation_entry(row))
             && !entry.metadata.archive_member
             && explorer_model::is_executable_drop_target(&entry.location, entry.is_container)
         {
@@ -9366,7 +9510,8 @@ impl AppViewState {
             );
             return;
         }
-        if let Some(destination_path) = destination.path()
+        if !right_button
+            && let Some(destination_path) = destination.path()
             && !explorer_model::filesystem_drop_destination_is_valid(
                 &paths,
                 destination_path,
@@ -9393,10 +9538,27 @@ impl AppViewState {
                     paths.len()
                 ),
             );
+            let valid = |effect| {
+                destination.path().is_none_or(|destination| {
+                    explorer_model::filesystem_drop_destination_is_valid(
+                        &paths,
+                        destination,
+                        effect,
+                    )
+                })
+            };
+            let allowed = explorer_model::TransferEffects {
+                copy: allowed.copy && valid(explorer_model::DragEffect::Copy),
+                move_item: allowed.move_item && valid(explorer_model::DragEffect::Move),
+                link: allowed.link
+                    && destination.path().is_some()
+                    && valid(explorer_model::DragEffect::Link),
+            };
             self.pending_right_drop = Some(PendingRightDrop {
                 paths,
                 destination,
                 allowed,
+                point: (0.0, 0.0),
                 tab_id: tab.id,
                 generation: tab.generation,
             });
@@ -9451,9 +9613,19 @@ impl AppViewState {
         let allowed = match effect {
             explorer_model::DragEffect::Copy => pending.allowed.copy,
             explorer_model::DragEffect::Move => pending.allowed.move_item,
-            explorer_model::DragEffect::None | explorer_model::DragEffect::Link => false,
+            explorer_model::DragEffect::Link => pending.allowed.link,
+            explorer_model::DragEffect::None => false,
         };
         if !allowed {
+            return;
+        }
+        if let Some(destination) = pending.destination.path()
+            && !explorer_model::filesystem_drop_destination_is_valid(
+                &pending.paths,
+                destination,
+                effect,
+            )
+        {
             return;
         }
         let sources = pending
@@ -9530,7 +9702,10 @@ impl AppViewState {
     pub(crate) fn create_shortcut_selected_request(&self) -> Option<FileOperationRequest> {
         let items = self.selected_items();
         (!items.is_empty()).then_some(FileOperationRequest {
-            kind: FileOperationKind::CreateShortcut { items },
+            kind: FileOperationKind::CreateShortcut {
+                items,
+                destination: None,
+            },
             flags: explorer_model::FileOperationFlags::default(),
         })
     }
@@ -10449,15 +10624,20 @@ fn external_drop_operation_request(
             })
         })
         .collect();
-    let kind = if effect == explorer_model::DragEffect::Move {
-        FileOperationKind::Move {
+    let kind = match effect {
+        explorer_model::DragEffect::Move => FileOperationKind::Move {
             items,
             destination: destination.clone(),
-        }
-    } else {
-        FileOperationKind::Copy {
+        },
+        explorer_model::DragEffect::Link => FileOperationKind::CreateShortcut {
             items,
-            destination: destination.clone(),
+            destination: Some(destination.clone()),
+        },
+        explorer_model::DragEffect::Copy | explorer_model::DragEffect::None => {
+            FileOperationKind::Copy {
+                items,
+                destination: destination.clone(),
+            }
         }
     };
     FileOperationRequest {
@@ -10820,7 +11000,7 @@ fn operation_item_count(request: &FileOperationRequest) -> usize {
         | FileOperationKind::Move { items, .. }
         | FileOperationKind::RecycleDelete { items }
         | FileOperationKind::PermanentDelete { items, .. }
-        | FileOperationKind::CreateShortcut { items } => items.len(),
+        | FileOperationKind::CreateShortcut { items, .. } => items.len(),
     }
 }
 
@@ -10846,7 +11026,7 @@ fn navigation_locations_for_operation(request: &FileOperationRequest) -> Vec<Loc
             .collect(),
         FileOperationKind::RecycleDelete { items }
         | FileOperationKind::PermanentDelete { items, .. }
-        | FileOperationKind::CreateShortcut { items } => {
+        | FileOperationKind::CreateShortcut { items, .. } => {
             items.iter().filter_map(item_parent).collect()
         }
     }
@@ -11845,7 +12025,9 @@ impl AppViewState {
         if effect == explorer_model::DragEffect::None {
             return None;
         }
-        if let Some(entry) = folder_id.and_then(|id| self.column_visible_entry(column_index, id))
+        if !right_button
+            && let Some(entry) =
+                folder_id.and_then(|id| self.column_visible_entry(column_index, id))
             && !entry.metadata.archive_member
             && explorer_model::is_executable_drop_target(&entry.location, entry.is_container)
         {
@@ -16310,7 +16492,11 @@ mod tests {
         );
         dispatch_action(
             &mut state,
-            ExplorerAction::UpdateFileDrag { x: 20.0, y: 10.0 },
+            ExplorerAction::UpdateFileDrag {
+                x: 20.0,
+                y: 10.0,
+                hovered_item: None,
+            },
             ActionSource::Mouse,
         );
         let command = state
@@ -16598,6 +16784,40 @@ mod tests {
                 },
                 ..
             })
+        ));
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows path/platform semantics; Linux port tracked in docs/linux"
+    )]
+    fn captured_right_drag_opens_choice_before_committing_a_move() {
+        let mut state = state_with_rows();
+        let folder = state.presentation_item_id(0).expect("folder");
+        let source = state.presentation_item_id(1).expect("file");
+        assert!(state.begin_context_item_gesture(None, source.clone(), 10.0, 10.0, false));
+        assert!(!state.update_drag_pointer(17.0, 16.0));
+        assert!(state.update_drag_pointer(20.0, 38.0));
+        assert!(state.take_pending_drag_command_for_pointer(false).is_none());
+        state.note_right_drag_hover((20.0, 38.0), Some((None, folder)));
+        assert!(state.finish_unclaimed_right_drag(None, Some(&source), (20.0, 38.0)));
+        assert!(state.operation_center().latest().is_none());
+        assert_eq!(
+            state.pending_right_drop().expect("drop choices").point,
+            (20.0, 38.0)
+        );
+        state.resolve_right_drop(explorer_model::DragEffect::Move);
+        assert!(matches!(
+            state.take_pending_drag_command(),
+            Some(explorer_model::ExplorerCommand::DataTransfer {
+                request: explorer_model::DataTransferRequest::DropExternal {
+                    destination,
+                    effect: explorer_model::DragEffect::Move,
+                    ..
+                },
+                ..
+            }) if destination.path() == Some(std::path::Path::new(r"C:\fixture\folder"))
         ));
     }
 

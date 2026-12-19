@@ -818,7 +818,7 @@ pub(crate) fn clipboard_holds_only_image() -> bool {
 pub(crate) fn paste_clipboard_image(
     destination: &explorer_model::LocationDescriptor,
     copied_at: chrono::DateTime<chrono::Local>,
-) -> Result<OperationTerminal, ExplorerError> {
+) -> Result<std::path::PathBuf, ExplorerError> {
     let explorer_model::LocationDescriptor::FileSystem(folder) = destination else {
         return Err(clipboard_error(
             ExplorerErrorKind::Availability,
@@ -847,7 +847,7 @@ pub(crate) fn paste_clipboard_image(
         .encode_image(&image)
         .map_err(|error| image_paste_error(&target, &error))?;
     std::io::Write::flush(&mut writer).map_err(|error| image_paste_error(&target, &error))?;
-    Ok(OperationTerminal::Finished)
+    Ok(target)
 }
 
 fn image_paste_error(target: &std::path::Path, error: &dyn std::fmt::Display) -> ExplorerError {
@@ -2015,13 +2015,13 @@ mod tests {
         let copied_at = chrono::TimeZone::with_ymd_and_hms(&chrono::Local, 2026, 11, 2, 21, 11, 15)
             .single()
             .expect("local time");
-        for _ in 0..2 {
-            let outcome = super::paste_clipboard_image(
+        for name in ["20261102_211115.jpg", "20261102_211115 (2).jpg"] {
+            let path = super::paste_clipboard_image(
                 &LocationDescriptor::file_system(destination.clone()),
                 copied_at,
             )
             .expect("image paste");
-            assert_eq!(outcome, OperationTerminal::Finished);
+            assert_eq!(path, destination.join(name));
         }
         for name in ["20261102_211115.jpg", "20261102_211115 (2).jpg"] {
             let bytes = std::fs::read(destination.join(name)).expect(name);
@@ -2110,7 +2110,7 @@ mod tests {
         let group_bytes = unsafe {
             std::slice::from_raw_parts(
                 (&raw const group).cast::<u8>(),
-                std::mem::size_of::<FILEGROUPDESCRIPTORA>(),
+                size_of::<FILEGROUPDESCRIPTORA>(),
             )
         };
         put(&data, CFSTR_FILEDESCRIPTORA, -1, group_bytes);

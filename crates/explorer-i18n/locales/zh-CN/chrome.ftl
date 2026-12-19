@@ -234,6 +234,7 @@ chrome-back-history = 后退历史
 chrome-forward-history = 前进历史
 chrome-location = 位置
 chrome-copy-here = 复制到此处
+chrome-link-here = 在此创建快捷方式
 chrome-move-here = 移动到此处
 chrome-create-shortcut-here = 在此处创建快捷方式
 chrome-cancel-right-drag = 取消右键拖放

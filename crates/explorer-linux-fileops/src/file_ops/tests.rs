@@ -468,6 +468,7 @@ fn rename_create_mode_and_link() {
         &fixture,
         FileOperationKind::CreateShortcut {
             items: vec![item(&renamed)],
+            destination: None,
         },
         ConflictDecision::Prompt,
     );

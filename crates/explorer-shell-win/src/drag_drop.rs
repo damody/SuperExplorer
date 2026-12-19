@@ -225,6 +225,10 @@ pub fn dropped_file_operation(
     let kind = match effect {
         DragEffect::Copy => FileOperationKind::Copy { items, destination },
         DragEffect::Move => FileOperationKind::Move { items, destination },
+        DragEffect::Link if destination.path().is_some() => FileOperationKind::CreateShortcut {
+            items,
+            destination: Some(destination),
+        },
         DragEffect::None | DragEffect::Link => return None,
     };
     Some(FileOperationRequest {
@@ -357,6 +361,9 @@ pub fn begin_native_drag(
     button: DragButton,
     cancellation: explorer_model::CancellationToken,
 ) -> Result<OperationTerminal, ExplorerError> {
+    if button == DragButton::Right && unsafe { GetAsyncKeyState(VK_RBUTTON.0 as i32) } >= 0 {
+        return Ok(OperationTerminal::Cancelled);
+    }
     if items.is_empty() {
         return Err(drag_error(
             "begin drag",
@@ -775,7 +782,16 @@ $x=[int]($rect.L+($rect.Rt-$rect.L)*0.72); $y=[int]($rect.T+($rect.B-$rect.T)*0.
         assert!(
             dropped_file_operation(Vec::new(), destination.clone(), DragEffect::Copy).is_some()
         );
-        assert!(dropped_file_operation(Vec::new(), destination, DragEffect::Link).is_none());
+        assert!(matches!(
+            dropped_file_operation(Vec::new(), destination, DragEffect::Link),
+            Some(FileOperationRequest {
+                kind: FileOperationKind::CreateShortcut {
+                    destination: Some(_),
+                    ..
+                },
+                ..
+            })
+        ));
     }
 
     #[test]

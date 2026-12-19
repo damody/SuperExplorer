@@ -39,11 +39,11 @@ use windows::{
         UI::{
             Shell::{
                 Common::ITEMIDLIST, FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-                FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOFX_EARLYFAILURE,
-                FOFX_RECYCLEONDELETE, FOFX_SHOWELEVATIONPROMPT, FileOperation, IFileOperation,
-                IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
-                IShellLinkW, SHBindToParent, SHGetNewLinkInfoW, SIGDN_DESKTOPABSOLUTEPARSING,
-                SIGDN_FILESYSPATH, ShellLink,
+                FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOFX_ADDUNDORECORD,
+                FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FOFX_SHOWELEVATIONPROMPT, FileOperation,
+                IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl,
+                IShellItem, IShellLinkW, SHBindToParent, SHGetNewLinkInfoW,
+                SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, ShellLink,
             },
             WindowsAndMessaging::{
                 GetForegroundWindow, IDCANCEL, IDNO, IDYES, MB_ICONWARNING, MB_TASKMODAL,
@@ -57,10 +57,20 @@ use windows::{
 // The Windows SDK declares this informational HRESULT in sherrors.h.
 const COPYENGINE_S_USER_IGNORED: HRESULT = HRESULT(0x0027_0005);
 
+#[cfg(test)]
 pub(crate) fn execute(
     context: &RequestContext,
     request: &FileOperationRequest,
     events: &SyncSender<ExplorerEvent>,
+) -> Result<OperationTerminal, ExplorerError> {
+    execute_recorded(context, request, events, &mut Vec::new())
+}
+
+pub(crate) fn execute_recorded(
+    context: &RequestContext,
+    request: &FileOperationRequest,
+    events: &SyncSender<ExplorerEvent>,
+    history: &mut Vec<crate::file_history::Change>,
 ) -> Result<OperationTerminal, ExplorerError> {
     if context.cancellation.is_cancelled() {
         return Ok(OperationTerminal::Cancelled);
@@ -71,8 +81,20 @@ pub(crate) fn execute(
     {
         return powershell_permanent_delete(context, items, events);
     }
-    if let FileOperationKind::CreateShortcut { items } = &request.kind {
-        return create_shortcuts(context, items, events);
+    if let FileOperationKind::CreateShortcut { items, destination } = &request.kind {
+        let destination = destination
+            .as_ref()
+            .map(|location| {
+                location.path().ok_or_else(|| {
+                    operation_error(
+                        "create shortcut",
+                        "A shortcut cannot be created here.",
+                        "drop destination has no filesystem path",
+                    )
+                })
+            })
+            .transpose()?;
+        return create_shortcuts(context, items, destination, events, history);
     }
     if request.flags.conflict == ConflictDecision::Prompt
         && let Some(folder_name) = folder_merge_conflict_name(request)
@@ -82,7 +104,7 @@ pub(crate) fn execute(
             FolderMergeDecision::Skip => {
                 let mut skipped_request = request.clone();
                 skipped_request.flags.conflict = ConflictDecision::Skip;
-                return execute(context, &skipped_request, events);
+                return execute_recorded(context, &skipped_request, events, history);
             }
             FolderMergeDecision::Cancel => return Ok(OperationTerminal::Cancelled),
         }
@@ -161,6 +183,7 @@ pub(crate) fn execute(
         .map_err(|error| native_error("query file operation outcome", &error))?
         .as_bool();
     drop(subscription);
+    history.append(&mut lock_progress_state(&sink_state).history);
     if context.cancellation.is_cancelled() || aborted {
         return Ok(OperationTerminal::Cancelled);
     }
@@ -191,6 +214,12 @@ pub(crate) fn execute(
         .all(|outcome| outcome.result == OperationItemResult::Succeeded);
     if succeeded {
         write_create_item_data(&request.kind, created_item_path.as_deref())?;
+        if request.flags.allow_undo
+            && let Some(path) = created_item_path
+            && let Some(change) = crate::file_history::Change::created(path)
+        {
+            history.push(change);
+        }
     }
     let _ = events.try_send(ExplorerEvent::OperationProgress {
         context: context.clone(),
@@ -380,7 +409,9 @@ fn prompt_folder_merge(folder_name: &str) -> FolderMergeDecision {
 fn create_shortcuts(
     context: &RequestContext,
     items: &[ItemDescriptor],
+    destination: Option<&Path>,
     events: &SyncSender<ExplorerEvent>,
+    history: &mut Vec<crate::file_history::Change>,
 ) -> Result<OperationTerminal, ExplorerError> {
     let total_items = items.len();
     let _ = events.try_send(ExplorerEvent::OperationProgress {
@@ -398,7 +429,10 @@ fn create_shortcuts(
         if context.cancellation.is_cancelled() {
             return Ok(OperationTerminal::Cancelled);
         }
-        create_shortcut(item)?;
+        let path = create_shortcut(item, destination)?;
+        if let Some(change) = crate::file_history::Change::created(path) {
+            history.push(change);
+        }
         let _ = events.try_send(ExplorerEvent::OperationProgress {
             context: context.clone(),
             progress: OperationProgress {
@@ -414,7 +448,10 @@ fn create_shortcuts(
     Ok(OperationTerminal::Finished)
 }
 
-fn create_shortcut(item: &ItemDescriptor) -> Result<PathBuf, ExplorerError> {
+fn create_shortcut(
+    item: &ItemDescriptor,
+    destination: Option<&Path>,
+) -> Result<PathBuf, ExplorerError> {
     let source = item.location.path().ok_or_else(|| {
         operation_error(
             "create shortcut",
@@ -422,7 +459,7 @@ fn create_shortcut(item: &ItemDescriptor) -> Result<PathBuf, ExplorerError> {
             "selected Shell item has no filesystem path",
         )
     })?;
-    let parent = source.parent().ok_or_else(|| {
+    let parent = destination.or_else(|| source.parent()).ok_or_else(|| {
         operation_error(
             "create shortcut",
             "A shortcut cannot be created here.",
@@ -508,7 +545,7 @@ fn operation_flags(request: &FileOperationRequest) -> FILEOPERATION_FLAGS {
     if request.flags.allow_undo
         && !matches!(&request.kind, FileOperationKind::PermanentDelete { .. })
     {
-        flags |= FOF_ALLOWUNDO;
+        flags |= FOF_ALLOWUNDO | FOFX_ADDUNDORECORD;
     }
     if request.flags.conflict == ConflictDecision::KeepBoth {
         flags |= FOF_RENAMEONCOLLISION;
@@ -654,6 +691,8 @@ struct ProgressSinkState {
     expected_completion: Option<SourceCompletion>,
     transfer_destination: Option<String>,
     created_item_path: Option<PathBuf>,
+    history_sources: Vec<Option<PathBuf>>,
+    history: Vec<crate::file_history::Change>,
     outcomes: Vec<OperationItemOutcome>,
     completed_roots: usize,
     last_emitted_progress: Option<(Option<u8>, usize)>,
@@ -675,6 +714,8 @@ impl ProgressSinkState {
             source_items: HashMap::new(),
             transfer_destination: None,
             created_item_path: None,
+            history_sources: history_sources(request),
+            history: Vec::new(),
             expected_completion: match request.kind {
                 FileOperationKind::Copy { .. } => Some(SourceCompletion::Copy),
                 FileOperationKind::Move { .. } => Some(SourceCompletion::Move),
@@ -705,6 +746,7 @@ impl ProgressSinkState {
         key: Option<&str>,
         destination: Option<&str>,
         result: HRESULT,
+        created: Option<PathBuf>,
     ) {
         let index = key
             .filter(|_| self.expected_completion == Some(completion))
@@ -715,6 +757,21 @@ impl ProgressSinkState {
             })
             .and_then(|key| self.source_items.get_mut(key))
             .and_then(VecDeque::pop_front);
+        if result.is_ok()
+            && result != COPYENGINE_S_USER_IGNORED
+            && let Some(source) = index.and_then(|index| self.history_sources.get_mut(index))
+            && let Some(source) = source.take()
+            && let Some(created) = created
+            && let Some(change) = match completion {
+                SourceCompletion::Rename | SourceCompletion::Move => {
+                    crate::file_history::Change::moved(source, created)
+                }
+                SourceCompletion::Copy => crate::file_history::Change::created(created),
+                SourceCompletion::Delete => crate::file_history::Change::deleted(source, created),
+            }
+        {
+            self.history.push(change);
+        }
         self.finish_item(index, result);
     }
 
@@ -793,9 +850,9 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         item: Ref<'_, IShellItem>,
         _name: &PCWSTR,
         result: HRESULT,
-        _created: Ref<'_, IShellItem>,
+        created: Ref<'_, IShellItem>,
     ) -> windows::core::Result<()> {
-        self.finish_source(SourceCompletion::Rename, item, None, result);
+        self.finish_source(SourceCompletion::Rename, item, None, result, created);
         Ok(())
     }
     fn PreMoveItem(
@@ -814,9 +871,15 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         destination: Ref<'_, IShellItem>,
         _name: &PCWSTR,
         result: HRESULT,
-        _created: Ref<'_, IShellItem>,
+        created: Ref<'_, IShellItem>,
     ) -> windows::core::Result<()> {
-        self.finish_source(SourceCompletion::Move, item, destination.as_ref(), result);
+        self.finish_source(
+            SourceCompletion::Move,
+            item,
+            destination.as_ref(),
+            result,
+            created,
+        );
         Ok(())
     }
     fn PreCopyItem(
@@ -835,9 +898,15 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         destination: Ref<'_, IShellItem>,
         _name: &PCWSTR,
         result: HRESULT,
-        _created: Ref<'_, IShellItem>,
+        created: Ref<'_, IShellItem>,
     ) -> windows::core::Result<()> {
-        self.finish_source(SourceCompletion::Copy, item, destination.as_ref(), result);
+        self.finish_source(
+            SourceCompletion::Copy,
+            item,
+            destination.as_ref(),
+            result,
+            created,
+        );
         Ok(())
     }
     fn PreDeleteItem(&self, _flags: u32, _item: Ref<'_, IShellItem>) -> windows::core::Result<()> {
@@ -848,9 +917,9 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         _flags: u32,
         item: Ref<'_, IShellItem>,
         result: HRESULT,
-        _created: Ref<'_, IShellItem>,
+        created: Ref<'_, IShellItem>,
     ) -> windows::core::Result<()> {
-        self.finish_source(SourceCompletion::Delete, item, None, result);
+        self.finish_source(SourceCompletion::Delete, item, None, result, created);
         Ok(())
     }
     fn PreNewItem(
@@ -947,6 +1016,7 @@ impl ProgressSink_Impl {
         item: Ref<'_, IShellItem>,
         destination: Option<&IShellItem>,
         result: HRESULT,
+        created: Ref<'_, IShellItem>,
     ) {
         let key = item.as_ref().and_then(|item| {
             crate::navigation::shell_item_name(item, SIGDN_DESKTOPABSOLUTEPARSING).ok()
@@ -959,6 +1029,11 @@ impl ProgressSink_Impl {
             key.as_deref(),
             destination.as_deref(),
             result,
+            created.as_ref().and_then(|item| {
+                crate::navigation::shell_item_name(item, SIGDN_FILESYSPATH)
+                    .ok()
+                    .map(PathBuf::from)
+            }),
         );
     }
 }
@@ -987,7 +1062,7 @@ fn outcome_seeds(kind: &FileOperationKind) -> Vec<OutcomeSeed> {
             .collect(),
         FileOperationKind::RecycleDelete { items }
         | FileOperationKind::PermanentDelete { items, .. }
-        | FileOperationKind::CreateShortcut { items } => items
+        | FileOperationKind::CreateShortcut { items, .. } => items
             .iter()
             .cloned()
             .map(|item| OutcomeSeed {
@@ -1239,7 +1314,7 @@ fn validate_request(request: &FileOperationRequest) -> Result<(), ExplorerError>
         | FileOperationKind::Move { items, .. }
         | FileOperationKind::RecycleDelete { items }
         | FileOperationKind::PermanentDelete { items, .. }
-        | FileOperationKind::CreateShortcut { items }
+        | FileOperationKind::CreateShortcut { items, .. }
             if items.is_empty() =>
         {
             Err(ExplorerError::new(
@@ -1284,6 +1359,31 @@ impl ConflictTarget {
     }
 }
 
+fn history_sources(request: &FileOperationRequest) -> Vec<Option<PathBuf>> {
+    if !request.flags.allow_undo {
+        return Vec::new();
+    }
+    if let FileOperationKind::RecycleDelete { items } = &request.kind {
+        return items
+            .iter()
+            .map(|item| item.location.path().map(Path::to_path_buf))
+            .collect();
+    }
+    conflict_targets(&request.kind)
+        .into_iter()
+        .map(|target| {
+            let target = target?;
+            let vacant = std::fs::symlink_metadata(&target.destination)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            (vacant
+                || matches!(request.kind, FileOperationKind::Rename { .. })
+                    && target.is_same_item())
+            .then_some(target.source)
+            .flatten()
+        })
+        .collect()
+}
+
 fn conflict_targets(kind: &FileOperationKind) -> Vec<Option<ConflictTarget>> {
     match kind {
         FileOperationKind::CreateFolder { parent, name }
@@ -1317,7 +1417,7 @@ fn conflict_targets(kind: &FileOperationKind) -> Vec<Option<ConflictTarget>> {
             .collect(),
         FileOperationKind::RecycleDelete { items }
         | FileOperationKind::PermanentDelete { items, .. }
-        | FileOperationKind::CreateShortcut { items } => vec![None; items.len()],
+        | FileOperationKind::CreateShortcut { items, .. } => vec![None; items.len()],
     }
 }
 
@@ -1351,7 +1451,7 @@ fn item_count(kind: &FileOperationKind) -> usize {
         | FileOperationKind::Move { items, .. }
         | FileOperationKind::RecycleDelete { items }
         | FileOperationKind::PermanentDelete { items, .. }
-        | FileOperationKind::CreateShortcut { items } => items.len(),
+        | FileOperationKind::CreateShortcut { items, .. } => items.len(),
     }
 }
 
@@ -1447,8 +1547,8 @@ mod tests {
         ItemDescriptor, LocationDescriptor, ShellItemId,
     };
     use windows::Win32::UI::Shell::{
-        FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOFX_EARLYFAILURE,
-        FOFX_RECYCLEONDELETE, FOFX_SHOWELEVATIONPROMPT,
+        FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOFX_ADDUNDORECORD,
+        FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FOFX_SHOWELEVATIONPROMPT,
     };
 
     #[test]
@@ -1523,6 +1623,7 @@ mod tests {
         };
         let flags = operation_flags(&permanent);
         assert_eq!((flags & FOF_ALLOWUNDO).0, 0);
+        assert_eq!((flags & FOFX_ADDUNDORECORD).0, 0);
         assert_eq!((flags & FOFX_RECYCLEONDELETE).0, 0);
 
         let recycle = FileOperationRequest {
@@ -1531,6 +1632,7 @@ mod tests {
         };
         let flags = operation_flags(&recycle);
         assert_ne!((flags & FOF_ALLOWUNDO).0, 0);
+        assert_ne!((flags & FOFX_ADDUNDORECORD).0, 0);
         assert_ne!((flags & FOFX_RECYCLEONDELETE).0, 0);
     }
 
@@ -2083,6 +2185,7 @@ mod tests {
         std::fs::write(&source, b"target").expect("source file");
         let request = FileOperationRequest {
             kind: FileOperationKind::CreateShortcut {
+                destination: None,
                 items: vec![ItemDescriptor {
                     id: ShellItemId::from_provider_bytes([0x51]).expect("identity"),
                     location: LocationDescriptor::file_system(&source),

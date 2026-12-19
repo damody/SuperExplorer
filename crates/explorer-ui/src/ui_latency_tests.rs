@@ -501,6 +501,7 @@ fn samples(fx: &Fixture) -> Vec<ExplorerAction> {
         A::RestoreSelected,
         A::EmptyRecycleBin,
         A::UndoCurrentFolder,
+        A::RedoCurrentFolder,
         A::CompressSelectedToZip,
         A::AddSelectedToFavorites,
         A::AddSelectedToBookmarks,
@@ -663,7 +664,11 @@ fn samples(fx: &Fixture) -> Vec<ExplorerAction> {
             button: DragButton::Left,
             deferred_row: None,
         },
-        A::UpdateFileDrag { x: 240.0, y: 260.0 },
+        A::UpdateFileDrag {
+            x: 240.0,
+            y: 260.0,
+            hovered_item: None,
+        },
         A::CancelFileDrag,
         A::BeginContextItemGesture {
             column_index: None,
@@ -1068,6 +1073,7 @@ fn setup_for(action: &ExplorerAction) -> Setup {
         | A::RestoreSelected
         | A::EmptyRecycleBin
         | A::UndoCurrentFolder
+        | A::RedoCurrentFolder
         | A::CompressSelectedToZip
         | A::AddSelectedToFavorites
         | A::AddSelectedToBookmarks

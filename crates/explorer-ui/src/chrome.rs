@@ -1330,6 +1330,7 @@ impl RenderOnce for ExplorerWindow {
                         self.tokens,
                         self.state.catalog(),
                         pending.allowed,
+                        pending.point,
                         self.on_action.clone(),
                     ))
                 },
@@ -8966,6 +8967,26 @@ impl RenderOnce for CommandBar {
                     .into_any_element()
                 }),
             ))
+            .child(semantic_button(
+                "command-undo",
+                catalog.t("menu-undo"),
+                Some(ExplorerIcon::Undo),
+                None,
+                Some(ExplorerAction::UndoCurrentFolder),
+                !self.state.in_window_local_context_menus(),
+                self.tokens,
+                self.on_action.clone(),
+            ))
+            .child(semantic_button(
+                "command-redo",
+                catalog.t("menu-redo"),
+                Some(ExplorerIcon::Redo),
+                None,
+                Some(ExplorerAction::RedoCurrentFolder),
+                !self.state.in_window_local_context_menus(),
+                self.tokens,
+                self.on_action.clone(),
+            ))
     }
 }
 
@@ -9551,7 +9572,7 @@ fn operation_navigation_location(
         }
         explorer_model::FileOperationKind::RecycleDelete { items }
         | explorer_model::FileOperationKind::PermanentDelete { items, .. }
-        | explorer_model::FileOperationKind::CreateShortcut { items } => {
+        | explorer_model::FileOperationKind::CreateShortcut { items, .. } => {
             items.first().map(|item| item.location.clone())
         }
     }
@@ -14822,6 +14843,7 @@ impl RenderOnce for FileViewHost {
                         let right_callback = callback.clone();
                         let right_up_item_id = context_item_id.clone();
                         let right_out_item_id = context_item_id.clone();
+                        let right_hover_item_id = context_item_id.clone();
                         let drop_callback = callback.clone();
                         let drag_move_callback = callback.clone();
                         let can_drop_destination = row_drop_destination.clone();
@@ -15007,6 +15029,8 @@ impl RenderOnce for FileViewHost {
                                     &ExplorerAction::UpdateFileDrag {
                                         x: f32::from(event.position.x),
                                         y: f32::from(event.position.y),
+                                        hovered_item: (event.pressed_button == Some(MouseButton::Right))
+                                            .then(|| (None, right_hover_item_id.clone())),
                                     },
                                     window,
                                     cx,
@@ -18062,13 +18086,13 @@ fn operation_request_summary(record: &explorer_model::OperationRecord, catalog: 
                 None,
             )
         }
-        Kind::CreateShortcut { items } => operation_route_summary(
+        Kind::CreateShortcut { items, destination } => operation_route_summary(
             catalog,
             "shortcut-items",
             "op-shortcut-route",
             record.progress.total_items,
             operation_sources_text(catalog, items),
-            None,
+            destination.as_ref().map(operation_location_text),
         ),
     }
 }
@@ -18728,7 +18752,7 @@ impl RenderOnce for StatusBar {
                     | explorer_model::FileOperationKind::Move { items, .. }
                     | explorer_model::FileOperationKind::RecycleDelete { items }
                     | explorer_model::FileOperationKind::PermanentDelete { items, .. }
-                    | explorer_model::FileOperationKind::CreateShortcut { items } => items
+                    | explorer_model::FileOperationKind::CreateShortcut { items, .. } => items
                         .get(record.progress.completed_items)
                         .and_then(|item| item.location.path())
                         .and_then(std::path::Path::file_name)
@@ -19189,16 +19213,32 @@ fn right_drag_terminal_menu(
     tokens: UiTokens,
     catalog: Catalog,
     allowed: explorer_model::TransferEffects,
+    (x, y): (f32, f32),
     on_action: Option<ActionCallback>,
 ) -> impl IntoElement {
-    div()
+    let cancel = ExplorerAction::ResolveRightDrop {
+        effect: explorer_model::DragEffect::None,
+    };
+    let outside = on_action.clone();
+    let outside_right = on_action.clone();
+    let cancel_outside = cancel.clone();
+    let cancel_right = cancel.clone();
+    let visual = context_menu_visual_tokens(tokens);
+    let menu = div()
         .id("right-drag-terminal-menu")
         .role(Role::Menu)
         .aria_label(catalog.t("chrome-right-drag-action"))
         .flex()
-        .gap(px(tokens.layout.content_spacing.value()))
-        .p(px(tokens.layout.control_padding_horizontal.value()))
-        .bg(tokens.theme.colors.subtle_surface.to_gpui())
+        .flex_col()
+        .occlude()
+        .min_w(px(190.0))
+        .py(px(visual.outer_padding))
+        .bg(visual.surface)
+        .border(px(1.0))
+        .border_color(visual.border)
+        .shadow(vec![visual.shadow])
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(semantic_button(
             "right-drag-copy",
             catalog.t("chrome-copy-here"),
@@ -19224,17 +19264,52 @@ fn right_drag_terminal_menu(
             on_action.clone(),
         ))
         .child(semantic_button(
+            "right-drag-link",
+            catalog.t("chrome-link-here"),
+            None,
+            Some(SharedString::from(catalog.t("chrome-link-here"))),
+            Some(ExplorerAction::ResolveRightDrop {
+                effect: explorer_model::DragEffect::Link,
+            }),
+            allowed.link,
+            tokens,
+            on_action.clone(),
+        ))
+        .child(semantic_button(
             "right-drag-cancel",
             catalog.t("chrome-cancel-right-drag"),
             None,
             Some(SharedString::from(catalog.t("menu-cancel"))),
-            Some(ExplorerAction::ResolveRightDrop {
-                effect: explorer_model::DragEffect::None,
-            }),
+            Some(cancel),
             true,
             tokens,
             on_action,
-        ))
+        ));
+    div()
+        .id("right-drag-overlay")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            if let Some(callback) = &outside {
+                callback(&cancel_outside, window, cx);
+            }
+        })
+        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+            cx.stop_propagation();
+            if let Some(callback) = &outside_right {
+                callback(&cancel_right, window, cx);
+            }
+        })
+        .child(
+            deferred(
+                anchored()
+                    .position(point(px(x), px(y)))
+                    .snap_to_window()
+                    .child(menu),
+            )
+            .with_priority(300),
+        )
 }
 
 pub(crate) fn negotiate_item_drop(
@@ -19305,6 +19380,22 @@ pub(crate) fn negotiate_external_paths(
                     effect,
                 ) {
                     effect
+                } else if metadata.right_button && target_can_write {
+                    [
+                        (allowed.copy, explorer_model::DragEffect::Copy),
+                        (allowed.move_item, explorer_model::DragEffect::Move),
+                        (allowed.link, explorer_model::DragEffect::Link),
+                    ]
+                    .into_iter()
+                    .find(|(allowed, effect)| {
+                        *allowed
+                            && explorer_model::filesystem_drop_destination_is_valid(
+                                paths.paths(),
+                                destination,
+                                *effect,
+                            )
+                    })
+                    .map_or(explorer_model::DragEffect::None, |(_, effect)| effect)
                 } else {
                     explorer_model::DragEffect::None
                 }
@@ -19343,9 +19434,7 @@ pub(crate) fn external_transfer_effects(
     explorer_model::TransferEffects {
         copy: allowed.copy,
         move_item: allowed.move_item,
-        // Link creation is not implemented by the file-operation backend, so the target must not
-        // advertise it even when a source offers DROPEFFECT_LINK.
-        link: false,
+        link: cfg!(windows) && paths.drop_metadata().right_button && allowed.link,
     }
 }
 
@@ -20754,6 +20843,7 @@ mod tests {
                 confirmed: true,
             },
             explorer_model::FileOperationKind::CreateShortcut {
+                destination: None,
                 items: vec![operation_item(
                     5,
                     explorer_model::LocationDescriptor::file_system(r"C:\target.txt"),

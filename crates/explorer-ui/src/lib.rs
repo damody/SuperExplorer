@@ -2203,8 +2203,6 @@ fn clipboard_shortcut_ignore_reason(
         return "focus_not_file_view";
     }
     match key {
-        "z" => "undo_not_bound",
-        "y" => "redo_not_bound",
         "w" => "close_tab_not_handled",
         "c" | "x" if root.state.tabs().active_tab().selection.is_empty() => "no_selection",
         "v" if matches!(
@@ -2280,6 +2278,9 @@ fn current_folder_paste_key_action(
 }
 
 fn file_view_global_command_action(event: &gpui::KeyDownEvent) -> Option<ExplorerAction> {
+    if let Some(action) = file_history_key_action(event) {
+        return Some(action);
+    }
     if event.keystroke.modifiers.control {
         match event.keystroke.key.as_str() {
             "a" => return Some(ExplorerAction::SelectAllItems),
@@ -2301,6 +2302,18 @@ fn file_view_global_command_action(event: &gpui::KeyDownEvent) -> Option<Explore
             Some(ExplorerAction::Up)
         }
         "f3" => Some(ExplorerAction::FocusSearch),
+        _ => None,
+    }
+}
+
+fn file_history_key_action(event: &gpui::KeyDownEvent) -> Option<ExplorerAction> {
+    let modifiers = event.keystroke.modifiers;
+    if !modifiers.control || modifiers.shift || modifiers.alt || modifiers.platform {
+        return None;
+    }
+    match event.keystroke.key.as_str() {
+        "z" => Some(ExplorerAction::UndoCurrentFolder),
+        "y" => Some(ExplorerAction::RedoCurrentFolder),
         _ => None,
     }
 }
@@ -4939,6 +4952,12 @@ impl ExplorerRoot {
                 .operation_center()
                 .get(context.request_id)
                 .is_some_and(|record| !record.phase.is_terminal());
+        }
+        if let explorer_model::ExplorerEvent::ContextMenuFinished { context, .. } = event
+            && self.state.accepts_file_history_terminal(context)
+        {
+            // The file change can refresh the tab before its correlated terminal is delivered.
+            return true;
         }
         if let explorer_model::ExplorerEvent::AncestryBatch { context, .. }
         | explorer_model::ExplorerEvent::AncestryFinished { context, .. } = event
@@ -9939,7 +9958,7 @@ impl ExplorerRoot {
                 // TrackPopupMenuEx and OLE must begin without stale GPUI capture ownership.
                 self.pointer_capture.take();
             }
-            ExplorerAction::UpdateFileDrag { x, y }
+            ExplorerAction::UpdateFileDrag { x, y, .. }
                 if matches!(
                     self.state.drag_session().state(),
                     explorer_model::DragSessionState::Candidate {
@@ -10727,7 +10746,13 @@ impl ExplorerRoot {
         {
             self.execute_file_operation(request);
         }
-        if let Some(command) = self.state.take_pending_drag_command() {
+        let outside_window = matches!(&action, ExplorerAction::UpdateFileDrag { x, y, .. }
+            if px(*x) >= window.viewport_size().width || px(*y) >= window.viewport_size().height
+                || *x < 0.0 || *y < 0.0);
+        if let Some(command) = self
+            .state
+            .take_pending_drag_command_for_pointer(outside_window)
+        {
             interaction_log::record_ui_interaction(
                 "pointer_drag_release",
                 &format!("result=submitted command={}", drag_command_label(&command)),
@@ -10786,6 +10811,7 @@ impl ExplorerRoot {
         if matches!(
             action,
             ExplorerAction::UndoCurrentFolder
+                | ExplorerAction::RedoCurrentFolder
                 | ExplorerAction::CompressSelectedToZip
                 | ExplorerAction::ExtractSelectedHere
                 | ExplorerAction::RestoreSelected
@@ -10795,6 +10821,7 @@ impl ExplorerRoot {
                 chrome::context_menu_coordinates(gpui::point(px(0.0), px(0.0)), window);
             let command = match action {
                 ExplorerAction::UndoCurrentFolder => self.state.begin_undo_request(owner_window),
+                ExplorerAction::RedoCurrentFolder => self.state.begin_redo_request(owner_window),
                 ExplorerAction::CompressSelectedToZip => {
                     self.state.begin_compress_to_zip_request(owner_window)
                 }
@@ -10864,6 +10891,14 @@ impl ExplorerRoot {
                 );
             }
         }
+        if matches!(
+            action,
+            ExplorerAction::DropExternal { .. } | ExplorerAction::DropOnColumn { .. }
+        ) {
+            let position = window.mouse_position();
+            self.state
+                .place_pending_right_drop(f32::from(position.x), f32::from(position.y));
+        }
         if let ExplorerAction::ShowContextMenu { owner_window, .. }
         | ExplorerAction::ShowNavigationContextMenu { owner_window, .. } = &action
         {
@@ -10874,6 +10909,7 @@ impl ExplorerRoot {
         }
         if let ExplorerAction::ShowContextMenu {
             item_id,
+            column_index,
             owner_window,
             x,
             y,
@@ -10883,6 +10919,12 @@ impl ExplorerRoot {
             extended_verbs,
             ..
         } = &action
+            && (*keyboard_invoked
+                || !self.state.finish_unclaimed_right_drag(
+                    *column_index,
+                    item_id.as_ref(),
+                    (*client_x, *client_y),
+                ))
             && let Some(command) = self.state.begin_context_menu_request(
                 item_id.clone(),
                 *owner_window,
@@ -12526,6 +12568,18 @@ impl Render for ExplorerRoot {
                 }),
             )
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && this.state.pending_right_drop().is_some() {
+                    this.handle_action(
+                        ExplorerAction::ResolveRightDrop {
+                            effect: explorer_model::DragEffect::None,
+                        },
+                        ActionSource::Keyboard,
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                    return;
+                }
                 let mut shortcut = interaction_log::ShortcutTrace::begin(
                     event,
                     &format!("{:?}", this.state.focused_surface()),
@@ -12695,7 +12749,17 @@ impl Render for ExplorerRoot {
                             (this.state.rename_editor().is_none()
                                 && this.state.bookmark_editor().is_none())
                             .then(|| {
-                                current_folder_paste_key_action(event, this.state.focused_surface())
+                                let surface = this.state.focused_surface();
+                                current_folder_paste_key_action(event, surface).or_else(|| {
+                                    (!matches!(
+                                        surface,
+                                        focus::FocusSurface::AddressBar
+                                            | focus::FocusSurface::Search
+                                            | focus::FocusSurface::PreviewPane
+                                    ))
+                                    .then(|| file_history_key_action(event))
+                                    .flatten()
+                                })
                             })
                             .flatten()
                         })
@@ -14627,7 +14691,11 @@ mod tests {
     #[test]
     fn remote_context_menu_ignores_pointer_updates_and_dismisses_for_commands() {
         assert!(!remote_context_menu_command_dismisses(
-            &ExplorerAction::UpdateFileDrag { x: 12.0, y: 24.0 }
+            &ExplorerAction::UpdateFileDrag {
+                x: 12.0,
+                y: 24.0,
+                hovered_item: None
+            }
         ));
         assert!(!remote_context_menu_command_dismisses(
             &ExplorerAction::ClearExternalDrag
@@ -16144,7 +16212,11 @@ mod tests {
                 viewport_width: 800.0,
             },
             ExplorerAction::EndMarquee,
-            ExplorerAction::UpdateFileDrag { x: 1.0, y: 2.0 },
+            ExplorerAction::UpdateFileDrag {
+                x: 1.0,
+                y: 2.0,
+                hovered_item: None,
+            },
             ExplorerAction::UpdateExternalDrag {
                 destination_row: None,
                 target: explorer_model::DropTargetKind::FileView,
@@ -16361,6 +16433,8 @@ mod tests {
             ("c", true, ExplorerAction::CopySelected),
             ("x", true, ExplorerAction::CutSelected),
             ("v", true, ExplorerAction::Paste),
+            ("z", true, ExplorerAction::UndoCurrentFolder),
+            ("y", true, ExplorerAction::RedoCurrentFolder),
             ("backspace", false, ExplorerAction::Up),
             ("f3", false, ExplorerAction::FocusSearch),
         ];

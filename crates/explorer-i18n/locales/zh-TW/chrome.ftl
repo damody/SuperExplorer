@@ -131,6 +131,7 @@ chrome-back-history = 上一頁歷程
 chrome-forward-history = 下一頁歷程
 chrome-location = 位置
 chrome-copy-here = 複製到這裡
+chrome-link-here = 在此建立捷徑
 chrome-move-here = 移動到這裡
 chrome-create-shortcut-here = 在這裡建立捷徑
 chrome-cancel-right-drag = 取消右鍵拖放

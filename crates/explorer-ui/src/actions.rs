@@ -385,6 +385,7 @@ pub enum ExplorerAction {
     RestoreSelected,
     EmptyRecycleBin,
     UndoCurrentFolder,
+    RedoCurrentFolder,
     CompressSelectedToZip,
     AddSelectedToFavorites,
     AddSelectedToBookmarks,
@@ -602,6 +603,7 @@ pub enum ExplorerAction {
     UpdateFileDrag {
         x: f32,
         y: f32,
+        hovered_item: Option<(Option<usize>, explorer_model::ShellItemId)>,
     },
     CancelFileDrag,
     DropExternal {
@@ -994,6 +996,7 @@ impl ExplorerAction {
             Self::RestoreSelected => "RestoreSelected",
             Self::EmptyRecycleBin => "EmptyRecycleBin",
             Self::UndoCurrentFolder => "UndoCurrentFolder",
+            Self::RedoCurrentFolder => "RedoCurrentFolder",
             Self::CompressSelectedToZip => "CompressSelectedToZip",
             Self::AddSelectedToFavorites => "AddSelectedToFavorites",
             Self::AddSelectedToBookmarks => "AddSelectedToBookmarks",
@@ -2049,6 +2052,7 @@ fn action_available(state: &AppViewState, action: &ExplorerAction) -> bool {
         | ExplorerAction::BeginDetailsColumnResize { .. }
         | ExplorerAction::UpdateDetailsColumnResize { .. }
         | ExplorerAction::UndoCurrentFolder
+        | ExplorerAction::RedoCurrentFolder
         | ExplorerAction::OpenFolderOptions
         | ExplorerAction::OpenAboutDialog
         | ExplorerAction::HandoffToFileExplorer
@@ -2452,6 +2456,7 @@ fn apply_action(state: &mut AppViewState, action: ExplorerAction) -> FocusSurfac
         | ExplorerAction::ToggleRemotePermission { .. }
         | ExplorerAction::ApplyRemoteProperties
         | ExplorerAction::UndoCurrentFolder
+        | ExplorerAction::RedoCurrentFolder
         | ExplorerAction::CompressSelectedToZip
         | ExplorerAction::AddSelectedToFavorites
         | ExplorerAction::AddSelectedToBookmarks
@@ -2508,8 +2513,9 @@ fn apply_action(state: &mut AppViewState, action: ExplorerAction) -> FocusSurfac
         ExplorerAction::FinishColumnPress | ExplorerAction::DropOnColumn { .. } => {
             FocusSurface::FileView
         }
-        ExplorerAction::UpdateFileDrag { x, y } => {
+        ExplorerAction::UpdateFileDrag { x, y, hovered_item } => {
             let _ = state.update_drag_pointer(x, y);
+            state.note_right_drag_hover((x, y), hovered_item);
             FocusSurface::FileView
         }
         ExplorerAction::CancelFileDrag => {
@@ -2561,12 +2567,12 @@ fn apply_action(state: &mut AppViewState, action: ExplorerAction) -> FocusSurfac
             // Pointer item selection was committed from the stable mouse-down identity.
             // Reapplying a mouse-up closure identity here can select a stale/first row after
             // GPUI replaces the hit element during the selection re-render.
-            if let Some(column_index) = column_index {
-                if keyboard_invoked || item_id.is_none() {
+            if keyboard_invoked || (item_id.is_none() && !state.right_drag_active()) {
+                if let Some(column_index) = column_index {
                     state.prepare_column_context_target(column_index, item_id.as_ref());
+                } else {
+                    state.prepare_context_selection(item_id.as_ref());
                 }
-            } else if keyboard_invoked || item_id.is_none() {
-                state.prepare_context_selection(item_id.as_ref());
             }
             state.focus(FocusSurface::FileView);
             FocusSurface::FileView
@@ -3352,7 +3358,11 @@ mod tests {
 
     #[test]
     fn only_file_drag_pointer_updates_bypass_info_dispatch_logging() {
-        let pointer_update = ExplorerAction::UpdateFileDrag { x: 1.0, y: 2.0 };
+        let pointer_update = ExplorerAction::UpdateFileDrag {
+            x: 1.0,
+            y: 2.0,
+            hovered_item: None,
+        };
         assert!(!action_dispatches_at_info(
             &pointer_update,
             ActionOutcome::Disabled

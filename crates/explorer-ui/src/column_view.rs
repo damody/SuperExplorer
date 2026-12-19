@@ -1289,6 +1289,7 @@ fn column_row(
         .when_some(on_action, |element, callback| {
             let open_action = open;
             let press_id = item_id.clone();
+            let press_id_for_hover = item_id.clone();
             let press_location = location.clone();
             let menu_down = item_id.clone();
             let menu_up = item_id.clone();
@@ -1341,6 +1342,8 @@ fn column_row(
                         &ExplorerAction::UpdateFileDrag {
                             x: f32::from(event.position.x),
                             y: f32::from(event.position.y),
+                            hovered_item: (event.pressed_button == Some(MouseButton::Right))
+                                .then(|| (Some(column_index), press_id_for_hover.clone())),
                         },
                         window,
                         cx,

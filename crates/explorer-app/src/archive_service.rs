@@ -51,7 +51,7 @@ fn operation_locations(command: &ExplorerCommand) -> Vec<(&LocationDescriptor, b
                 .collect(),
             F::RecycleDelete { items }
             | F::PermanentDelete { items, .. }
-            | F::CreateShortcut { items } => {
+            | F::CreateShortcut { items, .. } => {
                 items.iter().map(|item| (&item.location, false)).collect()
             }
         },

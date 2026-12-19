@@ -105,7 +105,15 @@ impl DragSession {
         else {
             return false;
         };
-        if (x - origin_x).abs() < self.threshold_x && (y - origin_y).abs() < self.threshold_y {
+        // A secondary click should tolerate a hand tremor before it starts an OLE drag.
+        let minimum = if button == DragButton::Right {
+            12.0
+        } else {
+            1.0
+        };
+        if (x - origin_x).abs() < self.threshold_x.max(minimum)
+            && (y - origin_y).abs() < self.threshold_y.max(minimum)
+        {
             return false;
         }
         self.state = DragSessionState::Dragging {
@@ -397,6 +405,14 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn secondary_click_keeps_its_candidate_through_small_pointer_movement() {
+        let mut session = DragSession::new(4.0, 4.0);
+        assert!(session.begin_candidate(10.0, 10.0, DragButton::Right));
+        assert!(!session.update_pointer(17.0, 19.0));
+        assert!(session.update_pointer(22.0, 10.0));
     }
 
     #[test]

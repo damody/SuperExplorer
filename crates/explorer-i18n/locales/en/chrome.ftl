@@ -131,6 +131,7 @@ chrome-back-history = Back history
 chrome-forward-history = Forward history
 chrome-location = Location
 chrome-copy-here = Copy here
+chrome-link-here = Create shortcuts here
 chrome-move-here = Move here
 chrome-create-shortcut-here = Create shortcut here
 chrome-cancel-right-drag = Cancel right drag

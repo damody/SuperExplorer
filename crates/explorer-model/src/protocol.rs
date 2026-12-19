@@ -393,6 +393,7 @@ pub enum FileOperationKind {
     },
     CreateShortcut {
         items: Vec<ItemDescriptor>,
+        destination: Option<LocationDescriptor>,
     },
 }
 

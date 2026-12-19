@@ -2955,6 +2955,87 @@ fn invoke(menu: &IContextMenu, owner: HWND, offset: u32) -> Result<(), ExplorerE
         .map_err(|error| native_menu_error("invoke context menu command", &error))
 }
 
+pub(crate) fn restore_recycled_file(recycled_path: &Path) -> Result<(), ExplorerError> {
+    use windows::Win32::UI::Shell::{
+        IEnumIDList, IShellItem, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS,
+        SHCreateItemWithParent, SIGDN_FILESYSPATH,
+    };
+
+    let location =
+        explorer_model::LocationDescriptor::ParsingName("shell:RecycleBinFolder".to_owned());
+    let recycle_bin = crate::navigation::resolve_location(&location)?;
+    let mut owner_state = MenuOwnerState { menu3: None };
+    let owner = OwnerWindow::create(&raw mut owner_state)?;
+    let mut entries: Option<IEnumIDList> = None;
+    let flags = (SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0 | SHCONTF_INCLUDEHIDDEN.0) as u32;
+    // SAFETY: the namespace, owner and result storage remain live for enumeration.
+    unsafe {
+        recycle_bin
+            .folder
+            .EnumObjects(owner.hwnd(), flags, &raw mut entries)
+    }
+    .ok()
+    .map_err(|error| native_menu_error("enumerate Recycle Bin for file history", &error))?;
+    if let Some(entries) = entries {
+        loop {
+            let mut raw = std::ptr::null_mut();
+            let mut fetched = 0;
+            // SAFETY: the array and fetched count are writable, and the PIDL ownership transfers.
+            unsafe { entries.Next(std::slice::from_mut(&mut raw), Some(&raw mut fetched)) }
+                .ok()
+                .map_err(|error| {
+                    native_menu_error("read recycled item for file history", &error)
+                })?;
+            if fetched == 0 {
+                break;
+            }
+            let child = crate::navigation::OwnedPidl::from_raw(raw, "read recycled item")?;
+            // SAFETY: the relative PIDL belongs to the live Recycle Bin folder.
+            let item: IShellItem = unsafe {
+                SHCreateItemWithParent(
+                    Some(recycle_bin.absolute.as_ptr()),
+                    &recycle_bin.folder,
+                    child.as_ptr(),
+                )
+            }
+            .map_err(|error| native_menu_error("resolve recycled item for file history", &error))?;
+            let path = crate::navigation::shell_item_name(&item, SIGDN_FILESYSPATH).ok();
+            if !path
+                .as_deref()
+                .is_some_and(|path| Path::new(path) == recycled_path)
+            {
+                continue;
+            }
+            // SAFETY: the child PIDL stays live for the call and identifies the exact recycled item.
+            let menu: IContextMenu = unsafe {
+                recycle_bin
+                    .folder
+                    .GetUIObjectOf(owner.hwnd(), &[child.as_ptr()], None)
+            }
+            .map_err(|error| native_menu_error("read recycled item commands", &error))?;
+            let popup = OwnedMenu::create()?;
+            let count = query_menu(
+                &menu,
+                popup.get(),
+                true,
+                ContextMenuInvocationProfile::Explorer,
+            )?;
+            let offset = canonical_verb_offset(&menu, count, "undelete")?;
+            invoke(&menu, owner.hwnd(), offset)?;
+            let deadline = Instant::now() + Duration::from_millis(750);
+            while recycled_path.exists() && Instant::now() < deadline {
+                pump_messages(Duration::from_millis(10));
+            }
+            return Ok(());
+        }
+    }
+    Err(menu_error(
+        "restore recycled item for file history",
+        "資源回收筒找不到這個項目。",
+        "the recorded Recycle Bin entry no longer exists",
+    ))
+}
+
 fn invoke_host_owned(
     menu: &IContextMenu,
     owner: HWND,

@@ -38,6 +38,7 @@ mod explorer_intercept_tracker;
 mod explorer_pins;
 mod explorer_tabs;
 mod extension;
+mod file_history;
 mod file_operation;
 mod icon;
 mod icon_disk_cache;

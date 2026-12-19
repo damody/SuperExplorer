@@ -24,7 +24,9 @@ const GENERAL_BROKER_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::
 #[cfg_attr(not(windows), allow(dead_code))]
 fn is_host_owned_context_verb(verb: Option<&str>) -> bool {
     verb.is_some_and(|verb| {
-        verb.eq_ignore_ascii_case("properties") || verb.eq_ignore_ascii_case("PinToStartScreen")
+        verb.eq_ignore_ascii_case("properties")
+            || verb.eq_ignore_ascii_case("PinToStartScreen")
+            || matches!(verb, "undo" | "redo")
     })
 }
 
@@ -2759,6 +2761,8 @@ mod tests {
         assert!(is_host_owned_context_verb(Some("properties")));
         assert!(is_host_owned_context_verb(Some("PROPERTIES")));
         assert!(is_host_owned_context_verb(Some("PinToStartScreen")));
+        assert!(is_host_owned_context_verb(Some("undo")));
+        assert!(is_host_owned_context_verb(Some("redo")));
         assert!(!is_host_owned_context_verb(Some("open")));
         assert!(!is_host_owned_context_verb(None));
     }

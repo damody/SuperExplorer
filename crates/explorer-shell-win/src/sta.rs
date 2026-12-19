@@ -1501,6 +1501,7 @@ struct StaRuntime {
     icon_worker: Option<IconWorker>,
     search_jobs: SyncSender<SearchJob>,
     directory_indexer: Option<crate::directory_indexer::DirectoryIndexer>,
+    file_history: Arc<Mutex<crate::file_history::FileHistory>>,
 }
 
 impl StaRuntime {
@@ -1511,6 +1512,7 @@ impl StaRuntime {
             icon_worker: None,
             search_jobs,
             directory_indexer: None,
+            file_history: Arc::default(),
         }
     }
 
@@ -1696,6 +1698,7 @@ fn process_command(
             operation_progress.clone(),
             file_operations.clone(),
             false,
+            Arc::clone(&runtime.file_history),
         ),
         ExplorerCommand::DataTransfer { request, .. } => match request {
             DataTransferRequest::Paste { destination, .. }
@@ -1703,22 +1706,40 @@ fn process_command(
             {
                 let destination = destination.clone();
                 let copied_at = runtime.clipboard.changed_at();
+                let history = Arc::clone(&runtime.file_history);
                 spawn_file_operation_worker(
                     context.clone(),
                     file_operations.clone(),
                     false,
-                    move || crate::clipboard::paste_clipboard_image(&destination, copied_at),
+                    move || {
+                        let path =
+                            crate::clipboard::paste_clipboard_image(&destination, copied_at)?;
+                        let change = crate::file_history::Change::created(path);
+                        history
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .record(change.into_iter().collect());
+                        Ok(OperationTerminal::Finished)
+                    },
                 )
             }
             DataTransferRequest::Paste { destination, .. }
                 if crate::clipboard::clipboard_holds_only_virtual_files() =>
             {
                 let destination = destination.clone();
+                let history = Arc::clone(&runtime.file_history);
                 spawn_file_operation_worker(
                     context.clone(),
                     file_operations.clone(),
                     false,
-                    move || crate::clipboard::paste_virtual_files(&destination),
+                    move || {
+                        let terminal = crate::clipboard::paste_virtual_files(&destination)?;
+                        history
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .record(Vec::new());
+                        Ok(terminal)
+                    },
                 )
             }
             DataTransferRequest::Paste {
@@ -1734,6 +1755,7 @@ fn process_command(
                         operation_progress.clone(),
                         file_operations.clone(),
                         true,
+                        Arc::clone(&runtime.file_history),
                     )
                     .inspect_err(|_| {
                         runtime
@@ -1759,6 +1781,7 @@ fn process_command(
                     operation_progress.clone(),
                     file_operations.clone(),
                     false,
+                    Arc::clone(&runtime.file_history),
                 )
             }),
             request => {
@@ -1839,6 +1862,25 @@ fn process_command(
         },
         ExplorerCommand::ShowContextMenu { request, .. } => {
             tracing::info!("Context menu received by Shell STA");
+            if let Some(verb @ ("undo" | "redo")) = request.requested_verb.as_deref() {
+                let result = if ACTIVE_FILE_OPERATION_WORKERS.load(Ordering::Acquire) == 0 {
+                    runtime
+                        .file_history
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .replay(&context, verb == "redo")
+                } else {
+                    Ok(false)
+                };
+                let outcome = match result {
+                    Ok(true) => explorer_model::ContextMenuOutcome::Invoked { command_offset: 0 },
+                    Ok(false) => explorer_model::ContextMenuOutcome::Cancelled,
+                    Err(error) => explorer_model::ContextMenuOutcome::Failed { error },
+                };
+                typed_terminals
+                    .publish_terminal(ExplorerEvent::ContextMenuFinished { context, outcome });
+                return;
+            }
             if request.requested_verb.as_deref().is_some_and(|verb| {
                 verb.eq_ignore_ascii_case("properties")
                     || verb.eq_ignore_ascii_case("Windows.Share")
@@ -2179,10 +2221,22 @@ fn start_file_operation_worker(
     events: SyncSender<ExplorerEvent>,
     completions: Sender<FileOperationCompletion>,
     clipboard_paste: bool,
+    history: Arc<Mutex<crate::file_history::FileHistory>>,
 ) -> Result<(), ExplorerError> {
     let job_context = context.clone();
     spawn_file_operation_worker(context, completions, clipboard_paste, move || {
-        crate::file_operation::execute(&job_context, &request, &events)
+        let mut changes = Vec::new();
+        let result =
+            crate::file_operation::execute_recorded(&job_context, &request, &events, &mut changes);
+        if !changes.is_empty()
+            || request.flags.allow_undo && matches!(result, Ok(OperationTerminal::Finished))
+        {
+            history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record(changes);
+        }
+        result
     })
 }
 
