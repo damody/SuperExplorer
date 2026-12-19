@@ -1,5 +1,10 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 SuperDesktop 完整預覽效能複測
+
+- Windows 11 build 26300，以相同的 release 提供程式和淺色設定，比較先前保留的基準執行檔與 `7bd0e437`。開始選單暖開首幀中位數從 18.53 ms 到 20.34 ms。完整桌面預覽的閒置 CPU 平均由單核心的 9.62% 到 28.08%，P95 私有記憶體由 785.2 MiB 到 529.0 MiB，P95 工作集總和由 142.6 MiB 到 235.2 MiB。兩次峰值都是 5 個程序。舊版在 18 個樣本收齊後退出逾時，新版正常退出。
+- 另做四秒分程序量測，兩個版本皆同時執行兩個 `system-status-host.exe`。該次複查的總 CPU 差距比完整取樣小，尚需重複量測才能歸因。結果與執行檔 SHA-256 位於 `SuperDesktop/target/matched-perf-9d81ead2f6d04cd9bf6ecd3b8a7eae60`。
+
 ## 2026-12-20 SuperDesktop 虛擬桌面工作檢視
 
 - Windows 原生測試用獨立的頂層視窗確認可讀取桌面識別值及目前桌面的歸屬。回歸測試確認，其他桌面遮蔽的視窗仍可用於辨識桌面，當前桌面隱藏的視窗會排除。隔離的 `taskbar_settings_headful --surface task-view` 用兩個模擬桌面確認介面顯示視窗標題、目前桌面及視窗數量。模擬移動後更新兩側清單。真實跨桌面移動仍待實測。Windows 的公開介面支援查詢視窗歸屬與請求移動視窗，並未提供列舉或切換桌面的操作。[Windows IVirtualDesktopManager](https://learn.microsoft.com/en-us/windows/desktop/api/shobjidl_core/nn-shobjidl_core-ivirtualdesktopmanager)
