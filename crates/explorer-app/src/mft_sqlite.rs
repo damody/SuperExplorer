@@ -2220,6 +2220,54 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an installed read-only MFT snapshot with a large target subtree"]
+    fn benchmark_installed_large_folder_aggregate() {
+        let root = std::env::var_os("SUPEREXPLORER_MFT_SEARCH_BENCH_ROOT")
+            .map(PathBuf::from)
+            .expect("set SUPEREXPLORER_MFT_SEARCH_BENCH_ROOT");
+        let mode = std::env::var("SUPEREXPLORER_MFT_AGGREGATE_BENCH_MODE")
+            .expect("set SUPEREXPLORER_MFT_AGGREGATE_BENCH_MODE to full or subtree");
+        let letter = crate::volume_drive_letter(&root).expect("benchmark root needs a drive");
+        let reference = crate::mft_size_map::file_reference_number(&root).unwrap();
+        let connection = Connection::open_with_flags(
+            crate::mft_sqlite_path(letter),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let index = load_index_from_connection(&connection).unwrap();
+        drop(connection);
+        let started = std::time::Instant::now();
+        let aggregate = match mode.as_str() {
+            "full" => {
+                let cancelled = std::sync::atomic::AtomicBool::new(false);
+                let totals = crate::mft_size_map::MftAggregateIndexV1::build_cancelled(
+                    &index, 8, &cancelled,
+                )
+                .unwrap();
+                totals.get(reference).unwrap()
+            }
+            "subtree" => index
+                .aggregate_subtree_bounded(
+                    reference,
+                    index.entries().len().saturating_add(1),
+                    || false,
+                )
+                .unwrap(),
+            _ => panic!("unknown MFT aggregate benchmark mode"),
+        };
+        println!(
+            "mode={mode} index_records={} aggregate_us={} files={} directories={} logical_bytes={} allocated_bytes={}",
+            index.entries().len(),
+            started.elapsed().as_micros(),
+            aggregate.file_count,
+            aggregate.directory_count,
+            aggregate.logical_bytes,
+            aggregate.allocated_bytes,
+        );
+        assert!(aggregate.file_count + aggregate.directory_count > 100_000);
+    }
+
+    #[test]
     #[ignore = "requires an installed read-only MFT snapshot and a live folder reference"]
     fn benchmark_installed_snapshot_cold_load_and_warm_aggregates() {
         let root = std::env::var_os("SUPEREXPLORER_MFT_SEARCH_BENCH_ROOT")

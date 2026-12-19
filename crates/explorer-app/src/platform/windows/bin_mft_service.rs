@@ -2055,12 +2055,15 @@ fn compute_folder_aggregate_uncached(
                     ..Default::default()
                 });
             }
-            let aggregates =
-                mft_size_map::MftAggregateIndexV1::build_cancelled(index, 8, &STOPPED)?;
-            aggregates
-                .get(reference)
+            // The fallback serves one reference. Reuse the immutable volume
+            // index without allocating an aggregate map for unrelated folders.
+            index
+                .aggregate_subtree_bounded(
+                    reference,
+                    index.entries().len().saturating_add(1),
+                    || STOPPED.load(Ordering::Acquire),
+                )
                 .map(|aggregate| from_aggregate(aggregate, false))
-                .ok_or_else(|| "folder aggregate is unavailable".to_owned())
         }
         Err(_) if !exact => Ok(mft_query::FolderAggregateQueryV1 {
             generation: observed.generation,
@@ -4643,6 +4646,41 @@ mod tests {
             );
         }
         mft_size_map::MftIndexV1::from_entries(values)
+    }
+
+    #[test]
+    fn exact_large_folder_fallback_returns_subtree_totals_within_budget() {
+        let entries = QUERY_FALLBACK_MAX_ENTRIES as u64 + 1;
+        let index = fixture(entries);
+        let cursor = mft_persistence::JournalCursorV1 {
+            journal_id: 2,
+            next_usn: 3,
+            generation: 4,
+        };
+        let query = |exact, budget| {
+            compute_folder_aggregate_uncached(
+                Path::new("."),
+                Path::new(r"D:\"),
+                None,
+                1,
+                cursor,
+                cursor,
+                exact,
+                &index,
+                budget,
+            )
+            .unwrap()
+        };
+        let budget = index.projected_aggregate_bytes();
+        let result = query(true, budget);
+        assert!(!result.partial);
+        assert_eq!(result.generation, cursor.generation);
+        assert_eq!(result.directory_count, 1);
+        assert_eq!(result.file_count, entries - 1);
+        assert_eq!(result.logical_bytes, (2..=entries).sum::<u64>());
+        assert_eq!(result.allocated_bytes, result.logical_bytes);
+        assert!(query(true, budget - 1).partial);
+        assert!(query(false, budget).partial);
     }
 
     #[test]
