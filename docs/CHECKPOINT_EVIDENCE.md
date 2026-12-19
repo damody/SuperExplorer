@@ -1,8 +1,13 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 開始選單重用分類與排序結果
+
+- 應用程式清單更新時會產生排序與分類索引。首頁、分類及所有應用程式清單共用索引，介面重繪時省去重新分類及排序。回歸測試驗證清單新增與移除項目後會更新分組，原有名稱排序仍適用。
+- 337 項單元測試通過。隔離 release 再用 `Calculator` 找到同一個「小算盤」套件，於 328 ms 出現，「下載」捷徑於 75 ms 出現。調整前後的開始按鈕暖開首繪中位數均為 15 ms。由啟動回呼至清單就緒的暖開中位數分別為 16.63 ms 與 16.86 ms。紀錄位於 `SuperDesktop/target/precomputed-start-groups-ae850f8e13d04a659cda7604d3e6beaf`。
+
 ## 2026-12-20 依套件識別碼分類應用程式
 
-- Windows 內建封裝應用程式依套件識別碼分類。小算盤與記事本進入公用程式與工具，相機與小畫家進入創意，終端機進入開發人員工具。開始搜尋也接受這些已知套件的英文名稱，釘選與近期項目沿用系統語言名稱。 [Windows 應用程式識別碼](https://learn.microsoft.com/en-us/windows/configuration/store/find-aumid)
+- Windows 內建封裝應用程式依套件識別碼分類。小算盤與記事本進入公用程式與工具，相機與小畫家進入創意，終端機進入開發工具。開始搜尋也接受這些已知套件的英文名稱，釘選與近期項目沿用系統語言名稱。 [Windows 應用程式識別碼](https://learn.microsoft.com/en-us/windows/configuration/store/find-aumid)
 - 336 項單元測試通過。兩輪隔離 release 使用「小算盤」及 `Calculator` 搜尋同一個 Windows 套件，結果分別於 345 ms 與 347 ms 出現。傳統捷徑在 77–80 ms 出現，磁碟索引在 804 ms 回傳。實際開始按鈕暖開首繪中位數為 15 ms。紀錄位於 `SuperDesktop/target/localized-start-apps-fa15a0ed235742088784bb67eabdf0fd`。
 
 ## 2026-12-20 開始選單列出 Windows 封裝應用程式
