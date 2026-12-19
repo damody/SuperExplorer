@@ -1,8 +1,12 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 SuperDesktop 全螢幕工作列
+
+- Windows 隔離預覽搭配另一個測試程序。一般含標題列的視窗最大化時，工作列維持顯示。切入無邊框全螢幕後，預覽只記錄一次工作列隱藏，按 Escape 退出時只記錄一次恢復。Win32 測試另確認其他螢幕的識別值不會隱藏該工作列，隱藏與恢復保留原有尺寸和位置，期間更新幾何也不會提早顯示。實機預覽涵蓋單一螢幕及測試程式的無邊框模式。紀錄與測試程式位於 `SuperDesktop/target/fullscreen-fixture-fdad714ee64f41378a7febc8f869b35d`。
+
 ## 2026-12-20 SuperDesktop 系統面板鍵盤操作
 
-- 在 Windows 用 `taskbar_show_all_headful --mode panels --event-log <path>` 驗證音量滑桿從 40% 經兩次右鍵調成 45% 和 50%，每次只產生一個請求。用 Tab、Enter 或空白鍵操作降低音量、靜音、提高音量、切換測試輸入設定和開啟語言偏好，各自只產生一個事件。行事曆顯示測試日期所在的月份，Escape 可關閉面板。測試只記錄命令，音量與輸入法使用隔離的測試資料。事件紀錄位於 `SuperDesktop/target/panel-keyboard-d3bb6c9d4e914bfe8c08a685c6cfde51/events.txt`。
+- 在 Windows 用 `taskbar_show_all_headful --mode panels --event-log <path>` 驗證音量滑桿從 40% 按兩次向右方向鍵後依序調成 45% 和 50%，每次只產生一個請求。用 Tab、Enter 或空白鍵操作降低音量、靜音、提高音量、切換測試輸入設定和開啟語言偏好，各自只產生一個事件。行事曆顯示測試日期所在的月份，Escape 可關閉面板。測試只記錄命令，音量與輸入法使用隔離的測試資料。事件紀錄位於 `SuperDesktop/target/panel-keyboard-d3bb6c9d4e914bfe8c08a685c6cfde51/events.txt`。
 
 ## 2026-12-20 SuperDesktop 工作列按鍵單次觸發
 
