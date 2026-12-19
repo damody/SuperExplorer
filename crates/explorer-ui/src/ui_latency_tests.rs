@@ -395,6 +395,16 @@ fn samples(fx: &Fixture) -> Vec<ExplorerAction> {
             target_id: fx.first_tab,
             before: false,
         },
+        A::BeginTabWindowDrag {
+            tab_id: fx.second_tab,
+        },
+        A::UpdateTabWindowDrag {
+            client_point: Some((-60, 140)),
+        },
+        A::FinishTabWindowDrag {
+            client_x: -60,
+            client_y: 140,
+        },
         A::NextTab,
         A::PreviousTab,
         A::OpenItem {
