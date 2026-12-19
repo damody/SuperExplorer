@@ -1,5 +1,10 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 SuperDesktop 磁碟用量
+
+- 「系統效能」新增「磁碟用量」，顯示具磁碟代號的本機固定磁碟標籤、目前使用者可用容量及已用百分比。切到分頁或按重新整理時，才在背景讀取 Windows 容量資訊。每列可透過原有的 SuperExplorer 資料夾入口開啟磁碟根目錄。 [Windows 磁碟容量 API](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdiskfreespaceexw)
+- 207 項 Windows 測試通過，包含實際系統磁碟、64 位元容量與 Explorer 資料夾啟動規格。隔離 release 驗證了磁碟取樣並正常關閉視窗。紀錄位於 `SuperDesktop/target/disk-usage-bd72646f60f64411871f5727886fc3d0`。同版完成十次開始選單開關，暖開首幀中位數 12.94 ms。紀錄位於 `SuperDesktop/target/start-after-disk-usage-bd72646f60f64411871f5727886fc3d0`。
+
 ## 2026-12-20 SuperDesktop 程序記憶體
 
 - 「系統效能」新增「程序記憶體」，分欄顯示 PID、私有配置與工作集，依私有配置排序。預設顯示 SuperDesktop、SuperExplorer 及相關程序，可切換至所有程序。進入分頁或按重新整理才在背景查詢一次，無法讀取的程序仍顯示名稱及 PID。 [Windows 程序記憶體計數器](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex)
