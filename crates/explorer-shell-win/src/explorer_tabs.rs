@@ -1343,6 +1343,106 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires an interactive Windows desktop with no File Explorer windows"]
+    fn native_shell_reveal_captures_and_closes_the_fixture_window() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::{
+            System::Com::IBindCtx,
+            UI::Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName},
+        };
+
+        let _apartment = crate::sta::ApartmentGuard::initialize().unwrap();
+        assert!(
+            current_explorer_window_hwnds().is_empty(),
+            "close existing Explorer windows before running this test"
+        );
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("Reveal 資料");
+        std::fs::create_dir(&directory).unwrap();
+        let target = directory.join("報告 å.txt");
+        std::fs::write(&target, "target").unwrap();
+        std::fs::write(directory.join("other.txt"), "control").unwrap();
+        let location = LocationDescriptor::file_system(&directory);
+        let selection = LocationDescriptor::file_system(&target);
+
+        let wide: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
+        let mut pidl = std::ptr::null_mut();
+        let opened = unsafe {
+            SHParseDisplayName(
+                PCWSTR(wide.as_ptr()),
+                None::<&IBindCtx>,
+                &raw mut pidl,
+                0,
+                None,
+            )
+            .unwrap();
+            // With no child PIDLs, the shell opens the parent and selects the
+            // absolute item in the supplied PIDL.
+            let result = SHOpenFolderAndSelectItems(pidl, None, 0);
+            CoTaskMemFree(Some(pidl.cast()));
+            result
+        };
+        opened.unwrap();
+
+        let mut tracker = InterceptTracker::default();
+        let mut uia = HashMap::new();
+        let mut events = Vec::new();
+        let mut fixture_hwnd = None;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            if fixture_hwnd.is_none() {
+                fixture_hwnd = current_explorer_window_hwnds().into_iter().find(|&hwnd| {
+                    let tabs = collect_intercepted_tabs_for_window(hwnd);
+                    matches!(tabs.as_slice(), [tab] if tab.location == location)
+                });
+                if let Some(hwnd) = fixture_hwnd {
+                    assert!(tracker.begin(hwnd, Instant::now()));
+                }
+            }
+            advance_intercepted_windows(&mut tracker, &mut uia, &mut |event| events.push(event));
+            if fixture_hwnd
+                .is_some_and(|hwnd| !unsafe { IsWindow(Some(HWND(hwnd as *mut c_void))) }.as_bool())
+            {
+                break;
+            }
+            wait_for_messages(Duration::from_millis(20));
+        }
+        let hwnd = fixture_hwnd.expect("the native reveal did not open the fixture folder");
+        let closed = !unsafe { IsWindow(Some(HWND(hwnd as *mut c_void))) }.as_bool();
+        if !closed {
+            let tabs = collect_intercepted_tabs_for_window(hwnd);
+            if matches!(tabs.as_slice(), [tab] if tab.location == location) {
+                post_close(HWND(hwnd as *mut c_void));
+            }
+        }
+        assert!(closed, "the interceptor did not close the fixture window");
+        match events.as_slice() {
+            [InterceptedExplorerEvent::Tab { tab, .. }] => {
+                assert_eq!(tab.location, location);
+                assert_eq!(tab.selected_item, Some(selection));
+            }
+            [
+                InterceptedExplorerEvent::Tab {
+                    request_id: open_id,
+                    tab,
+                },
+                InterceptedExplorerEvent::LateSelection {
+                    request_id: selection_id,
+                    location: selection_location,
+                    item,
+                },
+            ] => {
+                assert_eq!(tab.location, location);
+                assert_eq!(tab.selected_item, None);
+                assert_eq!(open_id, selection_id);
+                assert_eq!(*selection_location, location);
+                assert_eq!(*item, selection);
+            }
+            unexpected => panic!("unexpected reveal events: {unexpected:?}"),
+        }
+    }
+
+    #[test]
     fn filesystem_and_file_urls_become_paths() {
         assert_eq!(
             descriptor_from_explorer_path(r"D:\SuperExplorer"),
