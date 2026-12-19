@@ -1,14 +1,11 @@
-//! The session-local Downloads reveal handler supervised by SuperDesktop.
+//! The session-local folder reveal handler supervised by SuperDesktop.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
-    let mut arguments = std::env::args_os().skip(1);
-    let folder = arguments.next().map(std::path::PathBuf::from);
-    if arguments.next().is_some()
-        || explorer_shell_win::run_download_reveal_resident(folder).is_err()
-    {
+    let folders = std::env::args_os().skip(1).map(std::path::PathBuf::from);
+    if explorer_shell_win::run_download_reveal_resident(folders).is_err() {
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS

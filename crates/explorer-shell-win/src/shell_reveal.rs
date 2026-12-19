@@ -44,7 +44,8 @@ use windows::{
         },
         UI::{
             Shell::{
-                Common::ITEMIDLIST, FOLDERID_Downloads, ILCombine, ILGetSize, IShellBrowser,
+                Common::ITEMIDLIST, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
+                FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos, ILCombine, ILGetSize, IShellBrowser,
                 IShellBrowser_Impl, IShellView, IShellView_Impl, IShellWindows, IWebBrowser_Impl,
                 IWebBrowser2, IWebBrowser2_Impl, IWebBrowserApp_Impl, KF_FLAG_DEFAULT,
                 SHGetDesktopFolder, SHGetKnownFolderPath, SHGetNameFromIDList, SHParseDisplayName,
@@ -61,9 +62,9 @@ use windows::{
     core::{BOOL, BSTR, GUID, Interface as _, PCWSTR, PWSTR, Result, implement},
 };
 
-/// Runs a session-local Downloads stand-in until its supervising desktop closes
-/// the inherited input pipe. This process owns no durable Shell preferences.
-pub fn run_download_reveal_resident(folder: Option<PathBuf>) -> Result<()> {
+/// Registers explicit fixture folders, or the user's known folders when
+/// the caller supplies none. The supervising desktop owns the input pipe.
+pub fn run_download_reveal_resident(folders: impl IntoIterator<Item = PathBuf>) -> Result<()> {
     let input = unsafe { GetStdHandle(STD_INPUT_HANDLE)? };
     if unsafe { GetFileType(input) } != FILE_TYPE_PIPE {
         return Err(E_INVALIDARG.into());
@@ -75,70 +76,123 @@ pub fn run_download_reveal_resident(folder: Option<PathBuf>) -> Result<()> {
         return Err(E_INVALIDARG.into());
     }
     let _apartment = crate::sta::ApartmentGuard::initialize().map_err(|_| E_FAIL)?;
-    let folder = match folder {
-        Some(folder) => folder,
-        None => {
-            let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None)? };
-            let name = unsafe { crate::native::CoTaskMem::from_raw(raw.0) }.ok_or(E_FAIL)?;
-            PathBuf::from(unsafe { PCWSTR(name.as_ptr()).to_string()? })
-        }
+    let folders: Vec<_> = folders.into_iter().collect();
+    let folders = if folders.is_empty() {
+        known_reveal_folders()
+    } else {
+        folders
     };
-    let window = unsafe {
-        CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            windows::core::w!("STATIC"),
-            windows::core::w!("SuperExplorer Downloads"),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            None,
-            None,
-        )?
-    };
-    let result = (|| {
-        let stopped = Arc::new(AtomicBool::new(false));
-        let monitor = Arc::clone(&stopped);
-        let wake = Arc::new(create_wake_event()?);
-        let monitor_wake = Arc::clone(&wake);
-        std::thread::Builder::new()
-            .name("superexplorer-reveal-lifecycle".into())
-            .spawn(move || {
-                let _ = std::io::stdin().read(&mut [0_u8]);
-                monitor.store(true, Ordering::Release);
-                let _ = signal_wake_event(&monitor_wake);
-            })
-            .map_err(|_| E_FAIL)?;
-        let callback_lifecycle = Arc::clone(&stopped);
-        let callback: RevealCallback = Arc::new(move |folder, item| {
-            if callback_lifecycle.load(Ordering::Acquire) {
-                return;
-            }
-            if !reveal_in_open_application(&executable, &folder, &item)
-                && std::process::Command::new(&executable)
-                    .arg("/select,")
-                    .arg(item)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .is_err()
-            {
-                tracing::debug!("could not launch the registered Downloads target");
-            }
-        });
-        let _registration = Registration::open(window.0 as usize as u64, folder, callback)?;
-        while !stopped.load(Ordering::Acquire) {
-            dispatch_pending_messages();
-            wait_for_wake_event_or_messages(&wake)?;
+
+    let stopped = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(create_wake_event()?);
+    let callback_lifecycle = Arc::clone(&stopped);
+    let callback: RevealCallback = Arc::new(move |folder, item| {
+        if callback_lifecycle.load(Ordering::Acquire) {
+            return;
         }
-        Ok(())
-    })();
-    let _ = unsafe { DestroyWindow(window) };
-    result
+        if !reveal_in_open_application(&executable, &folder, &item)
+            && std::process::Command::new(&executable)
+                .arg("/select,")
+                .arg(item)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_err()
+        {
+            tracing::debug!("could not launch the registered folder target");
+        }
+    });
+    let monitor = Arc::clone(&stopped);
+    let monitor_wake = Arc::clone(&wake);
+    std::thread::Builder::new()
+        .name("superexplorer-reveal-lifecycle".into())
+        .spawn(move || {
+            let _ = std::io::stdin().read(&mut [0_u8]);
+            monitor.store(true, Ordering::Release);
+            let _ = signal_wake_event(&monitor_wake);
+        })
+        .map_err(|_| E_FAIL)?;
+    let _registrations = register_resident_folders(folders, &callback)?;
+    while !stopped.load(Ordering::Acquire) {
+        dispatch_pending_messages();
+        wait_for_wake_event_or_messages(&wake)?;
+    }
+    Ok(())
+}
+
+fn known_reveal_folders() -> Vec<PathBuf> {
+    [
+        FOLDERID_Downloads,
+        FOLDERID_Documents,
+        FOLDERID_Desktop,
+        FOLDERID_Pictures,
+        FOLDERID_Music,
+        FOLDERID_Videos,
+    ]
+    .iter()
+    .filter_map(|id| {
+        let raw = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok()?;
+        let name = unsafe { crate::native::CoTaskMem::from_raw(raw.0) }?;
+        unsafe { PCWSTR(name.as_ptr()).to_string() }
+            .ok()
+            .map(PathBuf::from)
+    })
+    .collect()
+}
+
+struct ResidentWindow(HWND);
+
+impl ResidentWindow {
+    fn new() -> Result<Self> {
+        let window = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                windows::core::w!("STATIC"),
+                windows::core::w!("SuperExplorer folder reveal"),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        Ok(Self(window))
+    }
+}
+
+impl Drop for ResidentWindow {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
+fn register_resident_folders(
+    folders: Vec<PathBuf>,
+    callback: &RevealCallback,
+) -> Result<Vec<(Registration, ResidentWindow)>> {
+    let mut registered: Vec<(Registration, ResidentWindow)> = Vec::new();
+    for folder in folders {
+        if registered
+            .iter()
+            .any(|(registration, _)| windows_path_eq(&registration.target.folder, &folder))
+        {
+            continue;
+        }
+        let window = ResidentWindow::new()?;
+        match Registration::open(window.0.0 as usize as u64, folder, Arc::clone(callback)) {
+            Ok(registration) => registered.push((registration, window)),
+            Err(error) => tracing::debug!(%error, "could not register a resident folder"),
+        }
+    }
+    if registered.is_empty() {
+        return Err(E_FAIL.into());
+    }
+    Ok(registered)
 }
 
 /// Tries the registered folder of another window running this executable.
@@ -1055,7 +1109,7 @@ mod tests {
 
     #[test]
     #[ignore = "uses a built reveal resident and an isolated reveal launcher fixture"]
-    fn native_resident_launches_cold_selection_and_exits_on_owner_eof() {
+    fn native_resident_launches_cold_selections_and_exits_on_owner_eof() {
         let executable = std::env::var_os("SUPEREXPLORER_RELEASE_REVEAL_HELPER")
             .map(PathBuf::from)
             .expect("path to the built shell reveal helper");
@@ -1063,9 +1117,13 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path();
         let folder = root.join("下載 資料");
+        let second = root.join("文件 資料");
         std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir(&second).unwrap();
         let item = folder.join("報告 å.txt");
+        let second_item = second.join("報告 å.txt");
         std::fs::write(&item, "fixture").unwrap();
+        std::fs::write(&second_item, "second fixture").unwrap();
 
         // Keep the recipient off the interactive desktop while exercising the
         // shipped helper's executable lookup and actual Windows argument passing.
@@ -1102,35 +1160,40 @@ fn main() {
 
         let mut resident = Command::new(helper)
             .arg(format!("{}\\", folder.display()))
+            .arg(&folder)
+            .arg(&second)
             .env("REVEAL_FIXTURE_CAPTURE", &capture)
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
-        wait_for_matching_registration(&folder, |hwnd| {
-            let mut pid = 0;
-            unsafe { GetWindowThreadProcessId(window_handle(hwnd), Some(&mut pid)) };
-            pid == resident.id()
-        });
-        assert!(!capture.exists());
-        let browser_parent = folder_pidl(&folder, true).unwrap();
-        let absolute_item = folder_pidl(&item, false).unwrap();
-        unsafe {
-            SHOpenFolderAndSelectItems(browser_parent.0, Some(&[absolute_item.0.cast_const()]), 0)
-                .unwrap();
-        }
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let arguments = loop {
-            if let Ok(arguments) = std::fs::read_to_string(&capture) {
-                break arguments;
+        for (directory, file) in [(&folder, &item), (&second, &second_item)] {
+            wait_for_matching_registration(directory, |hwnd| {
+                let mut pid = 0;
+                unsafe { GetWindowThreadProcessId(window_handle(hwnd), Some(&mut pid)) };
+                pid == resident.id()
+            });
+            assert!(!capture.exists());
+            let browser_parent = folder_pidl(directory, true).unwrap();
+            let absolute_item = folder_pidl(file, false).unwrap();
+            unsafe {
+                SHOpenFolderAndSelectItems(browser_parent.0, Some(&[absolute_item.0.cast_const()]), 0)
+                    .unwrap();
             }
-            assert!(
-                Instant::now() < deadline,
-                "the cold-launch fixture never received the selected file"
-            );
-            std::thread::sleep(Duration::from_millis(30));
-        };
-        let arguments = arguments.lines().collect::<Vec<_>>();
-        assert_eq!(arguments, ["/select,", item.to_str().unwrap()]);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let arguments = loop {
+                if let Ok(arguments) = std::fs::read_to_string(&capture) {
+                    break arguments;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the cold-launch fixture never received the selected file"
+                );
+                std::thread::sleep(Duration::from_millis(30));
+            };
+            let arguments = arguments.lines().collect::<Vec<_>>();
+            assert_eq!(arguments, ["/select,", file.to_str().unwrap()]);
+            std::fs::remove_file(&capture).unwrap();
+        }
 
         drop(resident.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(3);
