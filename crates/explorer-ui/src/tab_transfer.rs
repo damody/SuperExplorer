@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use explorer_model::{PersistedTab, SessionResetScope, TabCloseOutcome, TabId};
-use gpui::{AnyWindowHandle, Context, Window};
+use gpui::{AnyWindowHandle, Context, Window, point, px};
 
 use crate::{ExplorerRoot, PointerCaptureSession};
 
@@ -11,6 +11,8 @@ pub enum TabTransferEvent {
     Incoming {
         ticket: u128,
         tab: Box<PersistedTab>,
+        /// Release coordinates in the destination's logical client pixels.
+        drop_client_point: Option<(f32, f32)>,
     },
     Finished {
         ticket: u128,
@@ -156,10 +158,26 @@ impl ExplorerRoot {
             transfer.port.clear_preview();
         }
         let mut changed = false;
-        for event in transfer.port.drain() {
+        // Resolve all positions against the same painted layout before inserting any arrivals.
+        let planned: Vec<_> = transfer
+            .port
+            .drain()
+            .into_iter()
+            .map(|event| {
+                let anchor = match &event {
+                    TabTransferEvent::Incoming {
+                        drop_client_point: Some(position),
+                        ..
+                    } => self.transferred_tab_anchor(*position),
+                    _ => None,
+                };
+                (event, anchor)
+            })
+            .collect();
+        for (event, anchor) in planned {
             match event {
-                TabTransferEvent::Incoming { ticket, tab } => {
-                    let received = self.state.receive_transferred_tab(&tab);
+                TabTransferEvent::Incoming { ticket, tab, .. } => {
+                    let received = self.state.receive_transferred_tab(&tab, anchor);
                     if received {
                         self.sync_active_file_scroll();
                         self.reset_search_input(String::new(), cx);
@@ -227,6 +245,32 @@ impl ExplorerRoot {
         self.tab_transfer = Some(transfer);
         changed
     }
+
+    fn transferred_tab_anchor(&self, (x, y): (f32, f32)) -> Option<(TabId, bool)> {
+        let cursor = point(px(x), px(y));
+        let viewport = self.tab_scroll.bounds();
+        if !viewport.contains(&cursor) {
+            return None;
+        }
+        let offset = self.tab_scroll.offset();
+        let mut row_end = None;
+        for (index, tab) in self.state.tabs().tabs().iter().enumerate() {
+            // The tracked strip lays out its tabs before the probe and new-tab button.
+            let mut bounds = self.tab_scroll.bounds_for_item(index)?;
+            bounds.origin += offset;
+            if !viewport.intersects(&bounds)
+                || cursor.y < bounds.top()
+                || cursor.y >= bounds.bottom()
+            {
+                continue;
+            }
+            if cursor.x < bounds.center().x {
+                return Some((tab.id, true));
+            }
+            row_end = Some((tab.id, false));
+        }
+        row_end
+    }
 }
 
 #[cfg(test)]
@@ -282,6 +326,190 @@ mod tests {
         }
 
         fn respond(&mut self, _: u128, _: bool) {}
+    }
+
+    #[gpui::test]
+    fn incoming_tabs_use_the_painted_tab_slot_and_append_outside_the_strip(
+        cx: &mut TestAppContext,
+    ) {
+        let probe = Rc::new(RefCell::new(TransferProbe::default()));
+        let port = ProbePort(Rc::clone(&probe));
+        let window = cx.open_window(size(px(1120.0), px(720.0)), move |_, _| {
+            let mut root = ExplorerRoot::new(crate::UiTokens::default());
+            root.state.new_tab();
+            root.attach_tab_transfer(Box::new(port));
+            root
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        let original_tabs = window
+            .read_with(&visual, |root, _| {
+                root.state
+                    .tabs()
+                    .tabs()
+                    .iter()
+                    .map(|tab| tab.id)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let active = visual
+            .debug_bounds(crate::chrome::ACTIVE_TAB_ID)
+            .expect("active tab");
+        let send = |ticket, position, visual: &mut VisualTestContext| {
+            let entry = explorer_model::HistoryEntry::new(
+                explorer_model::LocationDescriptor::file_system(r"D:\incoming tab"),
+                "Incoming tab",
+            );
+            let tab = PersistedTab::from_runtime(&explorer_model::TabState::new(entry)).unwrap();
+            probe
+                .borrow_mut()
+                .incoming
+                .push(TabTransferEvent::Incoming {
+                    ticket,
+                    tab: Box::new(tab),
+                    drop_client_point: Some(position),
+                });
+            window
+                .update(visual, |root, _, cx| {
+                    assert!(root.pump_window_tab_transfer(window.into(), cx));
+                    cx.notify();
+                })
+                .unwrap();
+        };
+        send(
+            1,
+            (
+                f32::from(active.left()) + 12.0,
+                f32::from(active.center().y),
+            ),
+            &mut visual,
+        );
+        window
+            .read_with(&visual, |root, _| {
+                let tabs = root.state.tabs().tabs();
+                assert_eq!(tabs.len(), 3);
+                assert_eq!(tabs[0].id, original_tabs[0]);
+                assert_eq!(tabs[1].id, root.state.tabs().active_tab_id());
+                assert_eq!(tabs[2].id, original_tabs[1]);
+            })
+            .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let inserted = visual
+            .debug_bounds(crate::chrome::ACTIVE_TAB_ID)
+            .expect("newly inserted tab");
+        send(
+            2,
+            (
+                f32::from(inserted.right()) - 12.0,
+                f32::from(inserted.center().y),
+            ),
+            &mut visual,
+        );
+        window
+            .read_with(&visual, |root, _| {
+                let tabs = root.state.tabs().tabs();
+                assert_eq!(tabs.len(), 4);
+                assert_eq!(tabs[2].id, root.state.tabs().active_tab_id());
+                assert_eq!(tabs[3].id, original_tabs[1]);
+            })
+            .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        send(3, (100.0, 200.0), &mut visual);
+        window
+            .read_with(&visual, |root, _| {
+                let tabs = root.state.tabs().tabs();
+                assert_eq!(tabs.len(), 5);
+                assert_eq!(tabs[3].id, original_tabs[1]);
+                assert_eq!(tabs[4].id, root.state.tabs().active_tab_id());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn incoming_tab_anchors_account_for_a_horizontally_scrolled_strip(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(720.0), px(480.0)), |_, _| {
+            let mut root = ExplorerRoot::new(crate::UiTokens::default());
+            for _ in 0..15 {
+                root.state.new_tab();
+            }
+            root
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        let target = window
+            .update(&mut visual, |root, _, cx| {
+                let target = root.state.tabs().tabs()[10].id;
+                assert!(root.state.activate_tab(target));
+                root.tab_scroll.scroll_to_item(10);
+                cx.notify();
+                target
+            })
+            .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let active = visual
+            .debug_bounds(crate::chrome::ACTIVE_TAB_ID)
+            .expect("scrolled active tab");
+        window
+            .read_with(&visual, |root, _| {
+                assert!(root.tab_scroll.offset().x < px(0.0));
+                let first_half = (
+                    f32::from(active.left()) + 12.0,
+                    f32::from(active.center().y),
+                );
+                assert_eq!(
+                    root.transferred_tab_anchor(first_half),
+                    Some((target, true))
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn incoming_tab_anchors_select_the_row_under_the_pointer(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(720.0), px(480.0)), |_, _| {
+            let mut root = ExplorerRoot::new(crate::UiTokens::default());
+            root.state.open_folder_options();
+            root.state
+                .update_folder_options(|settings| settings.multi_row_tabs = true);
+            assert!(matches!(
+                root.state.confirm_folder_options(),
+                crate::state::FolderOptionsApplyResultV1::Applied { .. }
+            ));
+            for _ in 0..7 {
+                root.state.new_tab();
+            }
+            root
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let target = window
+            .update(&mut visual, |root, _, cx| {
+                let first_row = root.tab_scroll.bounds_for_item(0).expect("first tab").top();
+                let index = (1..root.state.tabs().tabs().len())
+                    .find(|&index| {
+                        root.tab_scroll
+                            .bounds_for_item(index)
+                            .is_some_and(|bounds| bounds.top() > first_row)
+                    })
+                    .expect("tab in second row");
+                let target = root.state.tabs().tabs()[index].id;
+                assert!(root.state.activate_tab(target));
+                cx.notify();
+                target
+            })
+            .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let active = visual
+            .debug_bounds(crate::chrome::ACTIVE_TAB_ID)
+            .expect("active tab in second row");
+        window
+            .read_with(&visual, |root, _| {
+                let point = (
+                    f32::from(active.left()) + 12.0,
+                    f32::from(active.center().y),
+                );
+                assert_eq!(root.transferred_tab_anchor(point), Some((target, true)));
+            })
+            .unwrap();
     }
 
     #[gpui::test]

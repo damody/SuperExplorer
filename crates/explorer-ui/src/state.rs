@@ -4237,8 +4237,20 @@ impl AppViewState {
         self.restore_tab(closed.history, closed.settings, closed.index)
     }
 
-    pub(crate) fn receive_transferred_tab(&mut self, tab: &explorer_model::PersistedTab) -> bool {
-        self.restore_tab(tab.moved_history(), tab.view_settings.to_runtime(), self.tabs.tabs().len())
+    pub(crate) fn receive_transferred_tab(
+        &mut self,
+        tab: &explorer_model::PersistedTab,
+        anchor: Option<(TabId, bool)>,
+    ) -> bool {
+        let tabs = self.tabs.tabs();
+        let index = anchor
+            .and_then(|(target, before)| {
+                tabs.iter()
+                    .position(|tab| tab.id == target)
+                    .map(|index| index + usize::from(!before))
+            })
+            .unwrap_or(tabs.len());
+        self.restore_tab(tab.moved_history(), tab.view_settings.to_runtime(), index)
             .is_some()
     }
 

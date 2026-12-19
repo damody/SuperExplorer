@@ -24,8 +24,9 @@ use windows::{
         Foundation::{HANDLE, HWND, POINT, RECT},
         Graphics::Gdi::{
             ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-            MonitorFromPoint,
+            MonitorFromPoint, ScreenToClient,
         },
+        UI::HiDpi::GetDpiForWindow,
         UI::WindowsAndMessaging::{
             AllowSetForegroundWindow, GA_ROOT, GetAncestor, GetPropW, GetWindowRect,
             GetWindowThreadProcessId, RemovePropW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
@@ -43,6 +44,7 @@ use crate::tab_drag_preview::TabDragPreview;
 
 const LAUNCH_ARGUMENT: &str = "--receive-moved-tab=";
 const WINDOW_PROPERTY: PCWSTR = w!("SuperExplorer.TabTransfer.v1");
+const WINDOW_SUPPORTS_TAB_PLACEMENT: usize = 2;
 const MAX_PAYLOAD: u64 = 1024 * 1024;
 const WAIT_FOR_RECEIPT: Duration = Duration::from_secs(45);
 static DETACHED_WINDOW: OnceLock<(Uuid, POINT)> = OnceLock::new();
@@ -52,6 +54,19 @@ struct DetachedTab {
     tab: PersistedTab,
     x: i32,
     y: i32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PlacedTab<T> {
+    tab: T,
+    drop_client_point: (f32, f32),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum IncomingTab {
+    Placed(PlacedTab<PersistedTab>),
+    Existing(PersistedTab),
 }
 
 struct PendingMove {
@@ -98,8 +113,15 @@ impl WindowTabTransfer {
 
     fn register_window(hwnd: HWND, root: PathBuf) -> Option<Self> {
         let inbox = inbox_path(&root, std::process::id(), hwnd);
-        // The value is a marker only. Windows clears the property if the HWND dies.
-        unsafe { SetPropW(hwnd, WINDOW_PROPERTY, Some(HANDLE(1usize as *mut _))) }.ok()?;
+        // Older windows recognize any nonzero value as a tab destination.
+        unsafe {
+            SetPropW(
+                hwnd,
+                WINDOW_PROPERTY,
+                Some(HANDLE(WINDOW_SUPPORTS_TAB_PLACEMENT as *mut _)),
+            )
+        }
+        .ok()?;
         Some(Self {
             hwnd,
             root,
@@ -201,7 +223,7 @@ impl TabTransferPort for WindowTabTransfer {
                 y: point.y,
             })
         } else {
-            serde_json::to_vec(tab)
+            merged_tab_payload(tab, target, point)
         }
         .ok()?;
         if payload.len() as u64 > MAX_PAYLOAD {
@@ -259,15 +281,20 @@ impl TabTransferPort for WindowTabTransfer {
                 let Some(ticket) = file_ticket(&path) else {
                     continue;
                 };
-                let Ok(tab) = read_tab(&path) else {
+                let Ok(incoming) = read_payload::<IncomingTab>(&path) else {
                     let _ = fs::remove_file(path);
                     self.respond(ticket.as_u128(), false);
                     continue;
                 };
                 if fs::remove_file(path).is_ok() {
+                    let (tab, drop_client_point) = match incoming {
+                        IncomingTab::Placed(placed) => (placed.tab, Some(placed.drop_client_point)),
+                        IncomingTab::Existing(tab) => (tab, None),
+                    };
                     events.push(TabTransferEvent::Incoming {
                         ticket: ticket.as_u128(),
                         tab: Box::new(tab),
+                        drop_client_point,
                     });
                 }
             }
@@ -400,8 +427,28 @@ fn publish_to_inbox(inbox: &Path, ticket: Uuid, payload: &[u8]) -> io::Result<Pa
     Ok(request)
 }
 
-fn read_tab(path: &Path) -> io::Result<PersistedTab> {
-    read_payload(path)
+fn merged_tab_payload(
+    tab: &PersistedTab,
+    target: HWND,
+    mut point: POINT,
+) -> serde_json::Result<Vec<u8>> {
+    let capability = unsafe { GetPropW(target, WINDOW_PROPERTY) }.0 as usize;
+    if capability != WINDOW_SUPPORTS_TAB_PLACEMENT {
+        return serde_json::to_vec(tab);
+    }
+    let dpi = unsafe { GetDpiForWindow(target) };
+    if dpi == 0 || !unsafe { ScreenToClient(target, &mut point) }.as_bool() {
+        return serde_json::to_vec(tab);
+    }
+    let scale = dpi as f32 / 96.0;
+    let placed = serde_json::to_vec(&PlacedTab {
+        tab,
+        drop_client_point: (point.x as f32 / scale, point.y as f32 / scale),
+    })?;
+    if placed.len() as u64 > MAX_PAYLOAD {
+        return serde_json::to_vec(tab);
+    }
+    Ok(placed)
 }
 
 fn read_payload<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
@@ -493,7 +540,19 @@ mod tests {
             "fixture",
         )))
         .unwrap();
-        let payload = serde_json::to_vec(&tab).unwrap();
+        unsafe {
+            SetPropW(
+                destination_window.0,
+                WINDOW_PROPERTY,
+                Some(HANDLE(1usize as *mut _)),
+            )
+        }
+        .unwrap();
+        let payload = merged_tab_payload(&tab, destination_window.0, point).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<PersistedTab>(&payload).unwrap(),
+            tab
+        );
         let ticket = Uuid::new_v4();
         let pending = source
             .send_to_window(destination_window.0, ticket, &payload)
@@ -505,7 +564,7 @@ mod tests {
         assert!(control.drain().is_empty());
         let events = destination.drain();
         assert!(
-            matches!(&events[..], [TabTransferEvent::Incoming { ticket: received, tab: received_tab }]
+            matches!(&events[..], [TabTransferEvent::Incoming { ticket: received, tab: received_tab, drop_client_point: None }]
             if *received == ticket.as_u128() && **received_tab == tab)
         );
         destination.next_poll = Instant::now();
@@ -604,9 +663,10 @@ mod tests {
         )))
         .unwrap();
         let ticket = Uuid::new_v4();
-        let sent = source
-            .send_to_window(hwnd, ticket, &serde_json::to_vec(&tab).unwrap())
-            .unwrap();
+        let mut point = POINT { x: 40, y: 18 };
+        assert!(unsafe { ClientToScreen(hwnd, &mut point) }.as_bool());
+        let payload = merged_tab_payload(&tab, hwnd, point).unwrap();
+        let sent = source.send_to_window(hwnd, ticket, &payload).unwrap();
         source.pending.insert(ticket, sent);
         assert!(child.wait().unwrap().success());
         assert!(
@@ -688,7 +748,7 @@ mod tests {
             let pending = source.send_to_window(destination_window.0, ticket, &serde_json::to_vec(&tab).unwrap()).unwrap();
             source.pending.insert(ticket, pending);
             destination.next_poll = Instant::now();
-            assert!(matches!(destination.drain().as_slice(), [TabTransferEvent::Incoming { ticket: received, tab: received_tab }]
+            assert!(matches!(destination.drain().as_slice(), [TabTransferEvent::Incoming { ticket: received, tab: received_tab, drop_client_point: None }]
                 if *received == ticket.as_u128() && **received_tab == tab));
         }).join().unwrap();
     }
@@ -708,11 +768,20 @@ mod tests {
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
-            if let [TabTransferEvent::Incoming { ticket, tab }] = endpoint.drain().as_slice() {
+            if let [
+                TabTransferEvent::Incoming {
+                    ticket,
+                    tab,
+                    drop_client_point,
+                },
+            ] = endpoint.drain().as_slice()
+            {
                 assert_eq!(
                     tab.current.location,
                     LocationDescriptor::file_system(r"D:\peer fixture")
                 );
+                let scale = unsafe { GetDpiForWindow(window.0) } as f32 / 96.0;
+                assert_eq!(*drop_client_point, Some((40.0 / scale, 18.0 / scale)));
                 write_receipt(&root, Uuid::from_u128(*ticket), true);
                 return;
             }

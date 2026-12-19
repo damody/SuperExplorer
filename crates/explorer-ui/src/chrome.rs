@@ -19836,8 +19836,8 @@ impl RenderOnce for WindowChrome {
                             .on_scroll(|_, _, cx| cx.refresh_windows())
                             .gap(px(layout.content_spacing.value()))
                             .px(px(layout.control_padding_horizontal.value()))
-                            .child(region_probe(TAB_STRIP_ID, Some(WINDOW_CHROME_ID), "normal"))
                             .children(tabs)
+                            .child(region_probe(TAB_STRIP_ID, Some(WINDOW_CHROME_ID), "normal"))
                             .child(new_tab_button(
                                 self.tokens,
                                 self.state.catalog(),
