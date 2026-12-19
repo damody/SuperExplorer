@@ -2220,6 +2220,49 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an installed read-only MFT snapshot and a live folder reference"]
+    fn benchmark_installed_snapshot_cold_load_and_warm_aggregates() {
+        let root = std::env::var_os("SUPEREXPLORER_MFT_SEARCH_BENCH_ROOT")
+            .map(PathBuf::from)
+            .expect("set SUPEREXPLORER_MFT_SEARCH_BENCH_ROOT");
+        let letter = crate::volume_drive_letter(&root).expect("benchmark root needs a drive");
+        let reference = crate::mft_size_map::file_reference_number(&root).unwrap();
+        let started = std::time::Instant::now();
+        let connection = Connection::open_with_flags(
+            crate::mft_sqlite_path(letter),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let index = load_index_from_connection(&connection).unwrap();
+        drop(connection);
+        let load_us = started.elapsed().as_micros();
+        let memory = index.memory_breakdown();
+        println!(
+            "cold_process_load_us={load_us} records={} volume_index_bytes={} file_data_bytes={}",
+            index.entries().len(),
+            memory.volume_index_bytes,
+            memory.file_data_bytes,
+        );
+        let mut expected = None;
+        for sample in 1..=3 {
+            let started = std::time::Instant::now();
+            let actual = index
+                .aggregate_subtree_bounded(reference, 100_000, || false)
+                .unwrap();
+            let warm_us = started.elapsed().as_micros();
+            assert!(actual.file_count > 0);
+            assert_eq!(actual, *expected.get_or_insert(actual));
+            println!(
+                "warm_sample={sample} aggregate_us={warm_us} files={} directories={} logical_bytes={} allocated_bytes={}",
+                actual.file_count,
+                actual.directory_count,
+                actual.logical_bytes,
+                actual.allocated_bytes,
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "requires a read-only installed MFT database for isolated memory comparison"]
     fn benchmark_installed_snapshot_verification() {
         let letter = std::env::var("SUPEREXPLORER_MFT_VERIFY_BENCH_VOLUME")
