@@ -1007,6 +1007,8 @@ fn setup_for(action: &ExplorerAction) -> Setup {
         | A::CloseTab { .. }
         | A::ReorderTab { .. }
         | A::ReorderTabBeside { .. }
+        | A::BeginTabWindowDrag { .. }
+        | A::FinishTabWindowDrag
         | A::NextTab
         | A::PreviousTab
         | A::OpenItem { .. }

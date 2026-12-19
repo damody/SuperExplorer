@@ -58,6 +58,8 @@ mod pointer_capture;
 pub use pointer_capture::{PointerCaptureFactory, PointerCaptureSession};
 pub mod qos;
 mod recently_closed;
+mod tab_transfer;
+pub use tab_transfer::{TabTransferEvent, TabTransferPort};
 pub mod remote_properties_window;
 pub mod remote_symlink_window;
 pub mod state;
@@ -1663,6 +1665,7 @@ pub struct ExplorerRoot {
     live_window_publisher: Option<LiveWindowPublisher>,
     handoff_to_file_explorer: Option<HandoffToFileExplorer>,
     intercepted_tab_source: Option<InterceptedTabSource>,
+    tab_transfer: Option<tab_transfer::TabTransferState>,
     intercepted_tab_activator: Option<InterceptedTabActivator>,
     closed_window_id: u64,
     restore_closed_window: Option<ClosedWindowRestore>,
@@ -2569,6 +2572,7 @@ impl ExplorerRoot {
             live_window_publisher: None,
             handoff_to_file_explorer: None,
             intercepted_tab_source: None,
+            tab_transfer: None,
             intercepted_tab_activator: None,
             closed_window_id: 0,
             restore_closed_window: None,
@@ -5228,6 +5232,7 @@ impl ExplorerRoot {
             live_window_publisher: None,
             handoff_to_file_explorer: None,
             intercepted_tab_source: None,
+            tab_transfer: None,
             intercepted_tab_activator: None,
             closed_window_id: 0,
             restore_closed_window: None,
@@ -5365,6 +5370,7 @@ impl ExplorerRoot {
             live_window_publisher: None,
             handoff_to_file_explorer: None,
             intercepted_tab_source: None,
+            tab_transfer: None,
             intercepted_tab_activator: None,
             closed_window_id: 0,
             restore_closed_window: None,
@@ -5441,6 +5447,9 @@ impl ExplorerRoot {
     /// Records the final window snapshot, making closed-window order independent
     /// of which window most recently navigated or changed a setting.
     pub fn persist_before_window_close(&mut self, window: &Window, cx: &App) {
+        if self.tab_transfer.as_ref().is_some_and(|state| state.retired) {
+            return;
+        }
         self.capture_durable_window_placement(window, cx);
         self.notify_durable_state();
     }
@@ -5775,7 +5784,8 @@ impl ExplorerRoot {
     fn acquire_pointer_capture(&self, window: &Window) -> Option<Box<dyn PointerCaptureSession>> {
         // Without a factory there is nothing to capture; skip the native handle query.
         let factory = self.pointer_capture_factory.as_ref()?;
-        let hwnd = pointer_capture::window_handle_value(window)?;
+        let hwnd = pointer_capture::window_handle_value(window)
+            .or_else(|| cfg!(test).then_some(0))?;
         factory(hwnd)
     }
 
@@ -5852,6 +5862,7 @@ impl ExplorerRoot {
                     let extension_changed =
                         extension_ui_pump_due(this.extension_ui_pump.as_mut(), Instant::now());
                     let intercepted_tabs_changed = this.pump_intercepted_tabs();
+                    let transferred_tabs_changed = this.pump_window_tab_transfer(window_handle, cx);
                     let sftp_login_changed = this.pump_sftp_address_login();
                     let ftp_login_changed = this.pump_ftp_address_login();
                     let gdrive_login_changed = this.pump_gdrive_address_login();
@@ -5869,6 +5880,7 @@ impl ExplorerRoot {
                     if busy_changed
                         || extension_changed
                         || intercepted_tabs_changed
+                        || transferred_tabs_changed
                         || sftp_login_changed
                         || ftp_login_changed
                         || gdrive_login_changed
@@ -8488,6 +8500,22 @@ impl ExplorerRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(action, ExplorerAction::CancelFocusedInput) && self.cancel_window_tab_drag() {
+            cx.stop_active_drag(window);
+            cx.notify();
+            return;
+        }
+        match action {
+            ExplorerAction::BeginTabWindowDrag { tab_id } => {
+                self.begin_window_tab_drag(tab_id, window);
+                return;
+            }
+            ExplorerAction::FinishTabWindowDrag => {
+                self.finish_window_tab_drag(window, cx);
+                return;
+            }
+            _ => {}
+        }
         self.service_pump_last_activity = Instant::now();
         self.sync_active_file_scroll();
         if matches!(
@@ -12772,6 +12800,11 @@ impl Render for ExplorerRoot {
             )
             .on_action(
                 cx.listener(|this, _: &actions::CancelScrollbarDrag, window, cx| {
+                    if this.cancel_window_tab_drag() {
+                        cx.stop_active_drag(window);
+                        cx.notify();
+                        return;
+                    }
                     if this.state.column_width_resize_active() {
                         this.handle_action(
                             ExplorerAction::EndColumnWidthResize,

@@ -5561,6 +5561,7 @@ fn session_reset_confirmation_dialog(
             catalog.t("dialog-reset-quick-access-label")
         }
         explorer_model::SessionResetScope::AllRoadmapState => catalog.t("dialog-reset-all-label"),
+        explorer_model::SessionResetScope::Window(_) => catalog.t("dialog-reset-session-label"),
     };
     div()
         .id("session-reset-confirmation-overlay")
@@ -19730,6 +19731,19 @@ impl RenderOnce for WindowChrome {
                 },
             )
             .bg(colors.subtle_surface.to_gpui())
+            .when_some(self.on_action.clone(), |element, callback| {
+                let chrome_height = px(layout.title_tab_height.value() + tab_metrics.extra_height);
+                element.on_mouse_up_out(MouseButton::Left, move |event, window, cx| {
+                    let point = event.position;
+                    let outside_chrome = point.x < px(0.0)
+                        || point.x >= window.viewport_size().width
+                        || point.y < px(0.0)
+                        || point.y >= chrome_height + px(12.0);
+                    if outside_chrome && cx.has_active_drag() {
+                        callback(&ExplorerAction::FinishTabWindowDrag, window, cx);
+                    }
+                })
+            })
             .child(region_probe(
                 WINDOW_CHROME_ID,
                 Some(EXPLORER_WINDOW_ID),
@@ -19999,6 +20013,7 @@ fn explorer_tab(
     let activate = on_action.clone();
     let middle_close = on_action.clone();
     let drag_move = on_action.clone();
+    let drag_begin = on_action.clone();
     let close = on_action;
     let close_id = if active {
         "active-tab-close".to_owned()
@@ -20066,7 +20081,10 @@ fn explorer_tab(
                 tab_id,
                 label: title.clone(),
             },
-            |drag, _, _, cx| {
+            move |drag, _, window, cx| {
+                if let Some(callback) = &drag_begin {
+                    callback(&ExplorerAction::BeginTabWindowDrag { tab_id: drag.tab_id }, window, cx);
+                }
                 cx.new(|_| TabDragPreview {
                     label: drag.label.clone(),
                 })

@@ -4234,11 +4234,23 @@ impl AppViewState {
 
     pub(crate) fn reopen_closed_tab(&mut self) -> Option<TabId> {
         let closed = self.recently_closed.pop_tab()?;
+        self.restore_tab(closed.history, closed.settings, closed.index)
+    }
+
+    pub(crate) fn receive_transferred_tab(&mut self, tab: &explorer_model::PersistedTab) -> bool {
+        self.restore_tab(tab.moved_history(), tab.view_settings.to_runtime(), self.tabs.tabs().len())
+            .is_some()
+    }
+
+    fn restore_tab(
+        &mut self,
+        history: explorer_model::NavigationHistory,
+        settings: explorer_model::ViewSettings,
+        index: usize,
+    ) -> Option<TabId> {
         self.tab_focus
             .insert(self.tabs.active_tab_id(), self.focus.current());
-        let id = self
-            .tabs
-            .reopen_tab(closed.history, closed.settings, closed.index)?;
+        let id = self.tabs.reopen_tab(history, settings, index)?;
         Arc::make_mut(&mut self.navigation_trees)
             .entry(id)
             .or_default();
@@ -10231,12 +10243,20 @@ impl AppViewState {
     }
 
     pub(crate) fn close_tab(&mut self, id: TabId) -> TabCloseOutcome {
+        self.close_tab_internal(id, true)
+    }
+
+    pub(crate) fn close_transferred_tab(&mut self, id: TabId) -> TabCloseOutcome {
+        self.close_tab_internal(id, false)
+    }
+
+    fn close_tab_internal(&mut self, id: TabId, remember: bool) -> TabCloseOutcome {
         let closed = self
             .tabs
             .tabs()
             .iter()
             .enumerate()
-            .find(|(_, tab)| tab.id == id)
+            .find(|(_, tab)| remember && tab.id == id)
             .map(|(index, tab)| crate::recently_closed::ClosedTab {
                 index,
                 history: tab.history.clone(),

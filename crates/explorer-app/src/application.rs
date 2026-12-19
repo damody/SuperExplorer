@@ -5910,6 +5910,8 @@ impl ApplicationLifecycle {
                         let _ = handle.update(cx, |root, window, _| {
                             crate::explorer_handoff::set_main_hwnd(gpui_window_hwnd(window));
                             root.publish_live_window();
+                            #[cfg(windows)]
+                            crate::tab_transfer::confirm_launch(gpui_window_hwnd(window));
                         });
                         handle
                     }
@@ -6326,6 +6328,10 @@ fn create_explorer_root(
         crate::shell::open_default_detached(location).map_err(|error| error.to_string())
     }));
     let intercept_window_hwnd = gpui_window_hwnd(window);
+    #[cfg(windows)]
+    if let Some(transfer) = crate::tab_transfer::WindowTabTransfer::register(intercept_window_hwnd) {
+        root.attach_tab_transfer(Box::new(transfer));
+    }
     #[cfg(windows)]
     let registered_selection = Arc::new(Mutex::new(None));
     #[cfg(windows)]

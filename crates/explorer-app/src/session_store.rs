@@ -241,7 +241,9 @@ impl SessionStore for WindowsSessionStore {
                 }
                 Ok(())
             }
-            SessionResetScope::ViewSettings | SessionResetScope::QuickAccess => {
+            SessionResetScope::ViewSettings
+            | SessionResetScope::QuickAccess
+            | SessionResetScope::Window(_) => {
                 let Some(mut envelope) = self.load()?.envelope else {
                     return Ok(());
                 };
@@ -255,6 +257,9 @@ impl SessionStore for WindowsSessionStore {
                         }
                     }
                     SessionResetScope::QuickAccess => envelope.payload.quick_access.clear(),
+                    SessionResetScope::Window(id) => {
+                        envelope.payload.windows.retain(|window| window.window_id != id);
+                    }
                     SessionResetScope::Session | SessionResetScope::AllRoadmapState => {}
                 }
                 envelope = PersistedSessionEnvelope::new(
@@ -739,6 +744,19 @@ mod tests {
                 .get(),
             10
         );
+
+        store
+            .reset(SessionResetScope::Window(PersistedWindowId::new(10)))
+            .expect("remove the emptied source window");
+        let reloaded = store.load().unwrap().envelope.unwrap();
+        assert_eq!(reloaded.payload.windows.len(), 1);
+        assert_eq!(reloaded.payload.windows[0].window_id.get(), 20);
+
+        store
+            .reset(SessionResetScope::Window(PersistedWindowId::new(20)))
+            .expect("remove the last saved window");
+        let reloaded = store.load().unwrap().envelope.unwrap();
+        assert!(reloaded.payload.windows.is_empty());
     }
 
     #[test]

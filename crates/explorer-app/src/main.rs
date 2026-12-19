@@ -181,7 +181,11 @@ fn run(
         diagnostics.record_event("startup_forwarded_win_e_tab", &[])?;
         return Ok(());
     }
-    let explicit_target = open_in_tab_target.is_some()
+    #[cfg(windows)]
+    let detached_tab_launch = explorer_app::tab_transfer::launch_ticket().is_some();
+    #[cfg(not(windows))]
+    let detached_tab_launch = false;
+    let explicit_target = detached_tab_launch || open_in_tab_target.is_some()
         || [
             "EXPLORER_INITIAL_PATH",
             explorer_import::WIN_E_ENV,
@@ -238,6 +242,9 @@ fn run(
             .as_ref()
             .is_some_and(|session| !session.is_repeated() || reuse_window),
     );
+    if detached_tab_launch && import.this_window.is_none() {
+        return Ok(());
+    }
     if let Some(target) = &open_in_tab_target {
         let (location, selected_item) =
             explorer_intercept::resolve_open_in_tab_request(target.raw());
@@ -304,6 +311,10 @@ fn parse_cli_arguments(
             continue;
         }
         let arg_lossy = argument.to_string_lossy();
+        #[cfg(windows)]
+        if explorer_app::tab_transfer::is_launch_argument(&arg_lossy) {
+            continue;
+        }
         if let Some(prefix) = arg_lossy.get(..8).filter(|head| {
             head.eq_ignore_ascii_case("/select,") || head.eq_ignore_ascii_case("-select,")
         }) {

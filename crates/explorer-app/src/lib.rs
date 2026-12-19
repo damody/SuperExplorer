@@ -34,6 +34,8 @@ mod brokered_service;
 #[cfg_attr(not(windows), path = "platform/linux/explorer_handoff.rs")]
 pub mod explorer_handoff;
 pub mod explorer_import;
+#[cfg(windows)]
+pub mod tab_transfer;
 #[cfg_attr(not(windows), path = "platform/linux/explorer_intercept.rs")]
 pub mod explorer_intercept;
 mod folder_size_service;

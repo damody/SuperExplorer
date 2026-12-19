@@ -274,6 +274,8 @@ pub enum ExplorerAction {
         target_id: explorer_model::TabId,
         before: bool,
     },
+    BeginTabWindowDrag { tab_id: explorer_model::TabId },
+    FinishTabWindowDrag,
     NextTab,
     PreviousTab,
     OpenItem {
@@ -929,6 +931,8 @@ impl ExplorerAction {
             Self::CloseTab { .. } => "CloseTab",
             Self::ReorderTab { .. } => "ReorderTab",
             Self::ReorderTabBeside { .. } => "ReorderTabBeside",
+            Self::BeginTabWindowDrag { .. } => "BeginTabWindowDrag",
+            Self::FinishTabWindowDrag => "FinishTabWindowDrag",
             Self::NextTab => "NextTab",
             Self::PreviousTab => "PreviousTab",
             Self::OpenItem { .. } => "OpenItem",
@@ -1804,7 +1808,8 @@ fn action_available(state: &AppViewState, action: &ExplorerAction) -> bool {
             availability.is_enabled(CommandKind::CloseTab)
                 && state.tabs().tabs().iter().any(|tab| tab.id == *tab_id)
         }
-        ExplorerAction::ActivateTab { tab_id } => {
+        ExplorerAction::ActivateTab { tab_id }
+        | ExplorerAction::BeginTabWindowDrag { tab_id } => {
             state.tabs().tabs().iter().any(|tab| tab.id == *tab_id)
         }
         ExplorerAction::ReorderTab {
@@ -2193,7 +2198,8 @@ fn action_available(state: &AppViewState, action: &ExplorerAction) -> bool {
         | ExplorerAction::EndColumnVerticalScroll
         | ExplorerAction::BeginColumnHorizontalScroll { .. }
         | ExplorerAction::UpdateColumnHorizontalScroll { .. }
-        | ExplorerAction::EndColumnHorizontalScroll => true,
+        | ExplorerAction::EndColumnHorizontalScroll
+        | ExplorerAction::FinishTabWindowDrag => true,
     }
 }
 
@@ -2369,6 +2375,9 @@ fn apply_action(state: &mut AppViewState, action: ExplorerAction) -> FocusSurfac
         ExplorerAction::NewTab => {
             let _ = state.new_tab();
             FocusSurface::TabStrip
+        }
+        ExplorerAction::BeginTabWindowDrag { .. } | ExplorerAction::FinishTabWindowDrag => {
+            state.focused_surface()
         }
         ExplorerAction::ReopenClosed => {
             let _ = state.reopen_closed_tab();

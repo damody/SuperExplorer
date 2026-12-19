@@ -1,0 +1,305 @@
+//! Window-to-window tab moves use a receipt before removing the source tab.
+
+use std::collections::HashMap;
+
+use explorer_model::{PersistedTab, SessionResetScope, TabCloseOutcome, TabId};
+use gpui::{AnyWindowHandle, Context, Window};
+
+use crate::{ExplorerRoot, PointerCaptureSession};
+
+pub enum TabTransferEvent {
+    Incoming {
+        ticket: u128,
+        tab: Box<PersistedTab>,
+    },
+    Finished {
+        ticket: u128,
+        accepted: bool,
+    },
+}
+
+pub trait TabTransferPort {
+    fn send(&mut self, tab: &PersistedTab) -> Option<u128>;
+    fn drain(&mut self) -> Vec<TabTransferEvent>;
+    fn respond(&mut self, ticket: u128, accepted: bool);
+}
+
+pub(crate) struct TabTransferState {
+    port: Box<dyn TabTransferPort>,
+    drag: Option<(TabId, Box<dyn PointerCaptureSession>)>,
+    outgoing: HashMap<u128, PersistedTab>,
+    pub(crate) retired: bool,
+}
+
+impl ExplorerRoot {
+    pub fn attach_tab_transfer(&mut self, port: Box<dyn TabTransferPort>) {
+        self.tab_transfer = Some(TabTransferState {
+            port,
+            drag: None,
+            outgoing: HashMap::new(),
+            retired: false,
+        });
+    }
+
+    pub(crate) fn begin_window_tab_drag(&mut self, tab_id: TabId, window: &Window) {
+        if self.tab_transfer.is_none() {
+            return;
+        }
+        self.cancel_window_tab_drag();
+        let capture = self.acquire_pointer_capture(window);
+        if let Some(transfer) = &mut self.tab_transfer {
+            transfer.drag = capture.map(|capture| (tab_id, capture));
+        }
+    }
+
+    pub(crate) fn cancel_window_tab_drag(&mut self) -> bool {
+        self.tab_transfer
+            .as_mut()
+            .and_then(|transfer| transfer.drag.take())
+            .is_some()
+    }
+
+    pub(crate) fn finish_window_tab_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(transfer) = &mut self.tab_transfer else {
+            return;
+        };
+        let Some((tab_id, capture)) = transfer.drag.take() else {
+            return;
+        };
+        drop(capture);
+        if transfer.outgoing.values().any(|tab| tab.tab_id == tab_id) {
+            return;
+        }
+        self.sync_active_file_scroll();
+        let Some(tab) = self
+            .state
+            .tabs()
+            .tabs()
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| PersistedTab::from_runtime(tab).ok())
+        else {
+            return;
+        };
+        let Some(transfer) = &mut self.tab_transfer else {
+            return;
+        };
+        if let Some(ticket) = transfer.port.send(&tab) {
+            transfer.outgoing.insert(ticket, tab);
+            cx.stop_active_drag(window);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn pump_window_tab_transfer(
+        &mut self,
+        window_handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(mut transfer) = self.tab_transfer.take() else {
+            return false;
+        };
+        if transfer
+            .drag
+            .as_ref()
+            .is_some_and(|(_, capture)| !capture.is_owned())
+        {
+            transfer.drag.take();
+        }
+        let mut changed = false;
+        for event in transfer.port.drain() {
+            match event {
+                TabTransferEvent::Incoming { ticket, tab } => {
+                    let received = self.state.receive_transferred_tab(&tab);
+                    if received {
+                        self.sync_active_file_scroll();
+                        self.reset_search_input(String::new(), cx);
+                        self.submit_active_location_load();
+                        changed = true;
+                    }
+                    transfer.port.respond(ticket, received);
+                }
+                TabTransferEvent::Finished { ticket, accepted } => {
+                    let Some(tab) = transfer.outgoing.remove(&ticket) else {
+                        continue;
+                    };
+                    if !accepted
+                        || !self.state.tabs().tabs().iter().any(|current| {
+                            current.id == tab.tab_id
+                                && PersistedTab::from_runtime(current)
+                                    .as_ref()
+                                    .is_ok_and(|current| current == &tab)
+                        })
+                    {
+                        continue;
+                    }
+                    let last = self.state.tabs().tabs().len() == 1;
+                    let was_active = self.state.tabs().active_tab_id() == tab.tab_id;
+                    if last
+                        && self.session_reset_observer.as_ref().is_some_and(|reset| {
+                            !reset(SessionResetScope::Window(
+                                explorer_model::PersistedWindowId::new(self.closed_window_id),
+                            ))
+                        })
+                    {
+                        continue;
+                    }
+                    match self.state.close_transferred_tab(tab.tab_id) {
+                        TabCloseOutcome::CloseWindow => {
+                            transfer.retired = true;
+                            cx.defer(move |cx| {
+                                let _ =
+                                    window_handle.update(cx, |_, window, _| window.remove_window());
+                            });
+                            break;
+                        }
+                        TabCloseOutcome::Closed => {
+                            if was_active {
+                                self.sync_active_file_scroll();
+                                if matches!(
+                                    self.state.tabs().active_tab().search,
+                                    explorer_model::TabSearchState::Idle
+                                ) {
+                                    self.reset_search_input(String::new(), cx);
+                                }
+                                self.submit_active_location_load();
+                            }
+                            changed = true;
+                        }
+                        TabCloseOutcome::NotFound => {}
+                    }
+                }
+            }
+        }
+        if changed && !transfer.retired {
+            self.submit_navigation_icon_loads();
+            self.notify_durable_state();
+        }
+        self.tab_transfer = Some(transfer);
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        cell::RefCell,
+        rc::Rc,
+        sync::{Arc, Mutex},
+    };
+
+    use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px, size};
+
+    struct CapturedPointer;
+
+    impl PointerCaptureSession for CapturedPointer {
+        fn is_owned(&self) -> bool {
+            true
+        }
+        fn cursor_client_position(&self) -> Option<(f32, f32)> {
+            None
+        }
+        fn secondary_button_pressed(&self) -> bool {
+            false
+        }
+    }
+
+    #[derive(Default)]
+    struct TransferProbe {
+        sent: Vec<PersistedTab>,
+        incoming: Vec<TabTransferEvent>,
+    }
+
+    struct ProbePort(Rc<RefCell<TransferProbe>>);
+
+    impl TabTransferPort for ProbePort {
+        fn send(&mut self, tab: &PersistedTab) -> Option<u128> {
+            self.0.borrow_mut().sent.push(tab.clone());
+            Some(1)
+        }
+
+        fn drain(&mut self) -> Vec<TabTransferEvent> {
+            std::mem::take(&mut self.0.borrow_mut().incoming)
+        }
+
+        fn respond(&mut self, _: u128, _: bool) {}
+    }
+
+    #[gpui::test]
+    fn releasing_a_tab_outside_the_window_waits_for_the_destination(cx: &mut TestAppContext) {
+        let probe = Rc::new(RefCell::new(TransferProbe::default()));
+        let port = ProbePort(Rc::clone(&probe));
+        let reset = Arc::new(Mutex::new(None));
+        let retired_scope = Arc::clone(&reset);
+        let window = cx.open_window(size(px(1120.0), px(720.0)), move |_, _| {
+            let mut root = ExplorerRoot::new(crate::UiTokens::default());
+            root.state.new_tab();
+            root.attach_tab_transfer(Box::new(port));
+            root.attach_pointer_capture_factory(Arc::new(|_| Some(Box::new(CapturedPointer))));
+            root.closed_window_id = 42;
+            root.attach_session_reset_observer(Arc::new(move |scope| {
+                *retired_scope.lock().unwrap() = Some(scope);
+                true
+            }));
+            root
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        let drag_tab_out = |visual: &mut VisualTestContext| {
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            let bounds = visual
+                .debug_bounds(crate::chrome::ACTIVE_TAB_ID)
+                .expect("active tab");
+            let start = point(bounds.left() + px(40.0), bounds.center().y);
+            let outside = point(px(-60.0), px(140.0));
+            let mods = Modifiers::default();
+            visual.simulate_mouse_down(start, MouseButton::Left, mods);
+            visual.simulate_mouse_move(
+                start + point(px(16.0), px(0.0)),
+                Some(MouseButton::Left),
+                mods,
+            );
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            visual.simulate_mouse_move(outside, Some(MouseButton::Left), mods);
+            visual.simulate_mouse_up(outside, MouseButton::Left, mods);
+        };
+        let accept = |visual: &mut VisualTestContext| {
+            probe
+                .borrow_mut()
+                .incoming
+                .push(TabTransferEvent::Finished {
+                    ticket: 1,
+                    accepted: true,
+                });
+            window
+                .update(visual, |root, _, cx| {
+                    root.pump_window_tab_transfer(window.into(), cx)
+                })
+                .unwrap();
+        };
+
+        drag_tab_out(&mut visual);
+        assert_eq!(probe.borrow().sent.len(), 1);
+        let tab_count = |visual: &VisualTestContext| {
+            window
+                .read_with(visual, |root, _| root.state.tabs().tabs().len())
+                .unwrap()
+        };
+        assert_eq!(tab_count(&visual), 2);
+        accept(&mut visual);
+        assert_eq!(tab_count(&visual), 1);
+        assert!(reset.lock().unwrap().is_none());
+
+        drag_tab_out(&mut visual);
+        assert_eq!(probe.borrow().sent.len(), 2);
+        assert_eq!(tab_count(&visual), 1);
+        accept(&mut visual);
+        assert_eq!(
+            *reset.lock().unwrap(),
+            Some(SessionResetScope::Window(
+                explorer_model::PersistedWindowId::new(42)
+            ))
+        );
+        assert!(window.read_with(&visual, |_, _| ()).is_err());
+    }
+}

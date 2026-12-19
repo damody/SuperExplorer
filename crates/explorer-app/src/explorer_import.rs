@@ -121,6 +121,10 @@ fn saved_session_has_windows() -> bool {
 }
 
 pub fn consume_launch_import(first_ordinary_process: bool) -> LaunchImport {
+    #[cfg(windows)]
+    if let Some(ticket) = crate::tab_transfer::launch_ticket() {
+        return LaunchImport::child(crate::tab_transfer::consume_launch(ticket));
+    }
     if env::var_os(WIN_E_ENV).is_some() {
         return LaunchImport {
             this_window: None,

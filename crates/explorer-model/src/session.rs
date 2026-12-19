@@ -564,13 +564,15 @@ pub struct SessionLoadOutcome {
     pub migration_performed: bool,
 }
 
-/// User-visible reset scopes. None imply deleting unrelated application data.
+/// Reset scopes for durable application state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionResetScope {
     Session,
     ViewSettings,
     QuickAccess,
     AllRoadmapState,
+    /// Removes the source window after its final tab was transferred.
+    Window(PersistedWindowId),
 }
 
 /// Platform-neutral persistence boundary used by coordinators and model tests.
@@ -1098,11 +1100,6 @@ impl PersistedSessionEnvelope {
             ));
         }
         validate_provenance(&self.provenance)?;
-        if self.payload.windows.is_empty() {
-            return Err(SessionValidationError::Invariant(
-                "session must contain at least one window".to_owned(),
-            ));
-        }
         if self.payload.windows.len() > MAX_PERSISTED_WINDOWS {
             return Err(SessionValidationError::BoundExceeded {
                 field: "windows".to_owned(),
@@ -1197,6 +1194,51 @@ impl PersistedSessionEnvelope {
     }
 }
 
+impl PersistedTab {
+    /// Captures committed history and view settings for one tab.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invariant error when the tab has no current history entry.
+    pub fn from_runtime(tab: &crate::TabState) -> Result<Self, SessionValidationError> {
+        let current = tab.history.current().ok_or_else(|| {
+            SessionValidationError::Invariant("tab has no current history entry".to_owned())
+        })?;
+        Ok(Self {
+            tab_id: tab.id,
+            current: PersistedHistoryEntry::from(current),
+            back: tab
+                .history
+                .back_entries()
+                .iter()
+                .map(PersistedHistoryEntry::from)
+                .collect(),
+            forward: tab
+                .history
+                .forward_entries()
+                .iter()
+                .map(PersistedHistoryEntry::from)
+                .collect(),
+            view_settings: PersistedViewSettings::from(tab.view.settings.clone()),
+        })
+    }
+
+    /// Restores committed navigation without resolving or opening any locations.
+    /// A receiving window loads the current listing under fresh request ownership.
+    pub fn moved_history(&self) -> crate::NavigationHistory {
+        let restore = |saved: &PersistedHistoryEntry| {
+            let mut entry = HistoryEntry::new(saved.location.clone(), saved.display_title.clone());
+            apply_saved_presentation(saved, &mut entry);
+            entry
+        };
+        crate::NavigationHistory::from_resolved_parts(
+            self.back.iter().map(restore).collect(),
+            restore(&self.current),
+            self.forward.iter().map(restore).collect(),
+        )
+    }
+}
+
 impl PersistedWindow {
     /// Projects one runtime window into durable tab shells.
     ///
@@ -1211,28 +1253,7 @@ impl PersistedWindow {
         let tabs = window
             .tabs()
             .iter()
-            .map(|tab| {
-                let current = tab.history.current().ok_or_else(|| {
-                    SessionValidationError::Invariant("tab has no current history entry".to_owned())
-                })?;
-                Ok(PersistedTab {
-                    tab_id: tab.id,
-                    current: PersistedHistoryEntry::from(current),
-                    back: tab
-                        .history
-                        .back_entries()
-                        .iter()
-                        .map(PersistedHistoryEntry::from)
-                        .collect(),
-                    forward: tab
-                        .history
-                        .forward_entries()
-                        .iter()
-                        .map(PersistedHistoryEntry::from)
-                        .collect(),
-                    view_settings: PersistedViewSettings::from(tab.view.settings.clone()),
-                })
-            })
+            .map(PersistedTab::from_runtime)
             .collect::<Result<Vec<_>, SessionValidationError>>()?;
         Ok(Self {
             window_id,
@@ -2203,6 +2224,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn moving_a_tab_round_trips_its_history_and_presentation() {
+        let initial = HistoryEntry::new(LocationDescriptor::file_system(r"D:\first"), "first");
+        let mut tab = crate::TabState::new(initial.clone());
+        let mut next = HistoryEntry::new(LocationDescriptor::file_system(r"D:\second"), "second");
+        next.view_anchor.offset_logical_pixels = 73;
+        tab.history.commit_navigation(next.clone());
+        tab.view.settings.mode = ViewMode::Columns;
+        let snapshot = PersistedTab::from_runtime(&tab).unwrap();
+        let restored = crate::TabState::from_restored(
+            TabId::new(),
+            snapshot.moved_history(),
+            snapshot.view_settings.to_runtime(),
+        )
+        .unwrap();
+        assert_ne!(restored.id, tab.id);
+        assert_eq!(restored.history.current(), Some(&next));
+        assert_eq!(restored.history.back_entries(), &[initial]);
+        assert_eq!(restored.view.settings.mode, ViewMode::Columns);
+    }
+
     fn projected() -> PersistedSessionEnvelope {
         let initial = HistoryEntry::new(LocationDescriptor::file_system(r"D:\fixture"), "fixture");
         let mut window = ExplorerWindowState::new(initial);
@@ -2394,20 +2436,24 @@ mod tests {
     }
 
     #[test]
-    fn validation_rejects_tab_history_location_column_window_and_payload_bounds() {
+    fn session_can_keep_preferences_after_its_last_window_is_removed() {
         let limits = RoadmapLimits::default();
         let mut envelope = projected();
         envelope.payload.windows.clear();
-        assert!(matches!(
-            PersistedSessionEnvelope::new(
-                envelope.write_generation,
-                envelope.provenance,
-                envelope.payload,
-                limits
-            ),
-            Err(SessionValidationError::Invariant(_))
-        ));
+        let saved = PersistedSessionEnvelope::new(
+            envelope.write_generation,
+            envelope.provenance,
+            envelope.payload,
+            limits,
+        )
+        .unwrap();
+        assert!(saved.payload.windows.is_empty());
+        assert!(saved.payload.restore_enabled);
+    }
 
+    #[test]
+    fn validation_rejects_tab_history_location_column_window_and_payload_bounds() {
+        let limits = RoadmapLimits::default();
         let mut envelope = projected();
         envelope.payload.windows[0].placement.normal_bounds.width = 0;
         assert!(

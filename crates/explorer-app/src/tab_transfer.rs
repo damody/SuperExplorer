@@ -1,0 +1,451 @@
+//! Moves one tab between independently launched Windows explorer windows.
+
+#![expect(
+    unsafe_code,
+    reason = "window hit testing and ownership use Win32 HWNDs"
+)]
+
+use std::{
+    collections::HashMap,
+    env, fs, io,
+    io::Read as _,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
+
+use explorer_model::{ExplorerWindowState, PersistedTab, TabId, TabState};
+use explorer_ui::{TabTransferEvent, TabTransferPort};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use windows::{
+    Win32::{
+        Foundation::{HANDLE, HWND, POINT, RECT},
+        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
+        UI::WindowsAndMessaging::{
+            AllowSetForegroundWindow, GA_ROOT, GetAncestor, GetCursorPos, GetPropW, GetWindowRect,
+            GetWindowThreadProcessId, RemovePropW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+            SetForegroundWindow, SetPropW, SetWindowPos, WindowFromPoint,
+        },
+    },
+    core::{PCWSTR, w},
+};
+
+use crate::explorer_import::{
+    INITIAL_TABS_ENV, INITIAL_TABS_FILE_ENV, RESTORE_TAB_INDEX_ENV, RESTORE_WINDOW_ID_ENV,
+    WIN_E_ENV,
+};
+
+const LAUNCH_ARGUMENT: &str = "--receive-moved-tab=";
+const WINDOW_PROPERTY: PCWSTR = w!("SuperExplorer.TabTransfer.v1");
+const MAX_PAYLOAD: u64 = 1024 * 1024;
+const WAIT_FOR_RECEIPT: Duration = Duration::from_secs(45);
+static DETACHED_WINDOW: OnceLock<(Uuid, POINT)> = OnceLock::new();
+
+#[derive(Serialize, Deserialize)]
+struct DetachedTab {
+    tab: PersistedTab,
+    x: i32,
+    y: i32,
+}
+
+struct PendingMove {
+    request: PathBuf,
+    deadline: Instant,
+}
+
+pub struct WindowTabTransfer {
+    hwnd: HWND,
+    root: PathBuf,
+    inbox: PathBuf,
+    pending: HashMap<Uuid, PendingMove>,
+    next_poll: Instant,
+}
+
+impl WindowTabTransfer {
+    pub fn register(raw_hwnd: u64) -> Option<Self> {
+        let hwnd = HWND(raw_hwnd as usize as *mut _);
+        let root = transfer_root();
+        let inbox = inbox_path(&root, std::process::id(), hwnd);
+        // The value is a marker only. Windows clears the property if the HWND dies.
+        unsafe { SetPropW(hwnd, WINDOW_PROPERTY, Some(HANDLE(1usize as *mut _))) }.ok()?;
+        Some(Self {
+            hwnd,
+            root,
+            inbox,
+            pending: HashMap::new(),
+            next_poll: Instant::now(),
+        })
+    }
+
+    fn drop_window() -> Option<(HWND, POINT)> {
+        let mut point = POINT::default();
+        unsafe { GetCursorPos(&mut point) }.ok()?;
+        let window = unsafe { WindowFromPoint(point) };
+        Some((unsafe { GetAncestor(window, GA_ROOT) }, point))
+    }
+
+    fn send_to_window(&self, hwnd: HWND, ticket: Uuid, payload: &[u8]) -> io::Result<PathBuf> {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == 0 {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let request = publish_to_inbox(&inbox_path(&self.root, pid, hwnd), ticket, payload)?;
+        let _ = unsafe { AllowSetForegroundWindow(pid) };
+        Ok(request)
+    }
+
+    fn send_to_new_window(&self, ticket: Uuid, payload: &[u8]) -> io::Result<PathBuf> {
+        let exe = env::current_exe()?;
+        let request = launch_path(&self.root, ticket);
+        write_atomic(&request, payload)?;
+        let child = Command::new(exe)
+            .arg(format!("{LAUNCH_ARGUMENT}{ticket}"))
+            .env_remove(WIN_E_ENV)
+            .env_remove(INITIAL_TABS_ENV)
+            .env_remove(INITIAL_TABS_FILE_ENV)
+            .env_remove(RESTORE_WINDOW_ID_ENV)
+            .env_remove(RESTORE_TAB_INDEX_ENV)
+            .env_remove("EXPLORER_INITIAL_PATH")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        match child {
+            Ok(child) => {
+                let _ = unsafe { AllowSetForegroundWindow(child.id()) };
+                Ok(request)
+            }
+            Err(error) => {
+                let _ = fs::remove_file(request);
+                Err(error)
+            }
+        }
+    }
+}
+
+impl TabTransferPort for WindowTabTransfer {
+    fn send(&mut self, tab: &PersistedTab) -> Option<u128> {
+        let (target, point) = Self::drop_window()?;
+        let ticket = Uuid::new_v4();
+        let detach =
+            target == self.hwnd || unsafe { GetPropW(target, WINDOW_PROPERTY) }.is_invalid();
+        let payload = if detach {
+            serde_json::to_vec(&DetachedTab {
+                tab: tab.clone(),
+                x: point.x,
+                y: point.y,
+            })
+        } else {
+            serde_json::to_vec(tab)
+        }
+        .ok()?;
+        if payload.len() as u64 > MAX_PAYLOAD {
+            return None;
+        }
+        let request = if detach {
+            self.send_to_new_window(ticket, &payload)
+        } else {
+            self.send_to_window(target, ticket, &payload)
+        };
+        match request {
+            Ok(request) => {
+                self.pending.insert(
+                    ticket,
+                    PendingMove {
+                        request,
+                        deadline: Instant::now() + WAIT_FOR_RECEIPT,
+                    },
+                );
+                Some(ticket.as_u128())
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not send moved tab");
+                None
+            }
+        }
+    }
+
+    fn drain(&mut self) -> Vec<TabTransferEvent> {
+        let now = Instant::now();
+        if now < self.next_poll {
+            return Vec::new();
+        }
+        self.next_poll = now + Duration::from_millis(120);
+        let mut events = Vec::new();
+        self.pending.retain(|ticket, entry| {
+            let receipt = receipt_path(&self.root, *ticket);
+            let accepted = fs::read(&receipt)
+                .ok()
+                .and_then(|bytes| match bytes.as_slice() {
+                    b"1" => Some(true),
+                    b"0" => Some(false),
+                    _ => None,
+                });
+            if let Some(accepted) = accepted.or_else(|| (now >= entry.deadline).then_some(false)) {
+                let _ = fs::remove_file(&entry.request);
+                let _ = fs::remove_file(receipt);
+                events.push(TabTransferEvent::Finished {
+                    ticket: ticket.as_u128(),
+                    accepted,
+                });
+                return false;
+            }
+            true
+        });
+        if let Ok(entries) = fs::read_dir(&self.inbox) {
+            for entry in entries.flatten().take(16) {
+                let path = entry.path();
+                let Some(ticket) = file_ticket(&path) else {
+                    continue;
+                };
+                let Ok(tab) = read_tab(&path) else {
+                    let _ = fs::remove_file(path);
+                    self.respond(ticket.as_u128(), false);
+                    continue;
+                };
+                if fs::remove_file(path).is_ok() {
+                    events.push(TabTransferEvent::Incoming {
+                        ticket: ticket.as_u128(),
+                        tab: Box::new(tab),
+                    });
+                }
+            }
+        }
+        // Apply arrivals first so a simultaneous move cannot close the recipient's window.
+        events.sort_by_key(|event| matches!(event, TabTransferEvent::Finished { .. }));
+        events
+    }
+
+    fn respond(&mut self, ticket: u128, accepted: bool) {
+        write_receipt(&self.root, Uuid::from_u128(ticket), accepted);
+        if accepted {
+            let hwnd = self.hwnd.0 as usize;
+            let _ = std::thread::Builder::new()
+                .name("tab-merge-focus".into())
+                .spawn(move || {
+                    let _ = unsafe { SetForegroundWindow(HWND(hwnd as *mut _)) };
+                });
+        }
+    }
+}
+
+impl Drop for WindowTabTransfer {
+    fn drop(&mut self) {
+        let _ = unsafe { RemovePropW(self.hwnd, WINDOW_PROPERTY) };
+        let _ = fs::remove_dir(&self.inbox);
+        for (ticket, entry) in &self.pending {
+            let _ = fs::remove_file(&entry.request);
+            let _ = fs::remove_file(receipt_path(&self.root, *ticket));
+        }
+    }
+}
+
+pub fn is_launch_argument(argument: &str) -> bool {
+    argument
+        .strip_prefix(LAUNCH_ARGUMENT)
+        .is_some_and(|ticket| Uuid::parse_str(ticket).is_ok())
+}
+
+pub fn launch_ticket() -> Option<Uuid> {
+    let argument = env::args_os().nth(1)?;
+    Uuid::parse_str(argument.to_str()?.strip_prefix(LAUNCH_ARGUMENT)?).ok()
+}
+
+pub fn consume_launch(ticket: Uuid) -> Option<ExplorerWindowState> {
+    let path = launch_path(&transfer_root(), ticket);
+    let DetachedTab { tab, x, y } = read_payload(&path).ok()?;
+    fs::remove_file(path).ok()?;
+    let id = TabId::new();
+    let tab = TabState::from_restored(id, tab.moved_history(), tab.view_settings.to_runtime())?;
+    let fallback = tab.history.current()?.clone();
+    let window = ExplorerWindowState::from_restored_tabs(vec![tab], id, fallback).ok()?;
+    DETACHED_WINDOW.set((ticket, POINT { x, y })).ok()?;
+    Some(window)
+}
+
+pub fn confirm_launch(raw_hwnd: u64) {
+    if let Some(&(ticket, point)) = DETACHED_WINDOW.get() {
+        // Moving a GPUI window can synchronously send WM_MOVE to its owning thread.
+        let _ = std::thread::Builder::new()
+            .name("detached-tab-placement".into())
+            .spawn(move || {
+                place_detached_window(HWND(raw_hwnd as usize as *mut _), point);
+            });
+        write_receipt(&transfer_root(), ticket, true);
+    }
+}
+
+fn place_detached_window(hwnd: HWND, point: POINT) {
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let mut bounds = RECT::default();
+    // Win32 reports both the cursor and work area in screen coordinates.
+    unsafe {
+        if !GetMonitorInfoW(
+            MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        )
+        .as_bool()
+            || GetWindowRect(hwnd, &mut bounds).is_err()
+        {
+            return;
+        }
+        let area = monitor.rcWork;
+        let max_x = area.left.max(area.right - (bounds.right - bounds.left));
+        let max_y = area.top.max(area.bottom - (bounds.bottom - bounds.top));
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            (point.x - 80).clamp(area.left, max_x),
+            (point.y - 22).clamp(area.top, max_y),
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+        );
+    }
+}
+
+fn transfer_root() -> PathBuf {
+    env::var_os("LOCALAPPDATA")
+        .map_or_else(env::temp_dir, PathBuf::from)
+        .join("SuperExplorer")
+        .join("tab-transfers")
+}
+
+fn inbox_path(root: &Path, pid: u32, hwnd: HWND) -> PathBuf {
+    root.join(format!("{pid}-{:x}", hwnd.0 as usize))
+}
+
+fn launch_path(root: &Path, ticket: Uuid) -> PathBuf {
+    root.join("launch").join(format!("{ticket}.json"))
+}
+
+fn receipt_path(root: &Path, ticket: Uuid) -> PathBuf {
+    root.join("receipts").join(format!("{ticket}.ack"))
+}
+
+fn file_ticket(path: &Path) -> Option<Uuid> {
+    if path.extension()?.to_str()? != "json" {
+        return None;
+    }
+    Uuid::parse_str(path.file_stem()?.to_str()?).ok()
+}
+
+fn publish_to_inbox(inbox: &Path, ticket: Uuid, payload: &[u8]) -> io::Result<PathBuf> {
+    let request = inbox.join(format!("{ticket}.json"));
+    write_atomic(&request, payload)?;
+    Ok(request)
+}
+
+fn read_tab(path: &Path) -> io::Result<PersistedTab> {
+    read_payload(path)
+}
+
+fn read_payload<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+    let file = fs::File::open(path)?;
+    if file.metadata()?.len() > MAX_PAYLOAD {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    serde_json::from_reader(file.take(MAX_PAYLOAD)).map_err(io::Error::other)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension("tmp");
+    let result = fs::write(&temporary, bytes).and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+fn write_receipt(root: &Path, ticket: Uuid, accepted: bool) {
+    if let Err(error) = write_atomic(
+        &receipt_path(root, ticket),
+        if accepted { b"1" } else { b"0" },
+    ) {
+        tracing::warn!(%error, "could not confirm moved tab");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use explorer_model::{HistoryEntry, LocationDescriptor};
+
+    fn endpoint(root: &Path, name: &str) -> WindowTabTransfer {
+        WindowTabTransfer {
+            hwnd: HWND::default(),
+            root: root.to_owned(),
+            inbox: root.join(name),
+            pending: HashMap::new(),
+            next_poll: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn moved_tab_is_only_confirmed_by_an_explicit_receipt() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut source = endpoint(directory.path(), "source");
+        let mut destination = endpoint(directory.path(), "destination");
+        let tab = PersistedTab::from_runtime(&TabState::new(HistoryEntry::new(
+            LocationDescriptor::file_system(r"D:\fixture"),
+            "fixture",
+        )))
+        .unwrap();
+        let payload = serde_json::to_vec(&tab).unwrap();
+        let ticket = Uuid::new_v4();
+        let request = publish_to_inbox(&destination.inbox, ticket, &payload).unwrap();
+        source.pending.insert(
+            ticket,
+            PendingMove {
+                request,
+                deadline: Instant::now() + WAIT_FOR_RECEIPT,
+            },
+        );
+
+        assert!(source.drain().is_empty());
+        let events = destination.drain();
+        assert!(
+            matches!(&events[..], [TabTransferEvent::Incoming { ticket: received, tab: received_tab }]
+            if *received == ticket.as_u128() && **received_tab == tab)
+        );
+        destination.next_poll = Instant::now();
+        assert!(destination.drain().is_empty());
+        source.next_poll = Instant::now();
+        assert!(source.drain().is_empty());
+        destination.respond(ticket.as_u128(), true);
+        source.next_poll = Instant::now();
+        assert!(matches!(
+            &source.drain()[..],
+            [TabTransferEvent::Finished { accepted: true, .. }]
+        ));
+        assert!(!receipt_path(directory.path(), ticket).exists());
+
+        let unclaimed = Uuid::new_v4();
+        let request = publish_to_inbox(&destination.inbox, unclaimed, &payload).unwrap();
+        source.pending.insert(
+            unclaimed,
+            PendingMove {
+                request: request.clone(),
+                deadline: Instant::now(),
+            },
+        );
+        source.next_poll = Instant::now();
+        assert!(matches!(
+            &source.drain()[..],
+            [TabTransferEvent::Finished {
+                accepted: false,
+                ..
+            }]
+        ));
+        assert!(!request.exists());
+    }
+}
