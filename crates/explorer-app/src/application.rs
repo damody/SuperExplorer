@@ -4596,41 +4596,6 @@ impl ApplicationLifecycle {
                 &[("reason", "application executable location unavailable")],
             )?,
         }
-        let broker_warmup = broker
-            .as_ref()
-            .filter(|client| client.is_available())
-            .and_then(|client| {
-                let client = client.clone();
-                let diagnostics = diagnostics.clone();
-                std::thread::Builder::new()
-                    .name("extension-broker-warmup".to_owned())
-                    .spawn(move || {
-                        let verified_health = broker_ui_health(&client);
-                        let health = format!("{verified_health:?}");
-                        let snapshot = client.lifecycle_snapshot();
-                        let generation = snapshot.generation.to_string();
-                        let broker_pid = snapshot.broker_pid.unwrap_or_default().to_string();
-                        let _ = diagnostics.record_event(
-                            "extension_broker_warmup_finished",
-                            &[
-                                ("health", &health),
-                                ("generation", &generation),
-                                ("broker_pid", &broker_pid),
-                            ],
-                        );
-                        if verified_health == explorer_ui::state::BrokerUiHealth::Healthy {
-                            let _ = diagnostics.record_event(
-                                "extension_broker_ready",
-                                &[("generation", &generation), ("broker_pid", &broker_pid)],
-                            );
-                        }
-                    })
-                    .map_err(|error| {
-                        tracing::warn!(%error, "failed to start extension broker warmup");
-                        error
-                    })
-                    .ok()
-            });
         Ok(Self {
             resources: Arc::new(Mutex::new(ShutdownResources {
                 context_menu_broker: None,
@@ -4645,7 +4610,7 @@ impl ApplicationLifecycle {
                 extension_job_ui_inbox,
                 extension_job_ui_ingress,
                 safe_mode_incident_offers,
-                broker_warmup,
+                broker_warmup: None,
                 broker,
                 shell_sta: Some(shell_sta),
                 shutdown: false,
@@ -4737,10 +4702,17 @@ impl ApplicationLifecycle {
             broker_client,
             self.take_virtual_folder_runtime()?,
         ));
-        self.resources
-            .lock()
-            .map_err(|_| anyhow::anyhow!("application lifecycle mutex was poisoned"))?
-            .context_menu_broker = Some(brokered_service.context_menu_broker());
+        {
+            let context_menu_broker = brokered_service.context_menu_broker();
+            let mut resources = self
+                .resources
+                .lock()
+                .map_err(|_| anyhow::anyhow!("application lifecycle mutex was poisoned"))?;
+            // Verify the interactive lane already needed for the first right-click.
+            // The general lane stays dormant until the first request that needs it.
+            resources.broker_warmup = start_broker_warmup(&context_menu_broker, &diagnostics);
+            resources.context_menu_broker = Some(context_menu_broker);
+        }
         let shell_service: Arc<dyn explorer_model::ExplorerService> = brokered_service;
         let remote_runtime = crate::remote_service::configured_remote_runtime();
         let sftp_login_runtime = Arc::clone(&remote_runtime);
@@ -6567,6 +6539,42 @@ fn broker_ui_health(
             | explorer_extension_broker::BrokerClientError::Protocol,
         ) => explorer_ui::state::BrokerUiHealth::Crash,
     }
+}
+
+fn start_broker_warmup(
+    client: &explorer_extension_broker::BrokerClient,
+    diagnostics: &DiagnosticsSession,
+) -> Option<std::thread::JoinHandle<()>> {
+    if !client.is_available() {
+        return None;
+    }
+    let client = client.clone();
+    let diagnostics = diagnostics.clone();
+    std::thread::Builder::new()
+        .name("context-menu-broker-warmup".to_owned())
+        .spawn(move || {
+            let verified_health = broker_ui_health(&client);
+            let health = format!("{verified_health:?}");
+            let snapshot = client.lifecycle_snapshot();
+            let generation = snapshot.generation.to_string();
+            let broker_pid = snapshot.broker_pid.unwrap_or_default().to_string();
+            let _ = diagnostics.record_event(
+                "extension_broker_warmup_finished",
+                &[
+                    ("health", &health),
+                    ("generation", &generation),
+                    ("broker_pid", &broker_pid),
+                ],
+            );
+            if verified_health == explorer_ui::state::BrokerUiHealth::Healthy {
+                let _ = diagnostics.record_event(
+                    "extension_broker_ready",
+                    &[("generation", &generation), ("broker_pid", &broker_pid)],
+                );
+            }
+        })
+        .inspect_err(|error| tracing::warn!(%error, "failed to start extension broker warmup"))
+        .ok()
 }
 
 fn configured_broker_ui_health(
