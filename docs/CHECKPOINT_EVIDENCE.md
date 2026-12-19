@@ -1,5 +1,9 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 SuperDesktop 系統匣鍵盤操作
+
+- 在 Windows 執行 `taskbar_show_all_headful --mode populated --event-log <path>` 的隔離視窗。用滑鼠開啟含三個圖示的面板，Tab 後按 Enter、再 Tab 後按 Space 各觸發一次且各自指向正確圖示。Shift+Tab 後按 Shift+F10 只觸發第一個圖示的快顯功能表動作。Escape 關閉面板，從保留焦點的「顯示所有系統匣圖示」按 Enter 只重新開啟一次。事件紀錄位於 `SuperDesktop/target/tray-keyboard-d3e8a94ba06d4f99bff2d67cc8ca201c/events.txt`。
+
 ## 2026-12-19 SuperDesktop 工作列設定鍵盤操作
 
 - 在 Windows 執行隔離的 `taskbar_settings_headful --surface settings-keyboard`。驗證 Space 展開設定區段，Tab 後按 Enter 可切換搜尋圖示，方向鍵略過無法操作的小工具並切換開始選單分類，Tab 後按 Enter 只切換啟動器快捷鍵，Shift+Tab 可回到分類。Page Down 後捲軸由 0 移到約 67%，Escape 關閉測試視窗。測試設定只保留在測試程序內。
