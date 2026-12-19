@@ -312,7 +312,7 @@ impl PreviewContentController {
         if self.pending.is_none()
             || self
                 .workers
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                     (n < 2).then_some(n + 1)
                 })
                 .is_err()

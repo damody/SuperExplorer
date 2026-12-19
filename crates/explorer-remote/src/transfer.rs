@@ -163,7 +163,7 @@ struct StagingReservation(u64);
 impl StagingReservation {
     fn acquire(bytes: u64) -> Result<Self> {
         let result =
-            PROCESS_STAGING_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            PROCESS_STAGING_BYTES.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current
                     .checked_add(bytes)
                     .filter(|next| *next <= crate::provider::MAX_PROCESS_STAGING_BYTES)

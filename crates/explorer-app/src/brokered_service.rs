@@ -2114,7 +2114,7 @@ impl BrokeredExplorerService {
 
     fn try_reserve(&self) -> bool {
         self.in_flight
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current < self.maximum_in_flight).then_some(current.saturating_add(1))
             })
             .is_ok()

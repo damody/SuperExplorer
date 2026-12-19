@@ -138,7 +138,7 @@ pub(crate) fn start_close<P: RequiredTerminalPublisher>(
 
 fn acquire_worker() -> bool {
     ACTIVE_LOCK_WORKERS
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
             (active < MAXIMUM_LOCK_WORKERS).then_some(active + 1)
         })
         .is_ok()

@@ -109,7 +109,7 @@ impl TerminalLaneCounters {
     fn received(&self) {
         let _ = self
             .current_depth
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |depth| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |depth| {
                 depth.checked_sub(1)
             });
     }

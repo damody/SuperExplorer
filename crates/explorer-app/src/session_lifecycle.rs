@@ -513,7 +513,7 @@ mod tests {
             thread::sleep(self.delay);
             if self
                 .failures_remaining
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
                     value.checked_sub(1)
                 })
                 .is_ok()
@@ -550,7 +550,7 @@ mod tests {
         fn save(&self, bookmarks: &explorer_model::Bookmarks) -> Result<(), SessionStoreError> {
             if self
                 .failures_remaining
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
                     value.checked_sub(1)
                 })
                 .is_ok()
