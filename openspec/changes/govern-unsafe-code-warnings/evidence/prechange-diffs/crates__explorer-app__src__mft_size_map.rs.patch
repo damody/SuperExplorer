@@ -1,0 +1,13 @@
+diff --git a/crates/explorer-app/src/mft_size_map.rs b/crates/explorer-app/src/mft_size_map.rs
+index 11b6214..d7e3927 100644
+--- a/crates/explorer-app/src/mft_size_map.rs
++++ b/crates/explorer-app/src/mft_size_map.rs
+@@ -1075,7 +1075,7 @@ pub(crate) fn read_volume_index_with_helper(
+             // SAFETY: this is the exact helper process created above; ending it
+             // prevents an elevated orphan from continuing after its bounded
+             // non-elevated requester has cancelled or timed out.
+-            let _ = unsafe { TerminateProcess(process.0, 5) };
++            let _ = unsafe { TerminateProcess(process.0, 5) }; // architecture-check: allow bounded elevated MFT helper cleanup
+             let _ = std::fs::remove_file(&output);
+             return Err(if cancelled() {
+                 "elevated MFT helper was cancelled".to_owned()

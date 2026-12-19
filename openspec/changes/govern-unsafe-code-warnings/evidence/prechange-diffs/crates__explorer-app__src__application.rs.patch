@@ -1,0 +1,29 @@
+diff --git a/crates/explorer-app/src/application.rs b/crates/explorer-app/src/application.rs
+index fe98153..41a6b8c 100644
+--- a/crates/explorer-app/src/application.rs
++++ b/crates/explorer-app/src/application.rs
+@@ -5362,10 +5362,12 @@ impl ApplicationLifecycle {
+                 broker_client,
+                 self.take_virtual_folder_runtime()?,
+             ));
++        let remote_runtime = crate::remote_service::configured_remote_runtime();
++        let sftp_login_runtime = Arc::clone(&remote_runtime);
+         let shell_service: Arc<dyn explorer_model::ExplorerService> =
+             Arc::new(crate::remote_service::RemoteExplorerService::new(
+                 shell_service,
+-                crate::remote_service::configured_remote_providers(),
++                Arc::clone(&remote_runtime.providers),
+             ));
+         let shutdown_resources = Arc::clone(&self.resources);
+         let safe_mode_offers = self.safe_mode_ui_offers()?;
+@@ -5559,6 +5561,10 @@ impl ApplicationLifecycle {
+                     let controller = Rc::clone(&folder_options_controller_for_window);
+                     let observer_diagnostics = folder_options_diagnostics.clone();
+                     root.update(cx, |root, _| {
++                        let runtime = Arc::clone(&sftp_login_runtime);
++                        root.attach_sftp_address_login_observer(Arc::new(move |input| {
++                            runtime.login_address(input)
++                        }));
+                         root.attach_folder_options_window_observer(Rc::new(move |create, snapshot, cx| {
+                             let existing = controller.borrow().window;
+                             if let Some(existing) = existing {
