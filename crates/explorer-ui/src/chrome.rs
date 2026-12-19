@@ -19740,7 +19740,16 @@ impl RenderOnce for WindowChrome {
                         || point.y < px(0.0)
                         || point.y >= chrome_height + px(12.0);
                     if outside_chrome && cx.has_active_drag() {
-                        callback(&ExplorerAction::FinishTabWindowDrag, window, cx);
+                        // Retain the release point from the input event in physical client pixels.
+                        let scale = window.scale_factor();
+                        callback(
+                            &ExplorerAction::FinishTabWindowDrag {
+                                client_x: (f32::from(point.x) * scale).round() as i32,
+                                client_y: (f32::from(point.y) * scale).round() as i32,
+                            },
+                            window,
+                            cx,
+                        );
                     }
                 })
             })

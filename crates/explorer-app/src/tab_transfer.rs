@@ -22,9 +22,12 @@ use uuid::Uuid;
 use windows::{
     Win32::{
         Foundation::{HANDLE, HWND, POINT, RECT},
-        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
+        Graphics::Gdi::{
+            ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+            MonitorFromPoint,
+        },
         UI::WindowsAndMessaging::{
-            AllowSetForegroundWindow, GA_ROOT, GetAncestor, GetCursorPos, GetPropW, GetWindowRect,
+            AllowSetForegroundWindow, GA_ROOT, GetAncestor, GetPropW, GetWindowRect,
             GetWindowThreadProcessId, RemovePropW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
             SetForegroundWindow, SetPropW, SetWindowPos, WindowFromPoint,
         },
@@ -104,9 +107,11 @@ impl WindowTabTransfer {
         })
     }
 
-    fn drop_window() -> Option<(HWND, POINT)> {
-        let mut point = POINT::default();
-        unsafe { GetCursorPos(&mut point) }.ok()?;
+    fn drop_window(&self, (x, y): (i32, i32)) -> Option<(HWND, POINT)> {
+        let mut point = POINT { x, y };
+        if !unsafe { ClientToScreen(self.hwnd, &mut point) }.as_bool() {
+            return None;
+        }
         let window = unsafe { WindowFromPoint(point) };
         Some((unsafe { GetAncestor(window, GA_ROOT) }, point))
     }
@@ -156,8 +161,8 @@ impl WindowTabTransfer {
 }
 
 impl TabTransferPort for WindowTabTransfer {
-    fn send(&mut self, tab: &PersistedTab) -> Option<u128> {
-        let (target, point) = Self::drop_window()?;
+    fn send(&mut self, tab: &PersistedTab, client_point: (i32, i32)) -> Option<u128> {
+        let (target, point) = self.drop_window(client_point)?;
         let ticket = Uuid::new_v4();
         let detach =
             target == self.hwnd || unsafe { GetPropW(target, WINDOW_PROPERTY) }.is_invalid();
@@ -451,6 +456,10 @@ mod tests {
         let mut source = source_window.register(directory.path());
         let mut destination = destination_window.register(directory.path());
         let mut control = control_window.register(directory.path());
+        let mut origin = POINT::default();
+        assert!(unsafe { ClientToScreen(source_window.0, &mut origin) }.as_bool());
+        let (_, point) = source.drop_window((-60, 140)).unwrap();
+        assert_eq!((point.x, point.y), (origin.x - 60, origin.y + 140));
         let tab = PersistedTab::from_runtime(&TabState::new(HistoryEntry::new(
             LocationDescriptor::file_system(r"D:\fixture"),
             "fixture",

@@ -19,7 +19,8 @@ pub enum TabTransferEvent {
 }
 
 pub trait TabTransferPort {
-    fn send(&mut self, tab: &PersistedTab) -> Option<u128>;
+    /// The release point is in the source window's physical client pixels.
+    fn send(&mut self, tab: &PersistedTab, client_point: (i32, i32)) -> Option<u128>;
     fn drain(&mut self) -> Vec<TabTransferEvent>;
     fn respond(&mut self, ticket: u128, accepted: bool);
 }
@@ -59,7 +60,12 @@ impl ExplorerRoot {
             .is_some()
     }
 
-    pub(crate) fn finish_window_tab_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn finish_window_tab_drag(
+        &mut self,
+        client_point: (i32, i32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(transfer) = &mut self.tab_transfer else {
             return;
         };
@@ -84,7 +90,7 @@ impl ExplorerRoot {
         let Some(transfer) = &mut self.tab_transfer else {
             return;
         };
-        if let Some(ticket) = transfer.port.send(&tab) {
+        if let Some(ticket) = transfer.port.send(&tab, client_point) {
             transfer.outgoing.insert(ticket, tab);
             cx.stop_active_drag(window);
             cx.notify();
@@ -207,15 +213,15 @@ mod tests {
 
     #[derive(Default)]
     struct TransferProbe {
-        sent: Vec<PersistedTab>,
+        sent: Vec<(PersistedTab, (i32, i32))>,
         incoming: Vec<TabTransferEvent>,
     }
 
     struct ProbePort(Rc<RefCell<TransferProbe>>);
 
     impl TabTransferPort for ProbePort {
-        fn send(&mut self, tab: &PersistedTab) -> Option<u128> {
-            self.0.borrow_mut().sent.push(tab.clone());
+        fn send(&mut self, tab: &PersistedTab, client_point: (i32, i32)) -> Option<u128> {
+            self.0.borrow_mut().sent.push((tab.clone(), client_point));
             Some(1)
         }
 
@@ -245,6 +251,7 @@ mod tests {
             root
         });
         let mut visual = VisualTestContext::from_window(window.into(), cx);
+        let scale = visual.update(|window, _| window.scale_factor());
         let drag_tab_out = |visual: &mut VisualTestContext| {
             visual.update(|window, cx| window.draw(cx).clear(cx));
             let bounds = visual
@@ -260,7 +267,11 @@ mod tests {
                 mods,
             );
             visual.update(|window, cx| window.draw(cx).clear(cx));
-            visual.simulate_mouse_move(outside, Some(MouseButton::Left), mods);
+            visual.simulate_mouse_move(
+                outside - point(px(22.0), px(17.0)),
+                Some(MouseButton::Left),
+                mods,
+            );
             visual.simulate_mouse_up(outside, MouseButton::Left, mods);
         };
         let accept = |visual: &mut VisualTestContext| {
@@ -280,6 +291,13 @@ mod tests {
 
         drag_tab_out(&mut visual);
         assert_eq!(probe.borrow().sent.len(), 1);
+        assert_eq!(
+            probe.borrow().sent[0].1,
+            (
+                (-60.0 * scale).round() as i32,
+                (140.0 * scale).round() as i32
+            ),
+        );
         let tab_count = |visual: &VisualTestContext| {
             window
                 .read_with(visual, |root, _| root.state.tabs().tabs().len())
