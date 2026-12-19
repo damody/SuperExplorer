@@ -9569,11 +9569,7 @@ pub(crate) fn transfer_center_panel(
     let rows = records.into_iter().map(|record| {
         let cancelling = cancelling_ids.contains(&record.id);
         let message = operation_display_message(&record, cancelling, catalog);
-        let ratio = record
-            .progress
-            .total_bytes
-            .filter(|total| *total > 0)
-            .map(|total| (record.progress.completed_bytes as f32 / total as f32).clamp(0.0, 1.0));
+        let ratio = record.progress.transfer_fraction();
         let cancel = (!record.phase.is_terminal()).then_some(semantic_button(
             "transfer-row-cancel",
             catalog.t("transfer-cancel-operation"),
@@ -18108,8 +18104,26 @@ fn operation_message(record: &explorer_model::OperationRecord, catalog: Catalog)
             let phase = match record.progress.phase {
                 explorer_model::TransferProgressPhase::Preparing => lifecycle.0,
                 explorer_model::TransferProgressPhase::Transferring => lifecycle.1,
+                explorer_model::TransferProgressPhase::TransferringEstimated { percent } => {
+                    if let Some(value) = percent {
+                        format!("{} {}%", lifecycle.1, value.min(99))
+                    } else {
+                        lifecycle.1
+                    }
+                }
                 explorer_model::TransferProgressPhase::Finalizing => catalog.t("op-finalizing"),
             };
+            let mut args = FluentArgs::new();
+            args.set("summary", summary);
+            args.set("phase", phase);
+            args.set("completed", record.progress.completed_items as i64);
+            args.set("total", record.progress.total_items as i64);
+            if matches!(
+                record.progress.phase,
+                explorer_model::TransferProgressPhase::TransferringEstimated { .. }
+            ) {
+                return catalog.t_args("op-progress-items", &args);
+            }
             let bytes = crate::formatting::format_transfer_bytes(
                 record.progress.completed_bytes,
                 catalog.locale(),
@@ -18122,11 +18136,6 @@ fn operation_message(record: &explorer_model::OperationRecord, catalog: Catalog)
                     crate::formatting::format_transfer_speed(value, catalog.locale()),
                 )
             });
-            let mut args = FluentArgs::new();
-            args.set("summary", summary);
-            args.set("phase", phase);
-            args.set("completed", record.progress.completed_items as i64);
-            args.set("total", record.progress.total_items as i64);
             match record.progress.total_bytes {
                 Some(0) => catalog.t_args("op-progress-items", &args),
                 Some(total) => {
@@ -18508,8 +18517,8 @@ impl RenderOnce for OperationCenter {
                     Some(explorer_model::OperationTerminal::Finished)
                 ) {
                     Some(1.0)
-                } else if let Some(total) = record.progress.total_bytes.filter(|total| *total > 0) {
-                    Some((record.progress.completed_bytes as f32 / total as f32).clamp(0.0, 0.99))
+                } else if let Some(fraction) = record.progress.transfer_fraction() {
+                    Some(fraction.min(0.99))
                 } else if record.progress.total_bytes == Some(0) && record.progress.total_items > 0
                 {
                     Some(
@@ -18520,8 +18529,9 @@ impl RenderOnce for OperationCenter {
                 } else {
                     None
                 };
-                let indeterminate =
-                    !record.phase.is_terminal() && record.progress.total_bytes.is_none();
+                let indeterminate = !record.phase.is_terminal()
+                    && record.progress.total_bytes.is_none()
+                    && progress_ratio.is_none();
                 let append_item_name = matches!(
                     record.request.kind,
                     explorer_model::FileOperationKind::Copy { .. }
@@ -20585,6 +20595,22 @@ mod tests {
             strip_isolates(&operation_display_message(&record, true, catalog))
                 .ends_with("｜正在取消")
         );
+        record
+            .update_progress(explorer_model::OperationProgress {
+                completed_items: 0,
+                total_items: 2,
+                completed_bytes: 0,
+                total_bytes: None,
+                current_item: None,
+                phase: explorer_model::TransferProgressPhase::TransferringEstimated {
+                    percent: Some(43),
+                },
+            })
+            .expect("Shell estimated progress advances");
+        let estimated = strip_isolates(&operation_message(&record, catalog));
+        assert!(estimated.contains("正在複製 43%"), "{estimated}");
+        assert!(estimated.contains("進度 0/2 項目"), "{estimated}");
+        assert!(!estimated.contains("0 B"), "{estimated}");
         record
             .update_progress(explorer_model::OperationProgress {
                 completed_items: 0,

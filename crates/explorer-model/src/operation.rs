@@ -260,7 +260,8 @@ impl OperationRecord {
             || matches!(
                 (self.progress.phase, progress.phase),
                 (
-                    crate::TransferProgressPhase::Transferring,
+                    crate::TransferProgressPhase::Transferring
+                        | crate::TransferProgressPhase::TransferringEstimated { .. },
                     crate::TransferProgressPhase::Preparing
                 ) | (
                     crate::TransferProgressPhase::Finalizing,
@@ -268,6 +269,7 @@ impl OperationRecord {
                 ) | (
                     crate::TransferProgressPhase::Finalizing,
                     crate::TransferProgressPhase::Transferring
+                        | crate::TransferProgressPhase::TransferringEstimated { .. }
                 )
             )
         {
@@ -773,6 +775,43 @@ mod tests {
             Err(OperationStateError::LateProgress)
         );
         assert_eq!(record.bytes_per_second(), Some(1_000.0));
+    }
+
+    #[test]
+    fn estimated_progress_has_a_fraction_without_a_byte_rate() {
+        use crate::TransferProgressPhase::{Finalizing, Preparing, TransferringEstimated};
+
+        let mut record = OperationRecord::queued(
+            explorer_common::RequestId::new(),
+            copy_request("estimated.bin"),
+            1,
+        );
+        record.start().unwrap();
+        let progress = |phase| OperationProgress {
+            completed_items: 0,
+            total_items: 1,
+            completed_bytes: 0,
+            total_bytes: None,
+            phase,
+            current_item: None,
+        };
+        assert_eq!(
+            progress(TransferringEstimated { percent: None }).transfer_fraction(),
+            None
+        );
+        let estimated = progress(TransferringEstimated { percent: Some(50) });
+        assert_eq!(estimated.transfer_fraction(), Some(0.5));
+        record.update_progress(estimated.clone()).unwrap();
+        assert_eq!(record.bytes_per_second(), None);
+        assert_eq!(
+            record.update_progress(progress(Preparing)),
+            Err(OperationStateError::RegressingProgress)
+        );
+        record.update_progress(progress(Finalizing)).unwrap();
+        assert_eq!(
+            record.update_progress(estimated),
+            Err(OperationStateError::RegressingProgress)
+        );
     }
 
     #[test]

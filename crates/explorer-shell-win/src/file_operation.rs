@@ -642,8 +642,7 @@ struct ProgressSinkState {
     transfer_destination: Option<String>,
     outcomes: Vec<OperationItemOutcome>,
     completed_roots: usize,
-    last_progress: Option<(u32, u32)>,
-    last_emitted_percent: Option<u32>,
+    last_emitted_progress: Option<(Option<u8>, usize)>,
     last_progress_emit: std::time::Instant,
     skipped_items: usize,
     total_items: usize,
@@ -671,8 +670,7 @@ impl ProgressSinkState {
             },
             outcomes: Vec::new(),
             completed_roots: 0,
-            last_progress: None,
-            last_emitted_percent: None,
+            last_emitted_progress: None,
             last_progress_emit: std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(1))
                 .unwrap_or_else(std::time::Instant::now),
@@ -863,22 +861,16 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn UpdateProgress(&self, total: u32, completed: u32) -> windows::core::Result<()> {
         self.checkpoint()?;
         let mut state = lock_progress_state(&self.state);
-        if state.last_progress == Some((total, completed)) {
-            return Ok(());
-        }
-        state.last_progress = Some((total, completed));
-        let percent = completed
-            .saturating_mul(100)
-            .checked_div(total)
-            .unwrap_or(100);
-        if state.last_emitted_percent == Some(percent)
+        let percent = estimated_work_percent(total, completed);
+        let completed_items = state.skipped_items + state.completed_roots;
+        let sample = (percent, completed_items);
+        if state.last_emitted_progress == Some(sample)
             || state.last_progress_emit.elapsed() < std::time::Duration::from_millis(200)
         {
             return Ok(());
         }
-        state.last_emitted_percent = Some(percent);
+        state.last_emitted_progress = Some(sample);
         state.last_progress_emit = std::time::Instant::now();
-        let completed_items = state.skipped_items + state.completed_roots;
         let total_items = state.total_items;
         drop(state);
         let _ = self.events.try_send(ExplorerEvent::OperationProgress {
@@ -886,9 +878,9 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
             progress: OperationProgress {
                 completed_items,
                 total_items,
-                completed_bytes: u64::from(completed),
-                total_bytes: Some(u64::from(total)),
-                phase: explorer_model::TransferProgressPhase::Transferring,
+                completed_bytes: 0,
+                total_bytes: None,
+                phase: explorer_model::TransferProgressPhase::TransferringEstimated { percent },
                 current_item: None,
             },
         });
@@ -904,6 +896,13 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn ResumeTimer(&self) -> windows::core::Result<()> {
         Ok(())
     }
+}
+
+fn estimated_work_percent(total: u32, completed: u32) -> Option<u8> {
+    // Shell weights work using unitless points. Widen the arithmetic before multiplying.
+    (u64::from(completed) * 100)
+        .checked_div(u64::from(total))
+        .map(|percent| percent.min(99) as u8)
 }
 
 impl ProgressSink_Impl {
@@ -1584,6 +1583,17 @@ mod tests {
             "Folder.name_4",
             "directory dots are part of the directory name, not an extension"
         );
+    }
+
+    #[test]
+    fn shell_work_estimate_handles_large_points_without_reporting_completion() {
+        assert_eq!(super::estimated_work_percent(0, 3), None);
+        assert_eq!(super::estimated_work_percent(20, 8), Some(40));
+        assert_eq!(
+            super::estimated_work_percent(4_000_000_000, 2_000_000_000),
+            Some(50)
+        );
+        assert_eq!(super::estimated_work_percent(u32::MAX, u32::MAX), Some(99));
     }
 
     #[test]

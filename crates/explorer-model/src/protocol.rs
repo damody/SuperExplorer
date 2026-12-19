@@ -797,12 +797,31 @@ pub struct OperationProgress {
     pub current_item: Option<String>,
 }
 
+impl OperationProgress {
+    /// Fraction for work with a byte count or a provider's unitless estimate.
+    pub fn transfer_fraction(&self) -> Option<f32> {
+        match self.phase {
+            TransferProgressPhase::TransferringEstimated { percent } => {
+                percent.map(|value| f32::from(value.min(99)) / 100.0)
+            }
+            _ => self
+                .total_bytes
+                .filter(|&total| total > 0)
+                .map(|total| (self.completed_bytes as f32 / total as f32).clamp(0.0, 1.0)),
+        }
+    }
+}
+
 /// User-visible phase of a file transfer. Terminal completion remains represented by
 /// `OperationTerminal`, so an in-flight progress event never implies success.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransferProgressPhase {
     Preparing,
     Transferring,
+    /// Some providers report a work estimate without a byte count.
+    TransferringEstimated {
+        percent: Option<u8>,
+    },
     Finalizing,
 }
 
