@@ -2544,6 +2544,7 @@ pub fn prewarm_context_menu_handlers(
     let Some(folder) = sample_file.parent() else {
         return started.elapsed();
     };
+    crate::context_menu_cache::prewarm_preview_index(keep_going);
     let item = |path: &Path| {
         explorer_model::ShellItemId::from_provider_bytes(b"prewarm".to_vec()).map(|id| {
             explorer_model::ItemDescriptor {

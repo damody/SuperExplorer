@@ -16,7 +16,10 @@
 
 use std::{
     fmt::Write as _,
+    io::Read as _,
     path::{Path, PathBuf},
+    sync::OnceLock,
+    time::SystemTime,
 };
 
 use explorer_model::{
@@ -210,7 +213,7 @@ fn fallback_rank(wanted: KeyParts<'_>, candidate: KeyParts<'_>) -> Option<u32> {
 /// Ties go to the most recently written menu.
 pub(crate) fn choose_fallback<'a>(
     wanted: &str,
-    candidates: &'a [(String, std::time::SystemTime)],
+    candidates: &'a [CacheCandidate],
 ) -> Option<(&'a str, u32)> {
     let wanted = parse_key(wanted)?;
     candidates
@@ -244,24 +247,78 @@ fn sibling_keys(wanted: KeyParts<'_>) -> Vec<String> {
 /// Upper bound on cache files read while looking for another extension's menu.
 const MAXIMUM_SCANNED_FILES: usize = 256;
 
+type CacheCandidate = (String, SystemTime);
+
+struct PreviewIndex {
+    directory: PathBuf,
+    modified: SystemTime,
+    candidates: Vec<CacheCandidate>,
+}
+
+static PREVIEW_INDEX: OnceLock<PreviewIndex> = OnceLock::new();
+
+/// Builds the fallback index while the spare worker is idle. A click can use it only once
+/// it is fully published, and uses the regular lookup if another worker changed the directory.
+pub(crate) fn prewarm_preview_index(keep_going: &dyn Fn() -> bool) {
+    if keep_going()
+        && cache_enabled()
+        && let Some(directory) = cache_directory()
+        && let Some(index) = build_preview_index(directory, keep_going)
+    {
+        let _ = PREVIEW_INDEX.set(index);
+    }
+}
+
+fn build_preview_index(directory: PathBuf, keep_going: &dyn Fn() -> bool) -> Option<PreviewIndex> {
+    let modified = directory_modified(&directory)?;
+    let mut candidates = Vec::new();
+    for (index, entry) in std::fs::read_dir(&directory).ok()?.enumerate() {
+        if index == MAXIMUM_SCANNED_FILES || !keep_going() {
+            return None;
+        }
+        if let Some(candidate) = read_candidate(&entry.ok()?.path()) {
+            candidates.push(candidate);
+        }
+    }
+    (directory_modified(&directory)? == modified).then_some(PreviewIndex {
+        directory,
+        modified,
+        candidates,
+    })
+}
+
+fn directory_modified(directory: &Path) -> Option<SystemTime> {
+    std::fs::metadata(directory).ok()?.modified().ok()
+}
+
+fn cache_file_modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path)
+        .ok()
+        .filter(|metadata| metadata.len() <= MAXIMUM_FILE_BYTES)?
+        .modified()
+        .ok()
+}
+
+fn read_candidate(path: &Path) -> Option<CacheCandidate> {
+    if path.extension().is_none_or(|extension| extension != "menu") {
+        return None;
+    }
+    let modified = cache_file_modified(path)?;
+    Some((read_header(path)?, modified))
+}
+
 /// Keys and write times of remembered menus that could stand in for `key`. Same-target
 /// siblings are found by name (at most 16 metadata reads); the directory is scanned for other
 /// extensions only for a file target that has no sibling.
-fn fallback_candidates(directory: &Path, key: &str) -> Vec<(String, std::time::SystemTime)> {
+fn fallback_candidates(directory: &Path, key: &str) -> Vec<CacheCandidate> {
     let Some(wanted) = parse_key(key) else {
         return Vec::new();
-    };
-    let written = |path: &Path| {
-        std::fs::metadata(path)
-            .ok()
-            .filter(|metadata| metadata.len() <= MAXIMUM_FILE_BYTES)
-            .and_then(|metadata| metadata.modified().ok())
     };
     let mut candidates = sibling_keys(wanted)
         .into_iter()
         .filter(|candidate| candidate != key)
         .filter_map(|candidate| {
-            let time = written(&cache_file(directory, &candidate))?;
+            let time = cache_file_modified(&cache_file(directory, &candidate))?;
             Some((candidate, time))
         })
         .collect::<Vec<_>>();
@@ -272,18 +329,10 @@ fn fallback_candidates(directory: &Path, key: &str) -> Vec<(String, std::time::S
         return candidates;
     };
     for entry in entries.flatten().take(MAXIMUM_SCANNED_FILES) {
-        let path = entry.path();
-        if path.extension().is_none_or(|extension| extension != "menu") {
-            continue;
-        }
-        let Some(time) = written(&path) else {
-            continue;
-        };
-        let Some(header) = read_header(&path) else {
-            continue;
-        };
-        if header != key {
-            candidates.push((header, time));
+        if let Some(candidate) = read_candidate(&entry.path())
+            && candidate.0 != key
+        {
+            candidates.push(candidate);
         }
     }
     candidates
@@ -291,7 +340,7 @@ fn fallback_candidates(directory: &Path, key: &str) -> Vec<(String, std::time::S
 
 /// The key a cache file was written for (its first line).
 fn read_header(path: &Path) -> Option<String> {
-    use std::io::{BufRead as _, Read as _};
+    use std::io::BufRead as _;
     let file = std::fs::File::open(path).ok()?;
     let mut line = String::new();
     std::io::BufReader::new(file)
@@ -318,13 +367,28 @@ pub(crate) enum PreviewSource {
 pub(crate) fn load_preview(
     context: &MenuCacheContext,
 ) -> Option<(Vec<CachedEntry>, PreviewSource)> {
-    if let Some(entries) = load(&context.key) {
+    load_preview_at(context, &cache_directory()?, PREVIEW_INDEX.get())
+}
+
+fn load_preview_at(
+    context: &MenuCacheContext,
+    directory: &Path,
+    index: Option<&PreviewIndex>,
+) -> Option<(Vec<CachedEntry>, PreviewSource)> {
+    if let Some(entries) = load(directory, &context.key) {
         return Some((entries, PreviewSource::Exact));
     }
-    let directory = cache_directory()?;
-    let candidates = fallback_candidates(&directory, &context.key);
-    let (key, rank) = choose_fallback(&context.key, &candidates)?;
-    let entries = load(key)?;
+    let scanned;
+    let candidates = if let Some(index) = index.filter(|index| {
+        index.directory == directory && directory_modified(directory) == Some(index.modified)
+    }) {
+        &index.candidates
+    } else {
+        scanned = fallback_candidates(directory, &context.key);
+        &scanned
+    };
+    let (key, rank) = choose_fallback(&context.key, candidates)?;
+    let entries = load(directory, key)?;
     Some((
         adjust_app_rows(entries, context.app_rows),
         PreviewSource::Nearest(rank),
@@ -484,12 +548,14 @@ fn item_kind(path: &Path) -> String {
     )
 }
 
+fn cache_enabled() -> bool {
+    std::env::var_os(CACHE_ENABLED_ENV).is_none_or(|value| value != "0")
+}
+
 /// Everything that changes which rows the menu has: target kind, extension, extended verbs, and
 /// the application rows that depend on request state.
 pub(crate) fn cache_context(request: &ContextMenuRequest) -> Option<MenuCacheContext> {
-    if std::env::var_os(CACHE_ENABLED_ENV).is_some_and(|value| value == "0")
-        || request.requested_verb.is_some()
-    {
+    if !cache_enabled() || request.requested_verb.is_some() {
         return None;
     }
     let target = match &request.target {
@@ -656,13 +722,17 @@ pub(crate) fn decode(key: &str, text: &str) -> Option<Vec<CachedEntry>> {
 }
 
 /// Loads the remembered rows for `key`, if any.
-pub(crate) fn load(key: &str) -> Option<Vec<CachedEntry>> {
-    let path = cache_file(&cache_directory()?, key);
-    let metadata = std::fs::metadata(&path).ok()?;
-    if metadata.len() > MAXIMUM_FILE_BYTES {
+fn load(directory: &Path, key: &str) -> Option<Vec<CachedEntry>> {
+    let file = std::fs::File::open(cache_file(directory, key)).ok()?;
+    let mut text = String::new();
+    let bytes = file
+        .take(MAXIMUM_FILE_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if u64::try_from(bytes).ok()? > MAXIMUM_FILE_BYTES {
         return None;
     }
-    decode(key, &std::fs::read_to_string(path).ok()?)
+    decode(key, &text)
 }
 
 /// Remembers rows for `key`. Written to a temporary file and renamed, because the worker
@@ -1060,8 +1130,8 @@ mod tests {
         assert_ne!(cache_file(directory, "k"), cache_file(directory, "k2"));
     }
 
-    fn at(seconds: u64) -> std::time::SystemTime {
-        std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)
+    fn at(seconds: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds)
     }
 
     #[test]
@@ -1187,6 +1257,42 @@ mod tests {
         assert_eq!(
             read_header(&cache_file(directory, "np--:1:.zip")).as_deref(),
             Some("np--:1:.zip")
+        );
+    }
+
+    #[test]
+    fn prewarmed_index_prefers_the_matching_target_and_falls_back_after_a_write() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let directory = fixture.path();
+        let write = |key: &str, label: &str| {
+            std::fs::write(cache_file(directory, key), encode(key, &[leaf(label)])).expect("write");
+        };
+        write("n---:1:.txt", "Text");
+        write("x---:1:.zip", "Zip");
+        let mut index = build_preview_index(directory.to_path_buf(), &|| true).expect("index");
+        let mut context = MenuCacheContext {
+            key: "n---:1:.zip".to_owned(),
+            names: MenuNames::default(),
+            app_rows: AppRows::default(),
+        };
+        assert_eq!(
+            load_preview_at(&context, directory, Some(&index)),
+            Some((vec![leaf("Zip")], PreviewSource::Nearest(10)))
+        );
+        assert!(build_preview_index(directory.to_path_buf(), &|| false).is_none());
+
+        write("n---:1:.zip", "Exact");
+        assert_eq!(
+            load_preview_at(&context, directory, Some(&index)),
+            Some((vec![leaf("Exact")], PreviewSource::Exact))
+        );
+
+        // Make the index stale even on filesystems with coarse timestamp resolution.
+        index.modified = SystemTime::UNIX_EPOCH;
+        context.key = "np--:1:.zip".to_owned();
+        assert_eq!(
+            load_preview_at(&context, directory, Some(&index)),
+            Some((vec![leaf("Exact")], PreviewSource::Nearest(1)))
         );
     }
 

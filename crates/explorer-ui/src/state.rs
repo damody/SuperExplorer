@@ -9000,6 +9000,18 @@ impl AppViewState {
         let Some(snapshot) = tab.visible_snapshot() else {
             return Vec::new();
         };
+        if tab.selection.len() <= 1 {
+            // Opening a menu for one item is common, even in a very large directory.
+            return tab
+                .selection
+                .iter()
+                .filter_map(|id| snapshot.get(id))
+                .map(|entry| ItemDescriptor {
+                    id: entry.id.clone(),
+                    location: entry.location.clone(),
+                })
+                .collect();
+        }
         snapshot
             .entries()
             .iter()
