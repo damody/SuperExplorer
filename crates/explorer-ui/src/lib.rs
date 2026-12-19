@@ -670,8 +670,6 @@ struct VisibleItemIconCache {
     thumbnail_capacity: usize,
     access_order: HashMap<explorer_model::ShellIconKey, u64>,
     next_access_tick: u64,
-    latest_association: HashMap<explorer_model::LocationDescriptor, u64>,
-    latest_overlay: HashMap<explorer_model::LocationDescriptor, u64>,
     capacity: usize,
     byte_budget: usize,
     current_bytes: usize,
@@ -711,8 +709,6 @@ impl Default for VisibleItemIconCache {
             thumbnail_capacity: THUMBNAIL_SCHEDULER_QUEUE_CAPACITY,
             access_order: HashMap::new(),
             next_access_tick: 0,
-            latest_association: HashMap::new(),
-            latest_overlay: HashMap::new(),
             capacity: SHELL_TEXTURE_CACHE_CAPACITY,
             byte_budget: SHELL_TEXTURE_CACHE_BYTE_BUDGET,
             current_bytes: 0,
@@ -808,8 +804,6 @@ impl VisibleItemIconCache {
         self.costs.clear();
         self.thumbnail_entries.clear();
         self.access_order.clear();
-        self.latest_association.clear();
-        self.latest_overlay.clear();
         self.current_bytes = 0;
     }
 
@@ -864,15 +858,20 @@ impl VisibleItemIconCache {
                 })
                 .cloned();
             let Some(victim) = victim else { break };
-            self.unindex_key(&victim);
-            self.entries.remove(&victim);
-            let cost = self.costs.remove(&victim).unwrap_or_default();
-            if self.thumbnail_entries.remove(&victim) {
+            let (cost, thumbnail) = self.remove_entry(&victim);
+            if thumbnail {
                 thumbnail_bytes = thumbnail_bytes.saturating_sub(cost);
             }
-            self.current_bytes = self.current_bytes.saturating_sub(cost);
             self.evictions = self.evictions.saturating_add(1);
         }
+    }
+
+    fn remove_entry(&mut self, key: &explorer_model::ShellIconKey) -> (usize, bool) {
+        self.unindex_key(key);
+        self.entries.remove(key);
+        let cost = self.costs.remove(key).unwrap_or_default();
+        self.current_bytes = self.current_bytes.saturating_sub(cost);
+        (cost, self.thumbnail_entries.remove(key))
     }
 
     fn insert(&mut self, key: &explorer_model::ShellIconKey, texture: Arc<RenderImage>) -> bool {
@@ -893,36 +892,27 @@ impl VisibleItemIconCache {
         texture: Arc<RenderImage>,
         provenance: FileVisualProvenance,
     ) -> bool {
-        let latest = self
-            .latest_association
-            .entry(key.location.clone())
-            .or_default();
-        let latest_overlay = self.latest_overlay.entry(key.location.clone()).or_default();
-        let navigation_key =
-            key.item_id.is_none() && key.association_generation == 0 && key.overlay_generation == 0;
-        if !navigation_key
-            && (key.association_generation < *latest || key.overlay_generation < *latest_overlay)
-        {
-            self.stale_rejections = self.stale_rejections.saturating_add(1);
-            return false;
-        }
-        if !navigation_key
-            && (key.association_generation > *latest || key.overlay_generation > *latest_overlay)
-        {
-            *latest = key.association_generation;
-            *latest_overlay = key.overlay_generation;
-            self.entries.retain(|candidate, _| {
-                (candidate.item_id.is_none()
-                    && candidate.association_generation == 0
-                    && candidate.overlay_generation == 0)
-                    || candidate.location != key.location
-                    || candidate.association_generation >= key.association_generation
-                        && candidate.overlay_generation >= key.overlay_generation
-            });
-            self.thumbnail_entries
-                .retain(|candidate| self.entries.contains_key(candidate));
-            self.prune_indices();
-            self.recalculate_bytes();
+        if !unversioned_navigation_icon(key) {
+            let mut outdated = Vec::new();
+            for cached in self.by_location.get(&key.location).into_iter().flatten() {
+                if unversioned_navigation_icon(cached) {
+                    continue;
+                }
+                if key.association_generation < cached.association_generation
+                    || key.overlay_generation < cached.overlay_generation
+                {
+                    self.stale_rejections = self.stale_rejections.saturating_add(1);
+                    return false;
+                }
+                if key.association_generation > cached.association_generation
+                    || key.overlay_generation > cached.overlay_generation
+                {
+                    outdated.push(cached.clone());
+                }
+            }
+            for cached in outdated {
+                self.remove_entry(&cached);
+            }
         }
         let cost = render_image_bytes(&texture);
         self.track_atlas_image(&texture);
@@ -1102,16 +1092,9 @@ impl VisibleItemIconCache {
             .filter(|key| self.thumbnail_entries.contains(*key))
             .cloned()
             .collect::<Vec<_>>();
-        if remove.is_empty() {
-            return;
-        }
         for key in remove {
-            self.unindex_key(&key);
-            self.entries.remove(&key);
-            self.costs.remove(&key);
-            self.thumbnail_entries.remove(&key);
+            self.remove_entry(&key);
         }
-        self.recalculate_bytes();
     }
 
     fn gallery_textures(&self) -> Vec<(explorer_model::ShellIconKey, Arc<RenderImage>)> {
@@ -1181,6 +1164,10 @@ impl VisibleItemIconCache {
             stale_rejections: self.stale_rejections,
         }
     }
+}
+
+fn unversioned_navigation_icon(key: &explorer_model::ShellIconKey) -> bool {
+    key.item_id.is_none() && key.association_generation == 0 && key.overlay_generation == 0
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -6552,7 +6539,26 @@ impl ExplorerRoot {
         payload: &explorer_model::ShellIconPayload,
         texture: Arc<RenderImage>,
     ) {
-        self.icon_retries.remove(&payload.key);
+        let key = &payload.key;
+        self.icon_retries.remove(key);
+        // The cache discards a location's generations when its last texture leaves. Check the
+        // current window epochs here so a late response cannot repopulate it with stale pixels.
+        let stale_association = !unversioned_navigation_icon(key)
+            && key.association_generation < self.icon_epochs.association();
+        let stale_overlay = key.item_id.as_ref().is_some_and(|item| {
+            let current = self
+                .item_overlay_epochs
+                .get(item)
+                .copied()
+                .unwrap_or_else(|| self.icon_epochs.overlay());
+            key.overlay_generation < current
+        });
+        if stale_association || stale_overlay {
+            self.pending_base_icons.remove(key);
+            self.pending_visible_bases.remove(key);
+            self.shell_icons.stale_rejections = self.shell_icons.stale_rejections.saturating_add(1);
+            return;
+        }
         self.shell_icons.track_atlas_image(&texture);
         if let Some(base_key) = self.pending_base_icons.remove(&payload.key) {
             self.base_icons
@@ -16631,6 +16637,52 @@ mod tests {
 
         cache.invalidate_environment(144, explorer_model::ShellIconTheme::Dark);
         assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn a_late_shell_icon_cannot_restore_an_evicted_overlay_generation() {
+        let mut root = ExplorerRoot::new(UiTokens::default());
+        root.shell_icons.capacity = 1;
+        let item = explorer_model::ShellItemId::from_provider_bytes(b"updated-icon").unwrap();
+        let key = explorer_model::ShellIconKey {
+            item_id: Some(item.clone()),
+            location: explorer_model::LocationDescriptor::file_system(r"C:\updated-icon.txt"),
+            size_bucket: 24,
+            dpi: 96,
+            theme: explorer_model::ShellIconTheme::Light,
+            association_generation: root.icon_epochs.association(),
+            overlay_generation: 7,
+        };
+        root.item_overlay_epochs.insert(item, key.overlay_generation);
+        let load = |root: &mut ExplorerRoot, key| {
+            let payload =
+                explorer_model::ShellIconPayload::new(key, 1, 1, 4, vec![20, 40, 60, 255], None)
+                    .unwrap();
+            root.remember_loaded_shell_texture(
+                &payload,
+                super::shell_icon_texture(&payload).unwrap(),
+            );
+        };
+        load(&mut root, key.clone());
+        assert!(root.shell_icons.entries.contains_key(&key));
+        let other = explorer_model::ShellIconKey {
+            item_id: explorer_model::ShellItemId::from_provider_bytes(b"another-icon"),
+            location: explorer_model::LocationDescriptor::file_system(r"C:\another-icon.txt"),
+            overlay_generation: root.icon_epochs.overlay(),
+            ..key.clone()
+        };
+        load(&mut root, other.clone());
+        assert!(!root.shell_icons.by_location.contains_key(&key.location));
+        let stale = explorer_model::ShellIconKey {
+            overlay_generation: 6,
+            ..key.clone()
+        };
+        load(&mut root, stale.clone());
+        assert!(root.shell_icons.entries.contains_key(&other));
+        assert!(!root.shell_icons.entries.contains_key(&stale));
+        assert_eq!(root.shell_icons.stats().stale_rejections, 1);
+        load(&mut root, key.clone());
+        assert!(root.shell_icons.entries.contains_key(&key));
     }
 
     #[test]
