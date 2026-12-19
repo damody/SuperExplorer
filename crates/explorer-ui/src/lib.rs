@@ -63,6 +63,8 @@ pub mod remote_symlink_window;
 pub mod state;
 pub mod theme;
 pub mod typography;
+#[cfg(target_os = "linux")]
+mod window_resize_linux;
 #[cfg(test)]
 mod ui_latency_tests;
 
@@ -12416,6 +12418,10 @@ impl Render for ExplorerRoot {
                     this.handle_action(action.clone(), ActionSource::Mouse, window, cx);
                 },
             )));
+        #[cfg(target_os = "linux")]
+        let window_resize_handles = window_resize_linux::window_resize_handles(window);
+        #[cfg(not(target_os = "linux"))]
+        let window_resize_handles = Vec::<gpui::AnyElement>::new();
         div()
             .id("explorer-action-scope")
             .child(interaction_log::interaction_event_layer())
@@ -12973,6 +12979,7 @@ impl Render for ExplorerRoot {
                 }),
             )
             .child(content)
+            .children(window_resize_handles)
             .when_some(safe_mode_offer, |element, offer| {
                 let package = offer.package_id.as_deref().unwrap_or("unknown package");
                 let extension_name = safe_mode_extension_label(&offer, self.catalog());

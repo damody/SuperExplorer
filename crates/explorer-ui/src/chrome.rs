@@ -19851,6 +19851,7 @@ impl RenderOnce for WindowChrome {
                         WindowControlArea::Min,
                         self.tokens,
                         false,
+                        self.on_action.clone(),
                     ))
                     .child(caption_button(
                         CAPTION_MAXIMIZE_ID,
@@ -19859,6 +19860,7 @@ impl RenderOnce for WindowChrome {
                         WindowControlArea::Max,
                         self.tokens,
                         false,
+                        self.on_action.clone(),
                     ))
                     .child(caption_button(
                         CAPTION_CLOSE_ID,
@@ -19867,6 +19869,7 @@ impl RenderOnce for WindowChrome {
                         WindowControlArea::Close,
                         self.tokens,
                         true,
+                        self.on_action.clone(),
                     )),
             )
             .when(
@@ -20320,6 +20323,7 @@ fn caption_button(
     area: WindowControlArea,
     tokens: UiTokens,
     is_close: bool,
+    on_action: Option<ActionCallback>,
 ) -> impl IntoElement {
     let layout = tokens.layout;
     let colors = tokens.theme.colors;
@@ -20330,6 +20334,21 @@ fn caption_button(
         .relative()
         .aria_label(semantic_label)
         .window_control_area(area)
+        // Windows performs caption buttons from the non-client hit test. Other platforms get
+        // no such hit test, so the buttons are ordinary client clicks there.
+        .when(!cfg!(target_os = "windows"), |element| {
+            element
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| match area {
+                    WindowControlArea::Min => window.minimize_window(),
+                    WindowControlArea::Max => window.zoom_window(),
+                    WindowControlArea::Close => match on_action.as_ref() {
+                        Some(callback) => callback(&ExplorerAction::CloseWindow, window, cx),
+                        None => window.remove_window(),
+                    },
+                    WindowControlArea::Drag => {}
+                })
+        })
         .h_full()
         .w(px(layout.caption_button_width.value()))
         .flex_none()

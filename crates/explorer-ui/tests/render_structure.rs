@@ -75,6 +75,15 @@ fn crowded_tabs_shrink_below_preferred_width_and_stay_in_the_strip(cx: &mut Test
         let plus = visual
             .debug_bounds(NEW_TAB_BUTTON_ID)
             .expect("new tab button remains visible");
+        // Once the strip overflows, `+` is laid out under the caption buttons and clipped
+        // there. A click at that point lands on Minimize, which the test platform cannot do.
+        let caption_left = visual
+            .debug_bounds(CAPTION_MINIMIZE_ID)
+            .expect("minimize caption is rendered")
+            .left();
+        if plus.center().x >= caption_left {
+            break;
+        }
         visual.simulate_click(plus.center(), Modifiers::default());
         cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
             .expect("test window remains available");
@@ -118,6 +127,15 @@ fn overflowing_tabs_show_a_horizontal_scrollbar_and_keep_caption_buttons(cx: &mu
         let plus = visual
             .debug_bounds(NEW_TAB_BUTTON_ID)
             .expect("new tab button remains reachable");
+        // Once the strip overflows, `+` is laid out under the caption buttons and clipped
+        // there. A click at that point lands on Minimize, which the test platform cannot do.
+        let caption_left = visual
+            .debug_bounds(CAPTION_MINIMIZE_ID)
+            .expect("minimize caption is rendered")
+            .left();
+        if plus.center().x >= caption_left {
+            break;
+        }
         visual.simulate_click(plus.center(), Modifiers::default());
         cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
             .expect("test window remains available");
