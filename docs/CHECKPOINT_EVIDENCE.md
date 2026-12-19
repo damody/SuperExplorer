@@ -1,5 +1,9 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 SuperDesktop 系統面板鍵盤操作
+
+- 在 Windows 用 `taskbar_show_all_headful --mode panels --event-log <path>` 驗證音量滑桿從 40% 經兩次右鍵調成 45% 和 50%，每次只產生一個請求。用 Tab、Enter 或空白鍵操作降低音量、靜音、提高音量、切換測試輸入設定和開啟語言偏好，各自只產生一個事件。行事曆顯示測試日期所在的月份，Escape 可關閉面板。測試只記錄命令，音量與輸入法使用隔離的測試資料。事件紀錄位於 `SuperDesktop/target/panel-keyboard-d3bb6c9d4e914bfe8c08a685c6cfde51/events.txt`。
+
 ## 2026-12-20 SuperDesktop 工作列按鍵單次觸發
 
 - 用 `taskbar_show_all_headful --mode status --event-log <path>` 隔離重現。修正前，滑鼠點一下音量再按一次 Enter 產生三個音量事件，其中 Enter 觸發了兩次。修正後，用滑鼠、Enter 或空白鍵操作音量、網路與電源、輸入語言、時鐘、開始、搜尋、應用程式按鈕和顯示桌面，每個輸入各產生一個對應事件。Shift+F10 在應用程式按鈕上派送該應用程式的快顯功能表動作。測試只記錄事件。前後紀錄分別位於 `SuperDesktop/target/taskbar-button-baseline-6d4fb801d4b94f9a92c588a826034e64/events.txt` 和 `SuperDesktop/target/taskbar-button-fixed-5fb0d36870ac4348897e4b7325ce7484/events.txt`。
