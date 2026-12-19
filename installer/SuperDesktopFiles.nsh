@@ -116,6 +116,9 @@
     File /oname=notification-area-host.exe "${SD_NOTIFICATION_EXE}"
     File /oname=system-status-host.exe "${SD_STATUS_EXE}"
     File /oname=taskbar-state-host.exe "${SD_TASKBAR_STATE_EXE}"
+    !if "${OWNER}" == "SuperDesktop"
+        File /oname=superdesktop-indexed-search.exe "${SD_INDEXED_SEARCH_EXE}"
+    !endif
     File /oname=SuperDesktop.WindowsShell.msix "${SD_IDENTITY_MSIX}"
     File /oname=SuperDesktop.WindowsShell.cer "${SD_IDENTITY_CER}"
     File /oname=register-windows-identity-package.ps1 "${SD_IDENTITY_REGISTER_PS1}"
@@ -167,6 +170,7 @@
     Delete "${TARGET}\notification-area-host.exe"
     Delete "${TARGET}\system-status-host.exe"
     Delete "${TARGET}\taskbar-state-host.exe"
+    Delete "${TARGET}\superdesktop-indexed-search.exe"
     Delete "${TARGET}\SuperDesktop.WindowsShell.msix"
     Delete "${TARGET}\SuperDesktop.WindowsShell.cer"
     Delete "${TARGET}\register-windows-identity-package.ps1"

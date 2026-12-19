@@ -1,5 +1,11 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 SuperDesktop 獨立索引查詢程式與安裝封裝
+
+- 修正 SuperExplorer 測試安裝器的查詢程式漏包，也在獨立 SuperDesktop 安裝器加入自己的查詢程式。開始搜尋優先使用相鄰於所選 SuperExplorer 的查詢程式。找不到時會使用與 SuperDesktop 一同安裝的副本。查詢仍使用現有磁碟索引與原有本機備援流程。
+- 在隔離試用用實際磁碟索引查詢 `notepad.exe`。搭配缺少查詢程式的舊版 SuperExplorer 時，本機結果 75 ms、索引結果 895 ms。以同版 SuperDesktop 單獨啟動時，本機結果 78 ms、索引結果 803 ms。兩種測試停用索引後，本機結果仍分別在 72 ms 與 80 ms 回傳。
+- 219 項 SuperDesktop 單元測試及 12 項安裝回復替身案例通過。SuperExplorer 自有安裝器另驗證解除安裝只移除自有查詢程式。獨立與合併 NSIS 封裝均編譯成功，從三種安裝器取出的查詢程式 SHA-256 都與 release 相符。測試產物在 `target/launcher-companion-a28273ce8ecd4ea5bed2339e795c450f` 與 `dist/SuperExplorer-Test-Setup-1.2026.12.20-x64.exe`。本輪只封裝和讀取安裝器，系統實際安裝與 MSIX 部署另待實機驗收。
+
 ## 2026-12-20 SuperDesktop 開始按鈕延遲與繁中設定搜尋
 
 - 在獨立 Windows 桌面，將滑鼠按下及放開訊息送到實際的開始按鈕。上下停駐各完成十次開關。從送出滑鼠放開到 GPUI 產生首繪，底端首次 19 ms，暖開中位數 15 ms、最大 18 ms。頂端首次 21 ms，暖開中位數 15 ms、最大 17 ms。量測包含 Windows 訊息佇列與 GPUI 按鈕處理，終點為程式首繪。 [Windows 滑鼠放開訊息](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-lbuttonup)

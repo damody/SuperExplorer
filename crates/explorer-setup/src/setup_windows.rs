@@ -424,6 +424,7 @@ fn remove_installed_files(install_dir: &Path) -> Result<()> {
         "superexplorer-mft-helper.exe",
         "superexplorer-mft-service.exe",
         "superexplorer-shell-reveal.exe",
+        "superexplorer-indexed-search.exe",
         "explorer-extension-worker.exe",
         "superexplorer-quiesce.exe",
         "Everything64.dll",
@@ -1019,6 +1020,18 @@ mod tests {
         assert!(log.contains("Launch failed:"));
         assert!(log.contains("SuperExplorer.exe"));
         assert!(format!("{error:#}").contains("startup-launch.log"));
+    }
+
+    #[test]
+    fn removal_owns_the_explorer_indexed_search_helper() {
+        let installation = tempfile::tempdir().unwrap();
+        let helper = installation.path().join("superexplorer-indexed-search.exe");
+        let companion = installation.path().join("superdesktop-indexed-search.exe");
+        fs::write(&helper, b"SuperExplorer helper").unwrap();
+        fs::write(&companion, b"SuperDesktop helper").unwrap();
+        remove_installed_files(installation.path()).unwrap();
+        assert!(!helper.exists());
+        assert_eq!(fs::read(companion).unwrap(), b"SuperDesktop helper");
     }
 
     #[test]

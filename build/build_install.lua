@@ -327,6 +327,7 @@ local function verify_installed_superexplorer(superexplorer_inputs, logs)
         { define = "BROKER_EXE", name = "explorer-extension-broker.exe", suffix = "broker" },
         { define = "WORKER_EXE", name = "explorer-extension-worker.exe", suffix = "worker" },
         { define = "SHELL_REVEAL_EXE", name = "superexplorer-shell-reveal.exe", suffix = "shell-reveal" },
+        { define = "INDEXED_SEARCH_EXE", name = "superexplorer-indexed-search.exe", suffix = "indexed-search" },
     }
     for _, binary in ipairs(required) do
         local source = superexplorer_inputs[binary.define]
@@ -408,6 +409,7 @@ local function main()
             MFT_HELPER_EXE = path(root, "target", "release", "superexplorer-mft-helper.exe"),
             MFT_SERVICE_EXE = path(root, "target", "release", "superexplorer-mft-service.exe"),
             SHELL_REVEAL_EXE = path(root, "target", "release", "superexplorer-shell-reveal.exe"),
+            INDEXED_SEARCH_EXE = path(root, "target", "release", "superexplorer-indexed-search.exe"),
             WORKER_EXE = path(root, "target", "release", "explorer-extension-worker.exe"),
             QUIESCE_EXE = path(root, "target", "release", "superexplorer-quiesce.exe"),
             EVERYTHING_DLL = path(root, "target", "release", "Everything64.dll"),
@@ -427,6 +429,9 @@ local function main()
             SD_STATUS_EXE = path(release, "system-status-host.exe"),
             SD_TASKBAR_STATE_EXE = path(release, "taskbar-state-host.exe"),
         }
+        if options.component == "superdesktop" then
+            superdesktop_inputs.SD_INDEXED_SEARCH_EXE = path(root, "target", "release", "superexplorer-indexed-search.exe")
+        end
         local identity = path(superdesktop_root, "build", "windows-identity")
         superdesktop_identity_inputs = {
             SD_IDENTITY_MSIX = path(identity, "SuperDesktop.WindowsShell.msix"),
@@ -459,6 +464,15 @@ local function main()
     if not options.skip_build then
         if options.include_superexplorer then
             finalize_superexplorer.run(root, "release", logs)
+        elseif options.component == "superdesktop" then
+            process.run({
+                stage = "建置獨立 SuperDesktop 的索引查詢程式",
+                exe = "cargo.exe",
+                args = { "build", "-p", "explorer-app", "--bin", "superexplorer-indexed-search",
+                    "--release", "--locked", "--offline" },
+                cwd = root,
+                log_path = path(logs, "installer-superdesktop-indexed-search.log"),
+            })
         end
         if options.include_superdesktop then
             process.run({
@@ -522,6 +536,7 @@ local function main()
             { superexplorer_inputs.MFT_HELPER_EXE, "superexplorer-mft-helper.exe" },
             { superexplorer_inputs.MFT_SERVICE_EXE, "superexplorer-mft-service.exe" },
             { superexplorer_inputs.SHELL_REVEAL_EXE, "superexplorer-shell-reveal.exe" },
+            { superexplorer_inputs.INDEXED_SEARCH_EXE, "superexplorer-indexed-search.exe" },
             { superexplorer_inputs.WORKER_EXE, "explorer-extension-worker.exe" },
             { superexplorer_inputs.QUIESCE_EXE, "superexplorer-quiesce.exe" },
             { superexplorer_inputs.EVERYTHING_DLL, "Everything64.dll" },

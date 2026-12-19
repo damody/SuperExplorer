@@ -16,6 +16,9 @@ Unicode True
 !ifndef OUTPUT_BASENAME
     !error "OUTPUT_BASENAME must be provided by build_install.lua"
 !endif
+!ifndef SD_INDEXED_SEARCH_EXE
+    !error "SD_INDEXED_SEARCH_EXE must be provided by build_install.lua"
+!endif
 
 !include "SuperDesktopFiles.nsh"
 

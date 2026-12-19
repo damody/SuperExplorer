@@ -173,6 +173,12 @@ assert_contains(build, 'options.component == "superdesktop" and "SuperDesktop.ns
 assert_contains(build, 'if options.component ~= "superexplorer" then',
     "test installer skips NSIS")
 assert_contains(build, '"-p", "explorer-setup"', "first-party setup crate build")
+assert_contains(build, '{ superexplorer_inputs.INDEXED_SEARCH_EXE, "superexplorer-indexed-search.exe" }',
+    "first-party setup includes indexed search")
+assert_contains(explorer_nsis, 'File /oname=superexplorer-indexed-search.exe "${INDEXED_SEARCH_EXE}"',
+    "combined setup includes indexed search")
+assert_contains(desktop_include, 'File /oname=superdesktop-indexed-search.exe "${SD_INDEXED_SEARCH_EXE}"',
+    "standalone SuperDesktop has its own indexed search helper")
 assert_contains(build, '"--create-installer"', "first-party setup pack")
 assert_contains(build, 'if options.auto_install and not options.no_launch then',
     "explicit SuperExplorer auto-install branch")
