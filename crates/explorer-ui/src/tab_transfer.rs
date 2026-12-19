@@ -304,7 +304,7 @@ mod tests {
         });
         let mut visual = VisualTestContext::from_window(window.into(), cx);
         let scale = visual.update(|window, _| window.scale_factor());
-        let drag_tab_out = |visual: &mut VisualTestContext| {
+        let drag_tab_out = |visual: &mut VisualTestContext, reorder_on_return: bool| {
             visual.update(|window, cx| window.draw(cx).clear(cx));
             let bounds = visual
                 .debug_bounds(crate::chrome::ACTIVE_TAB_ID)
@@ -331,6 +331,26 @@ mod tests {
                     (123.0 * scale).round() as i32
                 ))
             );
+            if reorder_on_return {
+                let strip = visual
+                    .debug_bounds(crate::chrome::TAB_STRIP_ID)
+                    .expect("tab strip");
+                let before = point(strip.left() + px(40.0), start.y);
+                visual.simulate_mouse_move(before, Some(MouseButton::Left), mods);
+                assert_eq!(probe.borrow().preview, None);
+                assert!(probe.borrow().sent.is_empty());
+                window
+                    .read_with(visual, |root, _| {
+                        assert_eq!(
+                            root.state.tabs().tabs()[0].id,
+                            root.state.tabs().active_tab_id()
+                        );
+                    })
+                    .unwrap();
+                visual.update(|window, cx| window.draw(cx).clear(cx));
+                visual.simulate_mouse_move(outside, Some(MouseButton::Left), mods);
+                assert!(probe.borrow().preview.is_some());
+            }
             visual.simulate_mouse_up(outside, MouseButton::Left, mods);
             assert_eq!(probe.borrow().preview, None);
         };
@@ -349,7 +369,7 @@ mod tests {
                 .unwrap();
         };
 
-        drag_tab_out(&mut visual);
+        drag_tab_out(&mut visual, true);
         assert_eq!(probe.borrow().sent.len(), 1);
         assert_eq!(
             probe.borrow().sent[0].1,
@@ -368,7 +388,7 @@ mod tests {
         assert_eq!(tab_count(&visual), 1);
         assert!(reset.lock().unwrap().is_none());
 
-        drag_tab_out(&mut visual);
+        drag_tab_out(&mut visual, false);
         assert_eq!(probe.borrow().sent.len(), 2);
         assert_eq!(tab_count(&visual), 1);
         accept(&mut visual);
