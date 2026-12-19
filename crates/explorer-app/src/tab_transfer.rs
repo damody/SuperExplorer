@@ -10,7 +10,7 @@ use std::{
     env, fs, io,
     io::Read as _,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::OnceLock,
     time::{Duration, Instant},
 };
@@ -52,7 +52,37 @@ struct DetachedTab {
 
 struct PendingMove {
     request: PathBuf,
+    destination: PendingDestination,
     deadline: Instant,
+}
+
+enum PendingDestination {
+    Window {
+        hwnd: HWND,
+        pid: u32,
+    },
+    NewProcess(Child),
+    #[cfg(test)]
+    Fixture,
+}
+
+impl PendingDestination {
+    fn closed(&mut self) -> bool {
+        match self {
+            Self::Window { hwnd, pid } => unsafe {
+                GetPropW(*hwnd, WINDOW_PROPERTY).is_invalid() || window_process(*hwnd) != Some(*pid)
+            },
+            Self::NewProcess(child) => child.try_wait().is_ok_and(|status| status.is_some()),
+            #[cfg(test)]
+            Self::Fixture => false,
+        }
+    }
+}
+
+fn window_process(hwnd: HWND) -> Option<u32> {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    (pid != 0).then_some(pid)
 }
 
 pub struct WindowTabTransfer {
@@ -86,18 +116,18 @@ impl WindowTabTransfer {
         Some((unsafe { GetAncestor(window, GA_ROOT) }, point))
     }
 
-    fn send_to_window(&self, hwnd: HWND, ticket: Uuid, payload: &[u8]) -> io::Result<PathBuf> {
-        let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if pid == 0 {
-            return Err(io::ErrorKind::NotFound.into());
-        }
+    fn send_to_window(&self, hwnd: HWND, ticket: Uuid, payload: &[u8]) -> io::Result<PendingMove> {
+        let pid = window_process(hwnd).ok_or(io::ErrorKind::NotFound)?;
         let request = publish_to_inbox(&inbox_path(&self.root, pid, hwnd), ticket, payload)?;
         let _ = unsafe { AllowSetForegroundWindow(pid) };
-        Ok(request)
+        Ok(PendingMove {
+            request,
+            destination: PendingDestination::Window { hwnd, pid },
+            deadline: Instant::now() + WAIT_FOR_RECEIPT,
+        })
     }
 
-    fn send_to_new_window(&self, ticket: Uuid, payload: &[u8]) -> io::Result<PathBuf> {
+    fn send_to_new_window(&self, ticket: Uuid, payload: &[u8]) -> io::Result<PendingMove> {
         let exe = env::current_exe()?;
         let request = launch_path(&self.root, ticket);
         write_atomic(&request, payload)?;
@@ -116,7 +146,11 @@ impl WindowTabTransfer {
         match child {
             Ok(child) => {
                 let _ = unsafe { AllowSetForegroundWindow(child.id()) };
-                Ok(request)
+                Ok(PendingMove {
+                    request,
+                    destination: PendingDestination::NewProcess(child),
+                    deadline: Instant::now() + WAIT_FOR_RECEIPT,
+                })
             }
             Err(error) => {
                 let _ = fs::remove_file(request);
@@ -145,20 +179,14 @@ impl TabTransferPort for WindowTabTransfer {
         if payload.len() as u64 > MAX_PAYLOAD {
             return None;
         }
-        let request = if detach {
+        let pending = if detach {
             self.send_to_new_window(ticket, &payload)
         } else {
             self.send_to_window(target, ticket, &payload)
         };
-        match request {
-            Ok(request) => {
-                self.pending.insert(
-                    ticket,
-                    PendingMove {
-                        request,
-                        deadline: Instant::now() + WAIT_FOR_RECEIPT,
-                    },
-                );
+        match pending {
+            Ok(pending) => {
+                self.pending.insert(ticket, pending);
                 Some(ticket.as_u128())
             }
             Err(error) => {
@@ -177,6 +205,8 @@ impl TabTransferPort for WindowTabTransfer {
         let mut events = Vec::new();
         self.pending.retain(|ticket, entry| {
             let receipt = receipt_path(&self.root, *ticket);
+            // Check closure first so a receipt written just before exit still wins.
+            let unavailable = now >= entry.deadline || entry.destination.closed();
             let accepted = fs::read(&receipt)
                 .ok()
                 .and_then(|bytes| match bytes.as_slice() {
@@ -184,7 +214,7 @@ impl TabTransferPort for WindowTabTransfer {
                     b"0" => Some(false),
                     _ => None,
                 });
-            if let Some(accepted) = accepted.or_else(|| (now >= entry.deadline).then_some(false)) {
+            if let Some(accepted) = accepted.or(unavailable.then_some(false)) {
                 let _ = fs::remove_file(&entry.request);
                 let _ = fs::remove_file(receipt);
                 events.push(TabTransferEvent::Finished {
@@ -407,6 +437,7 @@ mod tests {
             ticket,
             PendingMove {
                 request,
+                destination: PendingDestination::Fixture,
                 deadline: Instant::now() + WAIT_FOR_RECEIPT,
             },
         );
@@ -435,6 +466,7 @@ mod tests {
             unclaimed,
             PendingMove {
                 request: request.clone(),
+                destination: PendingDestination::Fixture,
                 deadline: Instant::now(),
             },
         );
@@ -447,5 +479,36 @@ mod tests {
             }]
         ));
         assert!(!request.exists());
+    }
+
+    #[test]
+    fn vanished_destination_releases_the_source_before_timeout_and_preserves_written_receipts() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut source = endpoint(directory.path(), "source");
+        for confirm in [false, true] {
+            let ticket = Uuid::new_v4();
+            let request = launch_path(directory.path(), ticket);
+            write_atomic(&request, b"test ticket").unwrap();
+            source.pending.insert(
+                ticket,
+                PendingMove {
+                    request: request.clone(),
+                    destination: PendingDestination::Window {
+                        hwnd: HWND::default(),
+                        pid: std::process::id(),
+                    },
+                    deadline: Instant::now() + WAIT_FOR_RECEIPT,
+                },
+            );
+            if confirm {
+                write_receipt(directory.path(), ticket, true);
+            }
+            source.next_poll = Instant::now();
+            assert!(
+                matches!(&source.drain()[..], [TabTransferEvent::Finished { ticket: id, accepted }]
+                if *id == ticket.as_u128() && *accepted == confirm)
+            );
+            assert!(!request.exists());
+        }
     }
 }
