@@ -1,5 +1,10 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 群組預覽與 Alt+Tab 的視窗切換
+
+- 群組預覽和 Alt+Tab 在切換視窗前核對視窗控制代碼與程序，沿用保留位置和大小的還原路徑，已退役或已離開工作列的卡片會被拒絕。Alt+Tab 會略過工具視窗、遮蔽視窗和 SuperDesktop 自己的介面。現有前景視窗放在切換清單的第一個位置，其餘保留 Windows 的列舉順序。 [Windows 視窗列舉](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumwindows)
+- 343 項單元測試通過，包含 Alt+Tab 的篩選、起始位置，以及控制代碼與程序不符時拒絕動作。隔離桌面實際點擊群組卡片，確認原先最大化的視窗從最小化還原後仍保留外框，且舊卡片被拒絕。隔離環境的焦點與雙視窗測試清理仍有未通過的項目。證據位於 `SuperDesktop/target/taskbar-group-verified-20b690db34d6459293798f031de33fbe`。
+
 ## 2026-12-20 依螢幕實體尺寸準備桌布
 
 - 完整桌面的大型 JPEG 和 PNG 在背景等比縮小，依最大螢幕實體尺寸準備足以覆蓋畫面的圖像。桌面各視窗共用同一份圖像，維持原本的填滿置中裁切。較小的圖像和原本可播放的動畫格式沿用 GPUI 載入方式。
