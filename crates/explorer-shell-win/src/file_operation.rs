@@ -1642,6 +1642,70 @@ mod tests {
     }
 
     #[test]
+    fn native_nested_copy_can_cancel_after_shell_progress_starts() {
+        use super::*;
+
+        let _apartment = crate::sta::ApartmentGuard::initialize().expect("STA");
+        let fixture = tempfile::tempdir().expect("fixture");
+        let source = fixture.path().join("source");
+        let nested = source.join("nested");
+        let destination = fixture.path().join("destination");
+        std::fs::create_dir_all(&nested).expect("source directory");
+        std::fs::create_dir(&destination).expect("destination directory");
+        let file_count = 1024;
+        for index in 0..file_count {
+            std::fs::write(nested.join(format!("{index:04}.bin")), b"copy fixture")
+                .expect("source fixture file");
+        }
+        let request = FileOperationRequest {
+            kind: FileOperationKind::Copy {
+                items: vec![ItemDescriptor {
+                    id: ShellItemId::from_provider_bytes([1]).expect("source identity"),
+                    location: LocationDescriptor::file_system(&source),
+                }],
+                destination: LocationDescriptor::file_system(&destination),
+            },
+            flags: FileOperationFlags {
+                conflict: ConflictDecision::Replace,
+                allow_undo: false,
+                ..FileOperationFlags::default()
+            },
+        };
+        let context = RequestContext::new(
+            explorer_model::TabId::new(),
+            explorer_model::Generation::new(1),
+        );
+        let (events, receiver) = std::sync::mpsc::sync_channel(32);
+        let outcome = std::thread::scope(|scope| {
+            let cancellation = context.cancellation.clone();
+            let cancel = scope.spawn(move || {
+                while let Ok(ExplorerEvent::OperationProgress { progress, .. }) =
+                    receiver.recv_timeout(std::time::Duration::from_secs(5))
+                {
+                    if matches!(
+                        progress.phase,
+                        explorer_model::TransferProgressPhase::TransferringEstimated { .. }
+                    ) {
+                        cancellation.cancel();
+                        return;
+                    }
+                }
+                panic!("native copy emitted no transferring progress");
+            });
+            let outcome = execute(&context, &request, &events);
+            drop(events);
+            cancel
+                .join()
+                .expect("cancellation requested during transfer");
+            outcome.expect("native copy terminal")
+        });
+        assert!(matches!(outcome, OperationTerminal::Cancelled));
+        let copied =
+            std::fs::read_dir(destination.join("source/nested")).map_or(0, Iterator::count);
+        assert!(copied < file_count, "cancelled copy created every file");
+    }
+
+    #[test]
     fn shell_copy_outcomes_report_the_requested_roots_not_nested_items() {
         use super::*;
         let _apartment = crate::sta::ApartmentGuard::initialize().unwrap();
