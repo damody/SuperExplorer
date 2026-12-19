@@ -1,5 +1,11 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 開始搜尋常用資料夾捷徑
+
+- 輸入「下載」、「文件」或「桌面」及對應英文名稱，會找到 Windows 目前使用的資料夾位置。結果沿用 SuperExplorer 的資料夾開啟指令。
+- release 隔離試用實際在開始搜尋輸入「下載」，於 66 ms 取得預期的資料夾開啟指令，指向包含繁中、空格及符號的測試路徑。一般檔案搜尋在索引啟用時於 72 ms 回傳本機結果、762 ms 回傳索引結果。索引停用時於 73 ms 回傳本機結果。
+- 332 項單元測試通過，4 項既有測試略過。先前一次平行測試遇到 Shell 圖示的 GDI 數量檢查失敗，重跑通過。實際開始按鈕完成十次開關，暖開至首繪的中位數為 15 ms，最大 17 ms。紀錄位於 `SuperDesktop/target/known-folder-shortcuts-22094744c7574ef0b79b6341f8121daf`。
+
 ## 2026-12-20 開始選單搜尋 Windows 已知資料夾
 
 - 本機檔案備援搜尋使用 Windows 目前登錄的桌面、文件和下載位置，支援將資料夾移到其他磁碟或同步目錄。單一位置無法取得時沿用使用者設定檔裡的對應資料夾。已有的釘選和最近使用項目仍可在舊路徑讀取。隔離試用指定了其他使用者設定檔時，搜尋範圍保持在該設定檔。 [Windows 已知資料夾 API](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetknownfolderpath)
