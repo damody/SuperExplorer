@@ -1029,6 +1029,81 @@ impl MftSqliteStoreV1 {
         cancelled: impl Fn() -> bool + Send + 'static,
         visitor: impl FnMut(MftSearchEntry<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
+        Self::with_search_snapshot(path, fixed_root, volume_serial, cancelled, |snapshot| {
+            visit_search_subtree(snapshot, root_reference, visitor)
+        })
+    }
+
+    /// Searches names before reconstructing paths, including indexes in which
+    /// the volume root is represented only by its children's parent reference.
+    pub fn visit_launcher_matches(
+        path: &Path,
+        fixed_root: &Path,
+        volume_serial: u64,
+        root_reference: u64,
+        needle: &str,
+        cancelled: impl Fn() -> bool + Send + 'static,
+        mut visitor: impl FnMut(&str, bool) -> Result<(), String>,
+    ) -> Result<(), String> {
+        Self::with_search_snapshot(path, fixed_root, volume_serial, cancelled, |snapshot| {
+            let sql = if needle.is_ascii() {
+                "SELECT name, parent_reference, kind FROM entries WHERE instr(lower(name), ?1) > 0"
+            } else {
+                "SELECT name, parent_reference, kind FROM entries WHERE ?1 != ''"
+            };
+            let mut names = snapshot.prepare(sql).map_err(|error| error.to_string())?;
+            let mut parents = snapshot
+                .prepare(
+                    "SELECT name, parent_reference FROM entries WHERE reference = ?1 AND kind = 1",
+                )
+                .map_err(|error| error.to_string())?;
+            let mut rows = names.query([needle]).map_err(|error| error.to_string())?;
+            let root = encode_u64(root_reference);
+            while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+                let name: String = row.get(0).map_err(|error| error.to_string())?;
+                if !name.to_lowercase().contains(needle) || !launcher_path_component(&name) {
+                    continue;
+                }
+                let mut parent: i64 = row.get(1).map_err(|error| error.to_string())?;
+                let mut segments = Vec::new();
+                while parent != root && segments.len() < 1024 {
+                    let (segment, next) = match parents.query_row([parent], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                    }) {
+                        Ok(value) => value,
+                        Err(rusqlite::Error::QueryReturnedNoRows) => break,
+                        Err(error) => return Err(error.to_string()),
+                    };
+                    if next == parent || !launcher_path_component(&segment) {
+                        break;
+                    }
+                    segments.push(segment);
+                    parent = next;
+                }
+                if parent != root {
+                    continue;
+                }
+                let relative_path = segments
+                    .iter()
+                    .rev()
+                    .map(String::as_str)
+                    .chain(std::iter::once(name.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let directory = row.get::<_, i64>(2).map_err(|error| error.to_string())? != 0;
+                visitor(&relative_path, directory)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn with_search_snapshot<T>(
+        path: &Path,
+        fixed_root: &Path,
+        volume_serial: u64,
+        cancelled: impl Fn() -> bool + Send + 'static,
+        read: impl FnOnce(&Connection) -> Result<T, String>,
+    ) -> Result<T, String> {
         validate_store_path(path, fixed_root)?;
         if !path.is_file() {
             return Err("MFT SQLite store is unavailable".to_owned());
@@ -1057,7 +1132,7 @@ impl MftSqliteStoreV1 {
         if !identity.complete || identity.volume.serial != volume_serial {
             return Err("MFT SQLite search index is incomplete or for another volume".to_owned());
         }
-        visit_search_subtree(&snapshot, root_reference, visitor)
+        read(&snapshot)
     }
 
     pub fn canonical_members(path: &Path) -> [PathBuf; 3] {
@@ -1324,6 +1399,10 @@ fn atomic_replace_file(
         std::fs::rename(destination, backup).map_err(|error| error.to_string())?;
     }
     std::fs::rename(source, destination).map_err(|error| error.to_string())
+}
+
+fn launcher_path_component(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && name.len() <= 1024 && !name.contains(['/', '\\', ':', '\0'])
 }
 
 fn visit_search_subtree(
@@ -2277,7 +2356,10 @@ mod tests {
 
     #[test]
     #[ignore = "requires an installed read-only MFT snapshot and a live folder reference"]
-    #[expect(unsafe_code, reason = "read current-process Windows memory totals for this benchmark")]
+    #[expect(
+        unsafe_code,
+        reason = "read current-process Windows memory totals for this benchmark"
+    )]
     fn benchmark_installed_snapshot_cold_load_and_warm_aggregates() {
         use windows::Win32::System::{
             ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
@@ -2453,6 +2535,49 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn launcher_matches_resolve_paths_without_a_volume_root_row() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("C.mft.sqlite3");
+        let mut store = MftSqliteStoreV1::create(&path, directory.path(), identity()).unwrap();
+        let entry = |reference, parent_reference, name: &str, is_directory| MftChangeV2 {
+            reference,
+            parent_reference,
+            name: name.to_owned(),
+            is_directory,
+            ..change(reference)
+        };
+        store
+            .commit_changes(
+                &[
+                    entry(10, 5, "資料", true),
+                    entry(11, 10, "報告.PDF", false),
+                    entry(12, 20, "報告.PDF", false),
+                ],
+                next(1),
+                CommitFailurePointV1::None,
+            )
+            .unwrap();
+
+        for needle in ["報告", ".pdf"] {
+            let mut matches = Vec::new();
+            MftSqliteStoreV1::visit_launcher_matches(
+                &path,
+                directory.path(),
+                7,
+                5,
+                needle,
+                || false,
+                |name, directory| {
+                    matches.push((name.to_owned(), directory));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(matches, [("資料/報告.PDF".to_owned(), false)]);
+        }
     }
 
     #[test]

@@ -49,6 +49,10 @@ name = "superexplorer-shell-reveal"
 path = "src/bin/shell_reveal.rs"
 
 [[bin]]
+name = "superexplorer-indexed-search"
+path = "src/bin/indexed_search.rs"
+
+[[bin]]
 name = "superexplorer-mft-helper"
 path = "src/bin/mft_helper.rs"
 

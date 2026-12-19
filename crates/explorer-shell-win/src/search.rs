@@ -5,6 +5,7 @@
 )]
 
 use std::{
+    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::mpsc::{self, RecvTimeoutError, SyncSender},
     time::{Duration, Instant},
@@ -597,6 +598,84 @@ fn visit_mft_candidates(
     )
 }
 
+/// Finds existing paths visible to the current user using the installed,
+/// read-only MFT indexes. The launcher can display partial results on expiry.
+pub fn indexed_launcher_paths(input: &str) -> Vec<PathBuf> {
+    let input = input.trim();
+    if input.chars().count() < 2 || input.len() > 512 {
+        return Vec::new();
+    }
+    let needle = input.to_lowercase();
+    let deadline = Instant::now() + Duration::from_millis(750);
+    let mut matches = Vec::new();
+    let system = std::env::var_os("SystemDrive")
+        .and_then(|drive| explorer_mft::volume_drive_letter(Path::new(&drive)));
+    let volumes = system
+        .into_iter()
+        .chain(('A'..='Z').filter(|letter| Some(*letter) != system));
+    for letter in volumes.filter(|letter| explorer_mft::mft_sqlite_path(*letter).is_file()) {
+        if Instant::now() >= deadline || matches.len() >= 32 {
+            break;
+        }
+        let root = PathBuf::from(format!("{letter}:\\"));
+        if indexable_drive_letter(&root) != Some(letter) || std::fs::read_dir(&root).is_err() {
+            continue;
+        }
+        let Ok(serial) = explorer_mft::mft_size_map::volume_serial_number(&root) else {
+            continue;
+        };
+        let Ok(reference) = explorer_mft::mft_size_map::file_reference_number(&root) else {
+            continue;
+        };
+        let mut parent_access = None;
+        let _ = explorer_mft::mft_sqlite::MftSqliteStoreV1::visit_launcher_matches(
+            &explorer_mft::mft_sqlite_path(letter),
+            &explorer_mft::mft_index_cache_root(),
+            serial,
+            reference,
+            &needle,
+            move || Instant::now() >= deadline,
+            |relative_path, directory| {
+                if Instant::now() >= deadline || matches.len() >= 32 {
+                    return Err("launcher search limit reached".to_owned());
+                }
+                let path = root.join(relative_path);
+                if path.as_os_str().len() <= 2048
+                    && indexed_parent_is_readable(&root, &path, &mut parent_access)
+                    && std::fs::symlink_metadata(&path).is_ok_and(|metadata| {
+                        metadata.file_attributes() & 0x400 == 0 && metadata.is_dir() == directory
+                    })
+                {
+                    matches.push(path);
+                }
+                Ok(())
+            },
+        );
+    }
+    matches
+}
+
+fn indexed_parent_is_readable(
+    root: &Path,
+    path: &Path,
+    parent_access: &mut Option<(PathBuf, bool)>,
+) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if let Some((checked, allowed)) = parent_access.as_ref()
+        && checked == parent
+    {
+        return *allowed;
+    }
+    let allowed = parent
+        .ancestors()
+        .take_while(|ancestor| *ancestor != root)
+        .all(|ancestor| std::fs::read_dir(ancestor).is_ok());
+    *parent_access = Some((parent.to_path_buf(), allowed));
+    allowed
+}
+
 fn search_mft_entries(
     context: &RequestContext,
     root: &Path,
@@ -628,20 +707,7 @@ fn search_mft_entries(
         // The SQLite file can be readable even where the caller cannot list
         // the indexed directory. Check enumeration as this caller before
         // publishing a matching name.
-        let Some(parent) = path.parent() else {
-            return Ok(());
-        };
-        if parent_access
-            .as_ref()
-            .is_none_or(|(checked, _): &(PathBuf, bool)| checked != parent)
-        {
-            let allowed = parent
-                .ancestors()
-                .take_while(|ancestor| *ancestor != root)
-                .all(|ancestor| std::fs::read_dir(ancestor).is_ok());
-            parent_access = Some((parent.to_path_buf(), allowed));
-        }
-        if !parent_access.as_ref().is_some_and(|(_, allowed)| *allowed) {
+        if !indexed_parent_is_readable(root, &path, &mut parent_access) {
             return Ok(());
         }
         let Ok(bytes) = crate::navigation::filesystem_identity(&path, entry.is_directory) else {

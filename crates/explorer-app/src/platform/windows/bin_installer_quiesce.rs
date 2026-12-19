@@ -42,6 +42,7 @@ const HELPER_FILE_NAMES: [&str; 4] = [
     "explorer-extension-worker.exe",
     "superexplorer-mft-helper.exe",
     "superexplorer-shell-reveal.exe",
+    "superexplorer-indexed-search.exe",
 ];
 
 pub(crate) fn main() {

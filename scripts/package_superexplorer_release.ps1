@@ -51,6 +51,7 @@ try {
         MFT_HELPER_EXE = 'superexplorer-mft-helper.exe'
         MFT_SERVICE_EXE = 'superexplorer-mft-service.exe'
         SHELL_REVEAL_EXE = 'superexplorer-shell-reveal.exe'
+        INDEXED_SEARCH_EXE = 'superexplorer-indexed-search.exe'
         WORKER_EXE = 'explorer-extension-worker.exe'
         QUIESCE_EXE = 'superexplorer-quiesce.exe'
         EVERYTHING_DLL = 'Everything64.dll'
