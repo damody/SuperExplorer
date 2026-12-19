@@ -1,5 +1,11 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 開始選單列出 Windows 封裝應用程式
+
+- 已安裝的 Windows 封裝應用程式會從系統的應用程式資料夾加入分類和搜尋。傳統捷徑會先顯示，封裝清單及圖示在背景載入。可保存釘選和歷史，開啟指令使用 Windows 的應用程式啟用介面。 [Windows 應用程式識別碼](https://learn.microsoft.com/en-us/windows/configuration/store/find-aumid) [Windows 應用程式啟用介面](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-iapplicationactivationmanager-activateapplication)
+- 335 項單元測試通過。另執行的原生測試在 325 ms 列出 45 個封裝應用程式並讀到可見的圖示像素。隔離 release 搜尋「小算盤」於 343 ms 取得預期的應用程式識別碼，開始選單首繪約 12 ms，傳統清單約 13 ms 就緒。這輪驗證搜尋和開啟指令，實際顯示應用程式視窗待互動驗收。
+- 同版繁中「下載」捷徑在 72 ms 出現，傳統捷徑在 72 ms 出現，索引檔案在 845 ms 出現。停用索引時，本機檔案於 71 ms 出現。實際開始按鈕十次開關的暖開首繪中位數為 15 ms。原始資料位於 `SuperDesktop/target/packaged-start-apps-b8ef3216f4e846de91b714312933abf1`。
+
 ## 2026-12-20 開始選單重用應用程式清單
 
 - 開始選單的清單和應用程式搜尋共用捷徑目錄掃描。搜尋可重用 30 秒內載入、未達容量上限的清單，命中時直接從記憶體篩選。清單過期、達上限或無匹配時，會掃描捷徑目錄。搜尋保留含副檔名與繁中字的捷徑名稱比對。
