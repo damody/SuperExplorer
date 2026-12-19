@@ -47,7 +47,38 @@ struct NameRange {
     len: usize,
 }
 
-type StoredEntry = MftEntryV1<NameRange>;
+/// The index keeps the file reference in the map key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StoredEntry {
+    parent_reference: u64,
+    name: NameRange,
+    logical_bytes: u64,
+    allocated_bytes: u64,
+    is_directory: bool,
+}
+
+impl StoredEntry {
+    fn new(entry: MftEntryViewV1<'_>, names: &mut String) -> Self {
+        Self {
+            parent_reference: entry.parent_reference,
+            name: append_name(names, entry.name),
+            logical_bytes: entry.logical_bytes,
+            allocated_bytes: entry.allocated_bytes,
+            is_directory: entry.is_directory,
+        }
+    }
+
+    fn view(self, reference: u64, names: &str) -> MftEntryViewV1<'_> {
+        MftEntryV1 {
+            reference,
+            parent_reference: self.parent_reference,
+            name: read_name(names, self.name),
+            logical_bytes: self.logical_bytes,
+            allocated_bytes: self.allocated_bytes,
+            is_directory: self.is_directory,
+        }
+    }
+}
 
 fn append_name(arena: &mut String, name: &str) -> NameRange {
     if name.is_empty() {
@@ -71,12 +102,12 @@ fn read_name(arena: &str, name: NameRange) -> &str {
     &arena[name.start..name.start + name.len]
 }
 
-impl<N> MftEntryV1<N> {
-    fn map_name<T>(self, map: impl FnOnce(N) -> T) -> MftEntryV1<T> {
+impl MftEntryV1 {
+    fn as_view(&self) -> MftEntryViewV1<'_> {
         MftEntryV1 {
             reference: self.reference,
             parent_reference: self.parent_reference,
-            name: map(self.name),
+            name: self.name.as_str(),
             logical_bytes: self.logical_bytes,
             allocated_bytes: self.allocated_bytes,
             is_directory: self.is_directory,
@@ -128,15 +159,16 @@ impl<'a> MftSnapshot<'a> {
         mut first_visit: impl FnMut(u64) -> bool,
     ) -> Result<(), String> {
         let mut pending = Vec::new();
-        for (ordinal, entry) in self.index.entries.values().take(self.count).enumerate() {
+        for (ordinal, (&reference, entry)) in self.index.entries.iter().take(self.count).enumerate()
+        {
             if ordinal % 4096 == 0 && cancelled() {
                 return Err("MFT topology validation cancelled".to_owned());
             }
-            if entry.reference == entry.parent_reference
+            if reference == entry.parent_reference
                 || entry.parent_reference > self.max_reference
                 || !self.index.entries.contains_key(&entry.parent_reference)
             {
-                pending.push(entry.reference);
+                pending.push(reference);
             }
         }
         if pending.is_empty() && self.count != 0 {
@@ -198,7 +230,7 @@ impl MftIndexBuilder {
         else {
             return Err("MFT snapshot contains duplicate references".to_owned());
         };
-        slot.insert(entry.map_name(|name| append_name(&mut self.names, name)));
+        slot.insert(StoredEntry::new(entry, &mut self.names));
         Ok(())
     }
 
@@ -208,15 +240,15 @@ impl MftIndexBuilder {
     ) -> Result<MftIndexV1, String> {
         self.names.shrink_to_fit();
         let mut children = BTreeMap::<u64, Vec<u64>>::new();
-        for (ordinal, entry) in self.entries.values().enumerate() {
+        for (ordinal, (&reference, entry)) in self.entries.iter().enumerate() {
             if ordinal % 4096 == 0 && cancelled() {
                 return Err("MFT index construction cancelled".to_owned());
             }
-            if entry.reference != entry.parent_reference {
+            if reference != entry.parent_reference {
                 children
                     .entry(entry.parent_reference)
                     .or_default()
-                    .push(entry.reference);
+                    .push(reference);
             }
         }
         let index = MftIndexV1 {
@@ -286,12 +318,12 @@ impl MftAggregateIndexV1 {
     ) -> Result<Self, String> {
         let roots = index
             .entries
-            .values()
-            .filter(|entry| {
-                entry.reference == entry.parent_reference
-                    || !index.entries.contains_key(&entry.parent_reference)
+            .iter()
+            .filter_map(|(&reference, entry)| {
+                (reference == entry.parent_reference
+                    || !index.entries.contains_key(&entry.parent_reference))
+                .then_some(reference)
             })
-            .map(|entry| entry.reference)
             .collect::<Vec<_>>();
         if roots.is_empty() && !index.entries.is_empty() {
             return Err("MFT aggregate index has no volume root".to_owned());
@@ -439,14 +471,14 @@ fn add_aggregate(target: &mut MftAggregateV1, source: MftAggregateV1) {
 impl MftIndexV1 {
     pub fn entries(&self) -> impl ExactSizeIterator<Item = MftEntryViewV1<'_>> {
         self.entries
-            .values()
-            .map(|entry| entry.map_name(|name| read_name(&self.names, name)))
+            .iter()
+            .map(|(&reference, entry)| entry.view(reference, &self.names))
     }
 
     pub fn entry(&self, reference: u64) -> Option<MftEntryViewV1<'_>> {
         self.entries
             .get(&reference)
-            .map(|entry| entry.map_name(|name| read_name(&self.names, name)))
+            .map(|entry| entry.view(reference, &self.names))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -473,17 +505,20 @@ impl MftIndexV1 {
         let mut children = BTreeMap::<u64, Vec<u64>>::new();
         let mut names = String::with_capacity(entries.values().map(|entry| entry.name.len()).sum());
         let mut stored = BTreeMap::new();
-        for (ordinal, (key, entry)) in entries.into_iter().enumerate() {
+        for (ordinal, (reference, entry)) in entries.into_iter().enumerate() {
             if ordinal % 4_096 == 0 && cancelled() {
                 return Err("MFT index construction cancelled".to_owned());
             }
-            if entry.reference != entry.parent_reference {
+            if reference != entry.reference {
+                return Err("MFT record reference does not match its index key".to_owned());
+            }
+            if reference != entry.parent_reference {
                 children
                     .entry(entry.parent_reference)
                     .or_default()
-                    .push(entry.reference);
+                    .push(reference);
             }
-            stored.insert(key, entry.map_name(|name| append_name(&mut names, &name)));
+            stored.insert(reference, StoredEntry::new(entry.as_view(), &mut names));
         }
         Ok(Self {
             entries: stored,
@@ -495,9 +530,7 @@ impl MftIndexV1 {
     }
 
     pub fn try_from_entries(entries: BTreeMap<u64, MftEntryV1>) -> Result<Self, String> {
-        let index = Self::from_entries(entries);
-        index.validate_topology()?;
-        Ok(index)
+        Self::try_from_entries_cancelled(entries, || false)
     }
 
     pub fn try_from_entries_cancelled(
@@ -698,8 +731,7 @@ impl MftIndexV1 {
                 };
                 self.entries.insert(
                     change.reference,
-                    MftEntryV1 {
-                        reference: change.reference,
+                    StoredEntry {
                         parent_reference: change.parent_reference,
                         name,
                         logical_bytes: change.logical_bytes,
@@ -1255,8 +1287,7 @@ pub fn read_volume_index_bounded(
                         };
                     if let Some(old) = entries.insert(
                         reference,
-                        MftEntryV1 {
-                            reference,
+                        StoredEntry {
                             parent_reference,
                             name,
                             logical_bytes,
@@ -1273,12 +1304,12 @@ pub fn read_volume_index_bounded(
         }
     }
     let mut children = BTreeMap::<u64, Vec<u64>>::new();
-    for entry in entries.values() {
-        if entry.reference != entry.parent_reference {
+    for (&reference, entry) in &entries {
+        if reference != entry.parent_reference {
             children
                 .entry(entry.parent_reference)
                 .or_default()
-                .push(entry.reference);
+                .push(reference);
         }
     }
     let mut index = MftIndexV1 {
@@ -1783,14 +1814,14 @@ mod tests {
             allocated_bytes: 0,
             is_directory: true,
         };
-        let mut forest = super::MftIndexBuilder::default();
+        let mut forest = MftIndexBuilder::default();
         for edge in [entry(1, 1), entry(2, 1), entry(3, 99), entry(4, 3)] {
             forest.push(edge).unwrap();
         }
         assert!(forest.push(entry(2, 3)).is_err());
         assert_eq!(forest.finish(|| false).unwrap().entries().len(), 4);
 
-        let mut cyclic = super::MftIndexBuilder::default();
+        let mut cyclic = MftIndexBuilder::default();
         for edge in [entry(1, 1), entry(2, 3), entry(3, 2), entry(4, 3)] {
             cyclic.push(edge).unwrap();
         }
@@ -1799,6 +1830,27 @@ mod tests {
                 .finish(|| false)
                 .unwrap_err()
                 .contains("disconnected cycle")
+        );
+    }
+
+    #[test]
+    fn owned_index_rejects_a_reference_that_differs_from_its_key() {
+        let reference = u64::MAX - 1;
+        let entry = MftEntryV1 {
+            reference,
+            parent_reference: reference,
+            name: "資料".to_owned(),
+            logical_bytes: 0,
+            allocated_bytes: 0,
+            is_directory: true,
+        };
+        let index =
+            MftIndexV1::try_from_entries(BTreeMap::from([(reference, entry.clone())])).unwrap();
+        assert_eq!(index.entry(reference), Some(entry.as_view()));
+        assert!(
+            MftIndexV1::try_from_entries(BTreeMap::from([(reference - 1, entry)]))
+                .unwrap_err()
+                .contains("index key")
         );
     }
 
@@ -1958,10 +2010,7 @@ mod tests {
         );
         let restored = read_index(&path).unwrap();
         std::fs::remove_file(path).unwrap();
-        assert_eq!(
-            restored.entry(42),
-            Some(entry.clone().map_name(|_| entry.name.as_str()))
-        );
+        assert_eq!(restored.entry(42), Some(entry.as_view()));
     }
 
     #[test]
