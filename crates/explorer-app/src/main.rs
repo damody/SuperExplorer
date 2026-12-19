@@ -139,7 +139,7 @@ fn run(
     diagnostics: &DiagnosticsSession,
     diagnostics_console: bool,
 ) -> anyhow::Result<()> {
-    let (plugin_dlls, open_in_tab_target) = parse_cli_arguments()?;
+    let (plugin_dlls, open_in_tab_target) = parse_cli_arguments(std::env::args_os().skip(1))?;
     let launch_session = if LaunchKind::classify(diagnostics_console, !plugin_dlls.is_empty())
         == LaunchKind::Ordinary
     {
@@ -151,11 +151,11 @@ fn run(
         .as_ref()
         .is_some_and(LaunchSession::is_repeated);
     if launch_session.is_some()
-        && let Some(raw_target) = &open_in_tab_target
+        && let Some(target) = &open_in_tab_target
     {
         if repeated_launch {
             let (location, selected_item) =
-                explorer_intercept::resolve_open_in_tab_request(raw_target);
+                explorer_intercept::resolve_open_in_tab_request(target.raw());
             if explorer_intercept::forward_tab_to_running_instance(location, selected_item) {
                 diagnostics.record_event("startup_forwarded_intercepted_tab", &[])?;
                 return Ok(());
@@ -166,7 +166,7 @@ fn run(
         // owner (closed, crashed, killed, signed out): open the folder in File
         // Explorer instead of starting SuperExplorer.
         #[cfg(windows)]
-        {
+        if let OpenTarget::DirectoryVerb(raw_target) = target {
             explorer_intercept::open_in_file_explorer_after_stale_verb(raw_target)?;
             diagnostics.record_event("startup_stale_verb_redirected", &[])?;
             return Ok(());
@@ -238,8 +238,9 @@ fn run(
             .as_ref()
             .is_some_and(|session| !session.is_repeated() || reuse_window),
     );
-    if let Some(raw_target) = &open_in_tab_target {
-        let (location, selected_item) = explorer_intercept::resolve_open_in_tab_request(raw_target);
+    if let Some(target) = &open_in_tab_target {
+        let (location, selected_item) =
+            explorer_intercept::resolve_open_in_tab_request(target.raw());
         explorer_intercept::enqueue_in_process_tab(location, selected_item);
     }
     if std::env::var_os("EXPLORER_VISUAL_FIXTURE").is_none()
@@ -268,8 +269,24 @@ fn run(
     Ok(())
 }
 
-fn parse_cli_arguments() -> anyhow::Result<(Vec<std::path::PathBuf>, Option<String>)> {
-    let mut arguments = std::env::args_os().skip(1);
+#[derive(Debug, Eq, PartialEq)]
+enum OpenTarget {
+    DirectoryVerb(String),
+    Reveal(String),
+}
+
+impl OpenTarget {
+    fn raw(&self) -> &str {
+        match self {
+            Self::DirectoryVerb(raw) | Self::Reveal(raw) => raw,
+        }
+    }
+}
+
+fn parse_cli_arguments(
+    arguments: impl IntoIterator<Item = std::ffi::OsString>,
+) -> anyhow::Result<(Vec<std::path::PathBuf>, Option<OpenTarget>)> {
+    let mut arguments = arguments.into_iter();
     let mut plugin_dlls = Vec::new();
     let mut open_in_tab = None;
 
@@ -281,21 +298,24 @@ fn parse_cli_arguments() -> anyhow::Result<(Vec<std::path::PathBuf>, Option<Stri
             let target = arguments
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("--open-in-tab requires a target path"))?;
-            open_in_tab = Some(target.to_string_lossy().into_owned());
+            open_in_tab = Some(OpenTarget::DirectoryVerb(
+                target.to_string_lossy().into_owned(),
+            ));
             continue;
         }
         let arg_lossy = argument.to_string_lossy();
         if arg_lossy.len() > 8
-            && (arg_lossy[..8].eq_ignore_ascii_case("/select,")
-                || arg_lossy[..8].eq_ignore_ascii_case("-select,"))
+            && arg_lossy.get(..8).is_some_and(|head| {
+                head.eq_ignore_ascii_case("/select,") || head.eq_ignore_ascii_case("-select,")
+            })
         {
-            open_in_tab = Some(arg_lossy.into_owned());
+            open_in_tab = Some(OpenTarget::Reveal(arg_lossy.into_owned()));
             continue;
         }
         // Linux file managers take the folder (or `file://` URI from a `.desktop` `%U`) directly.
         #[cfg(not(windows))]
         if !arg_lossy.starts_with('-') {
-            open_in_tab = Some(arg_lossy.into_owned());
+            open_in_tab = Some(OpenTarget::DirectoryVerb(arg_lossy.into_owned()));
             continue;
         }
         if argument != "--plugin-dll" {
@@ -312,4 +332,27 @@ fn parse_cli_arguments() -> anyhow::Result<(Vec<std::path::PathBuf>, Option<Stri
 
 fn diagnostics_console_requested() -> bool {
     std::env::args_os().any(|argument| argument == "--diagnostics-console")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn explicit_selection_and_directory_verb_are_distinct_launches() {
+        let reveal = r#"/SELECT,"D:下載區檔案.txt""#;
+        let (_, target) = parse_cli_arguments([OsString::from(reveal)]).unwrap();
+        assert_eq!(target, Some(OpenTarget::Reveal(reveal.to_owned())));
+        let folder = r"D:下載區";
+        let (_, target) =
+            parse_cli_arguments(["--open-in-tab", folder].map(OsString::from)).unwrap();
+        assert_eq!(target, Some(OpenTarget::DirectoryVerb(folder.to_owned())));
+    }
+
+    #[test]
+    fn non_ascii_argument_does_not_panic_in_select_prefix_recognition() {
+        let result = parse_cli_arguments([OsString::from("--下載區未知")]);
+        assert!(result.is_err());
+    }
 }

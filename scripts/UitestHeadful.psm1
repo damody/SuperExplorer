@@ -53,7 +53,8 @@ function Start-UitestExplorer {
         [switch]$UseCurrentProfile,
         [int]$TimeoutSeconds = 25,
         [string[]]$CargoFeatures = @(),
-        [hashtable]$AdditionalEnvironment = @{}
+        [hashtable]$AdditionalEnvironment = @{},
+        [string[]]$Arguments = @()
     )
     Initialize-UitestHeadful
     $workspace = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -72,6 +73,7 @@ function Start-UitestExplorer {
     if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) { throw "missing app executable: $executable" }
     New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
     $start = [Diagnostics.ProcessStartInfo]::new($executable)
+    foreach ($argument in $Arguments) { [void]$start.ArgumentList.Add($argument) }
     $start.WorkingDirectory = $workspace
     $start.UseShellExecute = $false
     if (-not $UseCurrentProfile) {
