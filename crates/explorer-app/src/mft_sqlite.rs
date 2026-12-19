@@ -282,11 +282,11 @@ impl MftSqliteStoreV1 {
         .map_err(|error| error.to_string())?;
         verify_integrity(&verify_connection)?;
         let verified = read_identity(&verify_connection)?;
-        let verified_index = load_index_from_connection(&verify_connection)?;
-        drop(verify_connection);
-        if verified != identity || verified_index.entries().len() != index.entries().len() {
+        if verified != identity {
             return Err("migration temporary verification mismatch".to_owned());
         }
+        verify_snapshot_rows(&verify_connection, index, &lifecycle_open)?;
+        drop(verify_connection);
         let canonical_still_exists = canonical.is_file();
         let companions_appeared = Self::canonical_members(canonical)[1..]
             .iter()
@@ -1375,6 +1375,56 @@ fn snapshot_entry<'a>(
     })
 }
 
+/// Verify the newly written store against the source snapshot without building
+/// a second in-memory index. Preserve topology admission on the source: equal
+/// rows give the durable candidate the same topology.
+fn verify_snapshot_rows(
+    connection: &Connection,
+    index: &MftIndexV1,
+    lifecycle_open: &impl Fn() -> bool,
+) -> Result<(), String> {
+    let expected = index.entries().len();
+    if expected > MAX_INDEX_ENTRIES {
+        return Err("MFT SQLite entry count exceeds the admission bound".to_owned());
+    }
+    index.validate_topology_cancelled(|| !lifecycle_open())?;
+    connection.set_limit(Limit::SQLITE_LIMIT_LENGTH, SQLITE_LENGTH_LIMIT_BYTES);
+    let mut statement = connection
+        .prepare(
+            "SELECT reference, parent_reference, name, length(CAST(name AS BLOB)), kind,
+                    logical_bytes, allocated_bytes
+                 FROM entries ORDER BY reference",
+        )
+        .map_err(|error| error.to_string())?;
+    let mut rows = statement.query([]).map_err(|error| error.to_string())?;
+    let mut visited = 0_usize;
+    let mut decoded_bytes = 0_usize;
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        if visited.is_multiple_of(4096) && !lifecycle_open() {
+            return Err("MFT SQLite lifecycle closed during snapshot verification".to_owned());
+        }
+        let name = snapshot_name(row)?;
+        if name.len() > MAX_ENTRY_NAME_BYTES {
+            return Err("MFT SQLite entry name exceeds the admission bound".to_owned());
+        }
+        decoded_bytes = decoded_bytes
+            .checked_add(49_usize.saturating_add(name.len()))
+            .ok_or_else(|| "MFT SQLite decoded size overflow".to_owned())?;
+        if decoded_bytes > MAX_INDEX_DECODED_BYTES {
+            return Err("MFT SQLite decoded size exceeds the admission bound".to_owned());
+        }
+        let actual = snapshot_entry(row, name)?;
+        if visited == expected || index.entry(actual.reference) != Some(actual) {
+            return Err("migration temporary verification mismatch".to_owned());
+        }
+        visited += 1;
+    }
+    if visited != expected {
+        return Err("migration temporary verification mismatch".to_owned());
+    }
+    Ok(())
+}
+
 fn load_index_from_connection(connection: &Connection) -> Result<MftIndexV1, String> {
     connection.set_limit(Limit::SQLITE_LIMIT_LENGTH, SQLITE_LENGTH_LIMIT_BYTES);
     let mut statement = connection
@@ -2055,6 +2105,68 @@ mod tests {
                 identity().cursor.journal_id,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn streaming_snapshot_verification_checks_row_contents_and_focus() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("C.mft.sqlite3");
+        let mut store = MftSqliteStoreV1::create(&path, root.path(), identity()).unwrap();
+        store
+            .commit_changes(
+                &[change(u64::MAX), change(10)],
+                next(1),
+                CommitFailurePointV1::None,
+            )
+            .unwrap();
+        let expected = store.load_index().unwrap();
+        verify_snapshot_rows(&store.connection, &expected, &|| true).unwrap();
+        assert!(verify_snapshot_rows(&store.connection, &expected, &|| false).is_err());
+        store
+            .connection
+            .execute(
+                "UPDATE entries SET name = 'changed' WHERE reference = ?1",
+                [encode_u64(u64::MAX)],
+            )
+            .unwrap();
+        assert_eq!(
+            store.entry_count().unwrap(),
+            expected.entries().len() as u64
+        );
+        assert!(verify_snapshot_rows(&store.connection, &expected, &|| true).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a read-only installed MFT database for isolated memory comparison"]
+    fn benchmark_installed_snapshot_verification() {
+        let letter = std::env::var("SUPEREXPLORER_MFT_VERIFY_BENCH_VOLUME")
+            .ok()
+            .and_then(|value| value.chars().next())
+            .expect("select an installed MFT volume");
+        let mode =
+            std::env::var("SUPEREXPLORER_MFT_VERIFY_BENCH_MODE").expect("select full or stream");
+        let mut connection = Connection::open_with_flags(
+            crate::mft_sqlite_path(letter),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let snapshot = connection.transaction().unwrap();
+        let expected = load_index_from_connection(&snapshot).unwrap();
+        let started = std::time::Instant::now();
+        match mode.as_str() {
+            "full" => {
+                let second = load_index_from_connection(&snapshot).unwrap();
+                assert_eq!(second.entries().len(), expected.entries().len());
+                std::hint::black_box(&second);
+            }
+            "stream" => verify_snapshot_rows(&snapshot, &expected, &|| true).unwrap(),
+            _ => panic!("unknown verification mode"),
+        }
+        println!(
+            "mode={mode} records={} verify_ms={}",
+            expected.entries().len(),
+            started.elapsed().as_millis()
         );
     }
 

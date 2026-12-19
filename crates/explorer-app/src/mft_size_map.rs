@@ -436,7 +436,7 @@ impl MftIndexV1 {
         self.validate_topology_cancelled(|| false)
     }
 
-    fn validate_topology_cancelled(
+    pub(crate) fn validate_topology_cancelled(
         &self,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<(), String> {
