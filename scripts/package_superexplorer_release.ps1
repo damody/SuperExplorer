@@ -1,7 +1,12 @@
-param()
+param([string]$OutputDirectory)
 
 $ErrorActionPreference = 'Stop'
 $workspaceRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$dist = if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
+    Join-Path $workspaceRoot 'dist'
+} else {
+    [IO.Path]::GetFullPath($OutputDirectory)
+}
 Push-Location $workspaceRoot
 try {
     # Scope admission to the application inputs; companion and test evidence are separate.
@@ -17,7 +22,6 @@ try {
     $commitTime = [DateTimeOffset]::Parse((git show -s --format=%cI HEAD).Trim())
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read commit timestamp.' }
     $version = '1.{0}.{1}.{2}' -f $commitTime.Year, $commitTime.Month, $commitTime.Day
-    $dist = Join-Path $workspaceRoot 'dist'
     $installerName = "SuperExplorer-Setup-$version-x64.exe"
     $installerPath = Join-Path $dist $installerName
     if (Test-Path -LiteralPath $installerPath) {
