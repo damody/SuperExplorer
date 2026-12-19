@@ -1,5 +1,10 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 通知區略過重複快照並處理主機重連
+
+- 通知快照與上次相同時，工作列略過畫面同步。只有通知歷史變動時，更新通知中心資料，系統匣圖示沿用目前排列。主機重連後會建立新的通知版本序列，可接受比舊主機低的版本。
+- 351 項單元測試通過。Windows 私有桌面用原生 `Shell_NotifyIcon` 新增和移除測試圖示，並只終止該次試用的通知主機。主機從 PID 58848 重啟為 57748，工作列接受新主機的快照，圖示可重新加入與移除。隔離驗證紀錄位於 `SuperDesktop/target/taskbar-notification-idle-d9bbd89e043742c9a61517af2057c559`。
+
 ## 2026-12-20 工作列時鐘同步與閒置複測
 
 - 工作列按 Windows 本機時間的秒界線取樣，收到校時通知或從睡眠恢復時會立即重新取樣。畫面仍顯示秒數。狀態主機只更新時間戳時，工作列略過該次畫面同步。系統面板開啟時仍在原有間隔處理控制項狀態。 [Windows 本機時間](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getlocaltime) [Windows 校時通知](https://learn.microsoft.com/en-us/windows/win32/sysinfo/wm-timechange)
