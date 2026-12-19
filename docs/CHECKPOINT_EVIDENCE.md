@@ -1,5 +1,9 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 SuperDesktop 虛擬桌面工作檢視
+
+- Windows 原生測試用獨立的頂層視窗確認可讀取桌面識別值及目前桌面的歸屬。回歸測試確認，其他桌面遮蔽的視窗仍可用於辨識桌面，當前桌面隱藏的視窗會排除。隔離的 `taskbar_settings_headful --surface task-view` 用兩個模擬桌面確認介面顯示視窗標題、目前桌面及視窗數量。模擬移動後更新兩側清單。真實跨桌面移動仍待實測。Windows 的公開介面支援查詢視窗歸屬與請求移動視窗，並未提供列舉或切換桌面的操作。[Windows IVirtualDesktopManager](https://learn.microsoft.com/en-us/windows/desktop/api/shobjidl_core/nn-shobjidl_core-ivirtualdesktopmanager)
+
 ## 2026-12-20 SuperDesktop 外觀設定頁
 
 - 在隔離的 Windows 設定視窗，從「跟隨 Windows」以滑鼠切到「淺色」，用 Enter 切到「深色」，再開啟高對比，畫面立即更新。關閉及重啟後仍顯示深色及高對比。三次變更將測試設定檔的修訂版從 11 更新至 14，也保留工作列對齊、列數及減少動態效果的設定。另將同一份設定交給 SuperDesktop 預覽，確認載入高對比並完成開始選單繪製。日誌與設定檔位於 `SuperDesktop/target/appearance-settings-6a0c6bedcdc84fe2a01db1054604717f`。
