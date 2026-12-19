@@ -20,6 +20,7 @@ const RESPONSE_STATUS_DETAILED_ERROR: u16 = 4;
 const ERROR_DETAIL_MAX_BYTES: usize = 3 * 1024;
 const DIAGNOSTICS_RESPONSE_BYTES: usize = 64;
 const DIAGNOSTICS_BREAKDOWN_RESPONSE_BYTES: usize = 64;
+const MEMORY_DIAGNOSTICS_RESPONSE_BYTES: usize = 40;
 const DURABILITY_DIAGNOSTICS_HEADER_BYTES: usize = 16;
 const DURABILITY_DIAGNOSTICS_RECORD_BYTES: usize = 144;
 const DURABILITY_DIAGNOSTICS_MAX_VOLUMES: usize = 26;
@@ -32,6 +33,7 @@ const REQUEST_KIND_DURABILITY_DIAGNOSTICS: u16 = 5;
 const REQUEST_KIND_FOLDER_PATH: u16 = 6;
 const REQUEST_KIND_HIERARCHY_PATH: u16 = 7;
 const REQUEST_KIND_FOLDER_BATCH_PATH: u16 = 8;
+const REQUEST_KIND_MEMORY_DIAGNOSTICS: u16 = 9;
 const REQUEST_PATH_MAX_BYTES: usize = 32 * 1024;
 const FOLDER_BATCH_MAX_ITEMS: usize = 256;
 const FOLDER_BATCH_ITEM_HEADER_BYTES: usize = 20;
@@ -106,6 +108,15 @@ pub struct MftCacheDiagnosticsV1 {
     pub volume_index_limit_bytes: Option<u64>,
     pub file_data_limit_bytes: Option<u64>,
     pub aggregate_limit_bytes: Option<u64>,
+    pub memory: Option<MftMemoryDiagnosticsV1>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MftMemoryDiagnosticsV1 {
+    pub live_volume_index_bytes: u64,
+    pub live_file_data_bytes: u64,
+    pub reserved_volume_index_bytes: u64,
+    pub reserved_file_data_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -813,6 +824,7 @@ pub fn query_diagnostics() -> Result<MftCacheDiagnosticsV1, String> {
         volume_index_limit_bytes: None,
         file_data_limit_bytes: None,
         aggregate_limit_bytes: None,
+        memory: None,
     };
     if let Ok(breakdown) = query_diagnostics_breakdown() {
         diagnostics.volume_index_bytes = Some(breakdown[0]);
@@ -942,6 +954,18 @@ fn query_diagnostics_breakdown() -> Result<[u64; 7], String> {
         return Err("MFT diagnostics breakdown is unavailable".to_owned());
     }
     Ok([8, 16, 24, 32, 40, 48, 56].map(|offset| read_u64(&response, offset).unwrap_or_default()))
+}
+
+pub fn query_memory_diagnostics() -> Result<MftMemoryDiagnosticsV1, String> {
+    let mut request = [0_u8; REQUEST_BYTES];
+    request[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+    request[4..6].copy_from_slice(&SCHEMA.to_le_bytes());
+    request[18..20].copy_from_slice(&REQUEST_KIND_MEMORY_DIAGNOSTICS.to_le_bytes());
+    let pipe = connect(2)?;
+    write_all(pipe.0, &request)?;
+    let mut response = [0_u8; MEMORY_DIAGNOSTICS_RESPONSE_BYTES];
+    read_exact(pipe.0, &mut response, || false, CONTROL_RESPONSE_TIMEOUT)?;
+    decode_memory_diagnostics_response(&response)
 }
 
 /// Names the usual cause so a field log identifies it without a Win32 lookup.
@@ -1132,6 +1156,14 @@ pub fn serve_queries(
             }
             if valid && request_kind == Some(REQUEST_KIND_DIAGNOSTICS_BREAKDOWN) {
                 let response = encode_diagnostics_breakdown_response(diagnostics());
+                let _ = write_all(pipe.0, &response);
+                wait_for_client_close(pipe.0, &stopped);
+                let _ = unsafe { DisconnectNamedPipe(pipe.0) };
+                continue;
+            }
+            if valid && request_kind == Some(REQUEST_KIND_MEMORY_DIAGNOSTICS) {
+                let response =
+                    encode_memory_diagnostics_response(diagnostics().ok().and_then(|d| d.memory));
                 let _ = write_all(pipe.0, &response);
                 wait_for_client_close(pipe.0, &stopped);
                 let _ = unsafe { DisconnectNamedPipe(pipe.0) };
@@ -1560,6 +1592,44 @@ fn encode_diagnostics_breakdown_response(
     bytes
 }
 
+fn encode_memory_diagnostics_response(
+    memory: Option<MftMemoryDiagnosticsV1>,
+) -> [u8; MEMORY_DIAGNOSTICS_RESPONSE_BYTES] {
+    let mut bytes = [0_u8; MEMORY_DIAGNOSTICS_RESPONSE_BYTES];
+    bytes[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+    bytes[4..6].copy_from_slice(&SCHEMA.to_le_bytes());
+    let Some(memory) = memory else {
+        bytes[6..8].copy_from_slice(&1_u16.to_le_bytes());
+        return bytes;
+    };
+    for (offset, value) in [
+        (8, memory.live_volume_index_bytes),
+        (16, memory.live_file_data_bytes),
+        (24, memory.reserved_volume_index_bytes),
+        (32, memory.reserved_file_data_bytes),
+    ] {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+fn decode_memory_diagnostics_response(
+    bytes: &[u8; MEMORY_DIAGNOSTICS_RESPONSE_BYTES],
+) -> Result<MftMemoryDiagnosticsV1, String> {
+    if read_u32(bytes, 0) != Some(MAGIC)
+        || read_u16(bytes, 4) != Some(SCHEMA)
+        || read_u16(bytes, 6) != Some(0)
+    {
+        return Err("MFT live/reserved memory diagnostics are unavailable".to_owned());
+    }
+    Ok(MftMemoryDiagnosticsV1 {
+        live_volume_index_bytes: read_u64(bytes, 8).unwrap_or_default(),
+        live_file_data_bytes: read_u64(bytes, 16).unwrap_or_default(),
+        reserved_volume_index_bytes: read_u64(bytes, 24).unwrap_or_default(),
+        reserved_file_data_bytes: read_u64(bytes, 32).unwrap_or_default(),
+    })
+}
+
 fn encode_diagnostics_response(
     result: Result<MftCacheDiagnosticsV1, String>,
 ) -> [u8; DIAGNOSTICS_RESPONSE_BYTES] {
@@ -1959,6 +2029,7 @@ mod tests {
             volume_index_limit_bytes: Some(13),
             file_data_limit_bytes: Some(14),
             aggregate_limit_bytes: Some(15),
+            memory: None,
         };
         let bytes = encode_diagnostics_response(Ok(expected));
         assert_eq!(bytes.len(), DIAGNOSTICS_RESPONSE_BYTES);
@@ -1976,6 +2047,26 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("path")
         );
+    }
+
+    #[test]
+    fn memory_diagnostics_requires_success_status() {
+        let memory = MftMemoryDiagnosticsV1 {
+            live_volume_index_bytes: 1,
+            live_file_data_bytes: 2,
+            reserved_volume_index_bytes: 3,
+            reserved_file_data_bytes: 4,
+        };
+        let frame = encode_memory_diagnostics_response(Some(memory));
+        assert_eq!(decode_memory_diagnostics_response(&frame), Ok(memory));
+        assert!(
+            decode_memory_diagnostics_response(&encode_memory_diagnostics_response(None)).is_err()
+        );
+        let legacy = encode_response(Err("unknown request kind".to_owned()));
+        let prefix = legacy[..MEMORY_DIAGNOSTICS_RESPONSE_BYTES]
+            .try_into()
+            .unwrap();
+        assert!(decode_memory_diagnostics_response(prefix).is_err());
     }
 
     #[test]
@@ -2196,6 +2287,12 @@ mod tests {
         let maximum_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let server_active_queries = Arc::clone(&active_queries);
         let server_maximum_queries = Arc::clone(&maximum_queries);
+        let memory = MftMemoryDiagnosticsV1 {
+            live_volume_index_bytes: 1_024,
+            live_file_data_bytes: 2_048,
+            reserved_volume_index_bytes: 4_096,
+            reserved_file_data_bytes: 8_192,
+        };
         let server = std::thread::spawn(move || {
             let calls = std::sync::atomic::AtomicU8::new(0);
             serve_queries(
@@ -2242,7 +2339,12 @@ mod tests {
                     })
                 },
                 |_, _, _| Err("not used".to_owned()),
-                || Ok(MftCacheDiagnosticsV1::default()),
+                || {
+                    Ok(MftCacheDiagnosticsV1 {
+                        memory: Some(memory),
+                        ..MftCacheDiagnosticsV1::default()
+                    })
+                },
                 || Ok(Vec::new()),
                 Ok,
             );
@@ -2275,6 +2377,7 @@ mod tests {
         };
         assert_eq!(result.logical_bytes, 1_250);
         assert_eq!(result.file_count, 7);
+        assert_eq!(query_memory_diagnostics(), Ok(memory));
 
         let fixture =
             std::env::temp_dir().join(format!("superexplorer-mft-batch-{}", std::process::id()));

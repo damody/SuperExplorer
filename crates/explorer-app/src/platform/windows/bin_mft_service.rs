@@ -1,6 +1,5 @@
 //! Privileged, read-only NTFS index refresher installed as a Windows service.
 
-
 use explorer_mft::{
     mft_focus, mft_journal, mft_migration, mft_persistence, mft_query, mft_runtime, mft_size_map,
     mft_sqlite,
@@ -2269,6 +2268,18 @@ impl ServiceFolderAggregateCacheV1 {
             volume_index_limit_bytes: Some(u64::from(self.limits.volume_index_mb) * 1024 * 1024),
             file_data_limit_bytes: Some(u64::from(self.limits.file_data_mb) * 1024 * 1024),
             aggregate_limit_bytes: Some(u64::from(self.limits.aggregate_mb) * 1024 * 1024),
+            memory: Some(mft_query::MftMemoryDiagnosticsV1 {
+                live_volume_index_bytes: volume_index_bytes.try_into().unwrap_or(u64::MAX),
+                live_file_data_bytes: file_data_bytes.try_into().unwrap_or(u64::MAX),
+                reserved_volume_index_bytes: budgets
+                    .reserved_volume_bytes
+                    .try_into()
+                    .unwrap_or(u64::MAX),
+                reserved_file_data_bytes: budgets
+                    .reserved_file_bytes
+                    .try_into()
+                    .unwrap_or(u64::MAX),
+            }),
         })
     }
     fn enforce_structure_limits(&mut self) {
@@ -4728,6 +4739,58 @@ mod tests {
     }
 
     #[test]
+    fn memory_diagnostics_separate_live_estimates_from_scratch_budget() {
+        let index = fixture(64);
+        let used = index.memory_breakdown();
+        let live = Arc::new(Mutex::new(HashMap::from([(
+            'D',
+            mft_runtime::VolumeMemoryRuntimeV1::new(
+                index,
+                mft_persistence::JournalCursorV1 {
+                    journal_id: 2,
+                    next_usn: 3,
+                    generation: 4,
+                },
+            ),
+        )])));
+        let budgets = Arc::new(Mutex::new(LiveBudgetStateV1::default()));
+        let reservation =
+            reserve_live_scratch_locked(&mut budgets.lock().unwrap(), &budgets, 128, 256).unwrap();
+        let cache = ServiceFolderAggregateCacheV1::default();
+        let diagnostics = cache.diagnostics(0, &live, &budgets).unwrap();
+        let memory = diagnostics.memory.unwrap();
+        assert_eq!(
+            memory.live_volume_index_bytes,
+            used.volume_index_bytes as u64
+        );
+        assert_eq!(memory.live_file_data_bytes, used.file_data_bytes as u64);
+        assert_eq!(memory.reserved_volume_index_bytes, 128);
+        assert_eq!(memory.reserved_file_data_bytes, 256);
+        assert_eq!(
+            diagnostics.volume_index_bytes,
+            Some(memory.live_volume_index_bytes + 128)
+        );
+        assert_eq!(
+            diagnostics.file_data_bytes,
+            Some(memory.live_file_data_bytes + 256)
+        );
+
+        drop(reservation);
+        let after = cache
+            .diagnostics(0, &live, &budgets)
+            .unwrap()
+            .memory
+            .unwrap();
+        assert_eq!(
+            after.live_volume_index_bytes,
+            memory.live_volume_index_bytes
+        );
+        assert_eq!(after.live_file_data_bytes, memory.live_file_data_bytes);
+        assert_eq!(after.reserved_volume_index_bytes, 0);
+        assert_eq!(after.reserved_file_data_bytes, 0);
+    }
+
+    #[test]
     fn active_volume_swap_preserves_cursors_and_persisted_store() {
         let root = temporary_root("active-volume-sqlite-retention");
         let sqlite = root.join("D.mft.sqlite3");
@@ -5398,6 +5461,25 @@ pub(crate) fn main() {
             ),
             Err(error) => {
                 eprintln!("MFT folder query failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if arguments
+        .iter()
+        .any(|argument| argument == "--memory-diagnostics")
+    {
+        match mft_query::query_memory_diagnostics() {
+            Ok(memory) => println!(
+                "live_volume_index_bytes={} live_file_data_bytes={} reserved_volume_index_bytes={} reserved_file_data_bytes={}",
+                memory.live_volume_index_bytes,
+                memory.live_file_data_bytes,
+                memory.reserved_volume_index_bytes,
+                memory.reserved_file_data_bytes,
+            ),
+            Err(error) => {
+                eprintln!("{error}");
                 std::process::exit(1);
             }
         }

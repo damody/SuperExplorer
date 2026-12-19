@@ -2,13 +2,14 @@ param(
     [Parameter(Mandatory)][string]$Phase,
     [Parameter(Mandatory)][string]$OutputPath,
     [ValidateRange(1, 600)][int]$SampleCount = 3,
-    [ValidateRange(1, 600)][int]$IntervalSeconds = 2
+    [ValidateRange(1, 600)][int]$IntervalSeconds = 2,
+    [switch]$IncludeServiceMemoryBreakdown
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-function Read-MftDiagnostics([byte]$Kind) {
+function Read-MftDiagnostics([byte]$Kind, [int]$ResponseBytes = 64) {
     $pipe = [IO.Pipes.NamedPipeClientStream]::new(
         '.', 'SuperExplorerMftFolderSizeV1',
         [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous
@@ -22,7 +23,7 @@ function Read-MftDiagnostics([byte]$Kind) {
         $request[18] = $Kind
         $pipe.Write($request, 0, $request.Length)
 
-        $response = [byte[]]::new(64)
+        $response = [byte[]]::new($ResponseBytes)
         $offset = 0
         while ($offset -lt $response.Length) {
             $read = $pipe.ReadAsync(
@@ -102,6 +103,21 @@ $samples = @(for ($sample = 0; $sample -lt $SampleCount; $sample++) {
     } catch {
         $diagnosticsError = $_.Exception.Message
     }
+    $memory = $null
+    $memoryError = $null
+    if ($IncludeServiceMemoryBreakdown) {
+        try {
+            $frame = Read-MftDiagnostics 9 40
+            $memory = [ordered]@{
+                live_volume_index_estimated_bytes = [BitConverter]::ToUInt64($frame, 8)
+                live_file_names_estimated_bytes = [BitConverter]::ToUInt64($frame, 16)
+                reserved_volume_index_bytes = [BitConverter]::ToUInt64($frame, 24)
+                reserved_file_names_bytes = [BitConverter]::ToUInt64($frame, 32)
+            }
+        } catch {
+            $memoryError = $_.Exception.Message
+        }
+    }
     $processes = @(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter (
         "Name LIKE 'SuperExplorer%' OR Name LIKE 'Everything#%' OR Name = 'Everything' " +
         "OR Name LIKE 'explorer-extension-%'"
@@ -115,12 +131,17 @@ $samples = @(for ($sample = 0; $sample -lt $SampleCount; $sample++) {
             peak_working_set_bytes = $_.WorkingSetPeak
         }
     })
-    [ordered]@{
+    $entry = [ordered]@{
         sampled_at = [DateTimeOffset]::UtcNow.ToString('o')
         processes = $processes
         mft = $diag
         diagnostics_error = $diagnosticsError
     }
+    if ($IncludeServiceMemoryBreakdown) {
+        $entry.mft_service_memory = $memory
+        $entry.mft_service_memory_error = $memoryError
+    }
+    $entry
     if ($sample + 1 -lt $SampleCount) { Start-Sleep -Seconds $IntervalSeconds }
 })
 
