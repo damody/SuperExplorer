@@ -3118,10 +3118,6 @@ fn watch_volume_memory(
                         if candidate_allowance == 0 {
                             return Err("MFT persisted prune has no atomic allowance".to_owned());
                         }
-                        let mut partial = (*snapshot).clone();
-                        partial.trim_persisted_to_bytes(
-                            (candidate_allowance / 4).try_into().unwrap_or(usize::MAX),
-                        );
                         begin_persistence_attempt(&mut schedule, &focus_leases)?;
                         mft_sqlite::MftSqliteStoreV1::prune_persisted_store_focused_linearized(
                             &sqlite_path,
@@ -3132,7 +3128,7 @@ fn watch_volume_memory(
                                 cursor,
                                 complete: false,
                             },
-                            &partial,
+                            &snapshot,
                             candidate_allowance,
                             &LIFECYCLE_BARRIER,
                             || {

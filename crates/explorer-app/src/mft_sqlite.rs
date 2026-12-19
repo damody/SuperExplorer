@@ -14,7 +14,7 @@ use rusqlite::{
 use crate::{
     mft_journal::{MftChangeKindV2, MftChangeV2, PENDING_CHANGE_LIMIT, VolumeIdentityV2},
     mft_persistence::{JournalCursorV1, LifecycleBarrierV1},
-    mft_size_map::{MftAggregateV1, MftEntryViewV1, MftIndexBuilder, MftIndexV1},
+    mft_size_map::{MftAggregateV1, MftEntryViewV1, MftIndexBuilder, MftIndexV1, MftSnapshot},
 };
 
 const SCHEMA_VERSION: i64 = 1;
@@ -123,7 +123,7 @@ impl MftSqliteStoreV1 {
             canonical,
             fixed_root,
             identity,
-            index,
+            index.snapshot(),
             MigrationFailurePointV1::None,
             false,
             None,
@@ -137,6 +137,30 @@ impl MftSqliteStoreV1 {
         fixed_root: &Path,
         identity: StoreIdentityV1,
         index: &MftIndexV1,
+        replace_existing: bool,
+        max_candidate_bytes: u64,
+        barrier: &LifecycleBarrierV1,
+        focused_now: impl Fn() -> bool + Sync,
+    ) -> Result<Self, String> {
+        Self::snapshot_focused_bounded_view(
+            temporary,
+            canonical,
+            fixed_root,
+            identity,
+            index.snapshot(),
+            replace_existing,
+            max_candidate_bytes,
+            barrier,
+            focused_now,
+        )
+    }
+
+    fn snapshot_focused_bounded_view(
+        temporary: &Path,
+        canonical: &Path,
+        fixed_root: &Path,
+        identity: StoreIdentityV1,
+        index: MftSnapshot<'_>,
         replace_existing: bool,
         max_candidate_bytes: u64,
         barrier: &LifecycleBarrierV1,
@@ -168,7 +192,7 @@ impl MftSqliteStoreV1 {
         canonical: &Path,
         fixed_root: &Path,
         identity: StoreIdentityV1,
-        index: &MftIndexV1,
+        index: MftSnapshot<'_>,
         failure: MigrationFailurePointV1,
         replace_existing: bool,
         max_candidate_bytes: Option<u64>,
@@ -404,8 +428,7 @@ impl MftSqliteStoreV1 {
             if failure == MigrationFailurePointV1::PostVerify {
                 return Err("injected migration post-verify failure".into());
             }
-            if store.identity() != identity || store.entry_count()? != index.entries().len() as u64
-            {
+            if store.identity() != identity || store.entry_count()? != index.len() as u64 {
                 return Err("promoted MFT SQLite verification mismatch".to_owned());
             }
             if max_candidate_bytes.is_some_and(|limit| {
@@ -1056,6 +1079,9 @@ impl MftSqliteStoreV1 {
         focused_now: impl Fn() -> bool + Sync,
     ) -> Result<Self, String> {
         validate_store_path(canonical, fixed_root)?;
+        if identity.complete {
+            return Err("MFT persisted eviction requires an incomplete identity".to_owned());
+        }
         if incomplete_marker.parent() != Some(fixed_root)
             || incomplete_marker
                 .extension()
@@ -1101,12 +1127,14 @@ impl MftSqliteStoreV1 {
                 .and_then(|name| name.to_str())
                 .ok_or_else(|| "MFT SQLite canonical filename is invalid".to_owned())?
         ));
-        Self::snapshot_focused_bounded_linearized(
+        Self::snapshot_focused_bounded_view(
             &temporary,
             canonical,
             fixed_root,
             identity,
-            index,
+            // Use the same conservative serialized estimate as the previous
+            // eviction path, below the SQLite page and journal allowance.
+            index.persisted_snapshot((max_candidate_bytes / 4).try_into().unwrap_or(usize::MAX)),
             true,
             max_candidate_bytes,
             barrier,
@@ -1149,7 +1177,7 @@ fn validate_migration_temp_path(
 
 fn install_migration_entries_guarded(
     connection: &Connection,
-    index: &MftIndexV1,
+    index: MftSnapshot<'_>,
     lifecycle_open: &impl Fn() -> bool,
 ) -> Result<(), String> {
     let transaction = connection
@@ -1380,14 +1408,14 @@ fn snapshot_entry<'a>(
 /// rows give the durable candidate the same topology.
 fn verify_snapshot_rows(
     connection: &Connection,
-    index: &MftIndexV1,
+    index: MftSnapshot<'_>,
     lifecycle_open: &impl Fn() -> bool,
 ) -> Result<(), String> {
-    let expected = index.entries().len();
+    let expected = index.len();
     if expected > MAX_INDEX_ENTRIES {
         return Err("MFT SQLite entry count exceeds the admission bound".to_owned());
     }
-    index.validate_topology_cancelled(|| !lifecycle_open())?;
+    index.validate_topology(|| !lifecycle_open())?;
     connection.set_limit(Limit::SQLITE_LIMIT_LENGTH, SQLITE_LENGTH_LIMIT_BYTES);
     let mut statement = connection
         .prepare(
@@ -2121,8 +2149,8 @@ mod tests {
             )
             .unwrap();
         let expected = store.load_index().unwrap();
-        verify_snapshot_rows(&store.connection, &expected, &|| true).unwrap();
-        assert!(verify_snapshot_rows(&store.connection, &expected, &|| false).is_err());
+        verify_snapshot_rows(&store.connection, expected.snapshot(), &|| true).unwrap();
+        assert!(verify_snapshot_rows(&store.connection, expected.snapshot(), &|| false).is_err());
         store
             .connection
             .execute(
@@ -2134,7 +2162,61 @@ mod tests {
             store.entry_count().unwrap(),
             expected.entries().len() as u64
         );
-        assert!(verify_snapshot_rows(&store.connection, &expected, &|| true).is_err());
+        assert!(verify_snapshot_rows(&store.connection, expected.snapshot(), &|| true).is_err());
+    }
+
+    #[test]
+    fn persisted_prefix_writer_preserves_the_incomplete_cursor_and_rows() {
+        let root = TempDir::new().unwrap();
+        let canonical = root.path().join("C.mft.sqlite3");
+        let temporary = root.path().join("C.mft.sqlite3.migration-tmp");
+        let index = MftIndexV1::from_entries(BTreeMap::from([
+            (
+                5,
+                MftEntryV1 {
+                    reference: 5,
+                    parent_reference: 5,
+                    name: "root".to_owned(),
+                    logical_bytes: 0,
+                    allocated_bytes: 0,
+                    is_directory: true,
+                },
+            ),
+            (
+                9,
+                MftEntryV1 {
+                    reference: 9,
+                    parent_reference: 5,
+                    name: "pruned".to_owned(),
+                    logical_bytes: 8,
+                    allocated_bytes: 4096,
+                    is_directory: false,
+                },
+            ),
+        ]));
+        let identity = StoreIdentityV1 {
+            complete: false,
+            ..identity()
+        };
+        let store = MftSqliteStoreV1::migrate_snapshot_injected(
+            &temporary,
+            &canonical,
+            root.path(),
+            identity,
+            index.persisted_snapshot(17 + 37 + 4),
+            MigrationFailurePointV1::None,
+            false,
+            None,
+            None,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(store.identity(), identity);
+        let loaded = store.load_index().unwrap();
+        assert_eq!(loaded.entries().len(), 1);
+        assert_eq!(loaded.entry(5), index.entry(5));
+        assert!(loaded.entry(9).is_none());
+        assert!(index.entry(9).is_some());
     }
 
     #[test]
@@ -2160,7 +2242,16 @@ mod tests {
                 assert_eq!(second.entries().len(), expected.entries().len());
                 std::hint::black_box(&second);
             }
-            "stream" => verify_snapshot_rows(&snapshot, &expected, &|| true).unwrap(),
+            "stream" => verify_snapshot_rows(&snapshot, expected.snapshot(), &|| true).unwrap(),
+            "prune-clone" => {
+                let copy = expected.clone();
+                std::hint::black_box(&copy);
+            }
+            "prune-view" => {
+                let prefix = expected.persisted_snapshot(32 * 1024 * 1024);
+                assert!(prefix.len() < expected.snapshot().len());
+                std::hint::black_box(prefix);
+            }
             _ => panic!("unknown verification mode"),
         }
         println!(
@@ -2741,7 +2832,7 @@ mod tests {
                     &canonical,
                     root.path(),
                     identity(),
-                    &index,
+                    index.snapshot(),
                     failure,
                     false,
                     None,
@@ -2808,7 +2899,7 @@ mod tests {
                     &canonical,
                     root.path(),
                     candidate_identity,
-                    &candidate,
+                    candidate.snapshot(),
                     failure,
                     true,
                     None,

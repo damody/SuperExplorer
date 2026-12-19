@@ -93,6 +93,74 @@ pub struct MftIndexV1 {
     memory_cache: std::sync::OnceLock<MftIndexMemoryBreakdownV1>,
 }
 
+/// An immutable contiguous prefix of the reference-ordered volume records.
+/// Durable eviction can write this view while the live index stays available.
+#[derive(Clone, Copy)]
+pub(crate) struct MftSnapshot<'a> {
+    index: &'a MftIndexV1,
+    max_reference: u64,
+    count: usize,
+}
+
+impl<'a> MftSnapshot<'a> {
+    pub(crate) fn len(self) -> usize {
+        self.count
+    }
+
+    pub(crate) fn entries(self) -> impl Iterator<Item = MftEntryViewV1<'a>> {
+        self.index.entries().take(self.count)
+    }
+
+    pub(crate) fn entry(self, reference: u64) -> Option<MftEntryViewV1<'a>> {
+        (reference <= self.max_reference)
+            .then(|| self.index.entry(reference))
+            .flatten()
+    }
+
+    pub(crate) fn validate_topology(
+        self,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<(), String> {
+        let mut roots = Vec::new();
+        for (ordinal, entry) in self.index.entries.values().take(self.count).enumerate() {
+            if ordinal % 4096 == 0 && cancelled() {
+                return Err("MFT topology validation cancelled".to_owned());
+            }
+            if entry.reference == entry.parent_reference
+                || entry.parent_reference > self.max_reference
+                || !self.index.entries.contains_key(&entry.parent_reference)
+            {
+                roots.push(entry.reference);
+            }
+        }
+        if roots.is_empty() && self.count != 0 {
+            return Err("MFT index contains no rooted topology".to_owned());
+        }
+        let mut visited = HashSet::with_capacity(self.count);
+        let mut pending = roots;
+        while let Some(reference) = pending.pop() {
+            if visited.len() % 4096 == 0 && cancelled() {
+                return Err("MFT topology validation cancelled".to_owned());
+            }
+            if !visited.insert(reference) {
+                return Err("MFT index contains a cyclic or multiply-parented topology".to_owned());
+            }
+            if let Some(children) = self.index.children.get(&reference) {
+                pending.extend(
+                    children
+                        .iter()
+                        .copied()
+                        .filter(|child| *child <= self.max_reference),
+                );
+            }
+        }
+        if visited.len() != self.count {
+            return Err("MFT index contains a disconnected cycle".to_owned());
+        }
+        Ok(())
+    }
+}
+
 impl Clone for MftIndexV1 {
     fn clone(&self) -> Self {
         // Arena and child list capacities can differ in the copy.
@@ -438,71 +506,42 @@ impl MftIndexV1 {
 
     pub(crate) fn validate_topology_cancelled(
         &self,
-        mut cancelled: impl FnMut() -> bool,
+        cancelled: impl FnMut() -> bool,
     ) -> Result<(), String> {
-        let mut roots = Vec::new();
-        for (ordinal, entry) in self.entries.values().enumerate() {
-            if ordinal % 4_096 == 0 && cancelled() {
-                return Err("MFT topology validation cancelled".to_owned());
-            }
-            if entry.reference == entry.parent_reference
-                || !self.entries.contains_key(&entry.parent_reference)
-            {
-                roots.push(entry.reference);
-            }
-        }
-        if roots.is_empty() && !self.entries.is_empty() {
-            return Err("MFT index contains no rooted topology".to_owned());
-        }
-        let mut visited = HashSet::with_capacity(self.entries.len());
-        let mut pending = roots;
-        while let Some(reference) = pending.pop() {
-            if visited.len() % 4_096 == 0 && cancelled() {
-                return Err("MFT topology validation cancelled".to_owned());
-            }
-            if !visited.insert(reference) {
-                return Err("MFT index contains a cyclic or multiply-parented topology".to_owned());
-            }
-            if let Some(children) = self.children.get(&reference) {
-                pending.extend(children.iter().copied());
-            }
-        }
-        if visited.len() != self.entries.len() {
-            return Err("MFT index contains a disconnected cycle".to_owned());
-        }
-        Ok(())
+        self.snapshot().validate_topology(cancelled)
     }
-    pub(crate) fn serialized_bytes(&self) -> usize {
-        17_usize.saturating_add(
-            self.entries
-                .values()
-                .map(|entry| 37_usize.saturating_add(entry.name.len))
-                .sum::<usize>(),
-        )
+
+    pub(crate) fn snapshot(&self) -> MftSnapshot<'_> {
+        MftSnapshot {
+            index: self,
+            max_reference: u64::MAX,
+            count: self.entries.len(),
+        }
     }
 
     pub fn projected_aggregate_bytes(&self) -> usize {
         estimate_btree_bytes::<u64, MftAggregateV1>(self.entries.len())
     }
 
-    /// Persisted records are individually removable acceleration data. Keep
-    /// one indivisible record even when it alone exceeds the configured cap.
-    pub fn trim_persisted_to_bytes(&mut self, limit: usize) -> bool {
-        self.memory_cache.take();
-        let mut trimmed = false;
-        while self.serialized_bytes() > limit && self.entries.len() > 1 {
-            let Some(reference) = self.entries.keys().next_back().copied() else {
+    /// Selects the same prefix as removing the highest references until the
+    /// serialized estimate fits. A non-empty index retains at least one row.
+    pub(crate) fn persisted_snapshot(&self, limit: usize) -> MftSnapshot<'_> {
+        let mut snapshot = MftSnapshot {
+            index: self,
+            max_reference: 0,
+            count: 0,
+        };
+        let mut remaining = limit.saturating_sub(17);
+        for (&reference, entry) in &self.entries {
+            let bytes = 37_usize.saturating_add(entry.name.len);
+            if snapshot.count != 0 && bytes > remaining {
                 break;
-            };
-            self.remove_entry(reference);
-            self.children.remove(&reference);
-            for children in self.children.values_mut() {
-                children.retain(|child| *child != reference);
             }
-            trimmed = true;
+            remaining = remaining.saturating_sub(bytes);
+            snapshot.max_reference = reference;
+            snapshot.count += 1;
         }
-        self.compact_names_if_needed();
-        trimmed
+        snapshot
     }
 
     pub fn trim_file_data_to_bytes(&mut self, limit: usize) -> bool {
@@ -1540,6 +1579,47 @@ mod tests {
     }
 
     #[test]
+    fn persisted_snapshot_keeps_lowest_references_without_removing_live_entries() {
+        let entry = |reference, parent_reference, name: &str| MftEntryV1 {
+            reference,
+            parent_reference,
+            name: name.to_owned(),
+            logical_bytes: reference,
+            allocated_bytes: reference,
+            is_directory: true,
+        };
+        let index = MftIndexV1::from_entries(BTreeMap::from([
+            (5, entry(5, 5, "root")),
+            (9, entry(9, u64::MAX, "child")),
+            (u64::MAX, entry(u64::MAX, 5, "later")),
+        ]));
+        let before = index.memory_breakdown();
+        let prefix = index.persisted_snapshot(17 + 37 + 4 + 37 + 5);
+        assert_eq!(
+            prefix
+                .entries()
+                .map(|entry| entry.reference)
+                .collect::<Vec<_>>(),
+            [5, 9]
+        );
+        // A retained entry whose parent was removed becomes a root in the incomplete view.
+        prefix.validate_topology(|| false).unwrap();
+        assert!(prefix.entry(u64::MAX).is_none());
+        assert_eq!(
+            index
+                .persisted_snapshot(0)
+                .entries()
+                .next()
+                .unwrap()
+                .reference,
+            5
+        );
+        assert_eq!(index.snapshot().len(), 3);
+        assert_eq!(index.entry(u64::MAX).unwrap().name, "later");
+        assert_eq!(index.memory_breakdown(), before);
+    }
+
+    #[test]
     fn incremental_memory_matches_full_measurement_after_mutations_and_clones() {
         use crate::mft_journal::{MftChangeKindV2, MftChangeV2};
         let mut index = budget_fixture(128);
@@ -1567,8 +1647,6 @@ mod tests {
         index.trim_file_data_to_bytes(64);
         assert_eq!(index.memory_breakdown(), index.measure_memory());
         index.trim_volume_index_to_bytes(4096);
-        assert_eq!(index.memory_breakdown(), index.measure_memory());
-        index.trim_persisted_to_bytes(128);
         assert_eq!(index.memory_breakdown(), index.measure_memory());
     }
 
