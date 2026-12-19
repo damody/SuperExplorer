@@ -117,11 +117,17 @@ impl<'a> MftSnapshot<'a> {
             .flatten()
     }
 
-    pub(crate) fn validate_topology(
+    pub(crate) fn validate_topology(self, cancelled: impl FnMut() -> bool) -> Result<(), String> {
+        let mut visited = HashSet::with_capacity(self.count);
+        self.walk_topology(cancelled, |reference| visited.insert(reference))
+    }
+
+    fn walk_topology(
         self,
         mut cancelled: impl FnMut() -> bool,
+        mut first_visit: impl FnMut(u64) -> bool,
     ) -> Result<(), String> {
-        let mut roots = Vec::new();
+        let mut pending = Vec::new();
         for (ordinal, entry) in self.index.entries.values().take(self.count).enumerate() {
             if ordinal % 4096 == 0 && cancelled() {
                 return Err("MFT topology validation cancelled".to_owned());
@@ -130,21 +136,21 @@ impl<'a> MftSnapshot<'a> {
                 || entry.parent_reference > self.max_reference
                 || !self.index.entries.contains_key(&entry.parent_reference)
             {
-                roots.push(entry.reference);
+                pending.push(entry.reference);
             }
         }
-        if roots.is_empty() && self.count != 0 {
+        if pending.is_empty() && self.count != 0 {
             return Err("MFT index contains no rooted topology".to_owned());
         }
-        let mut visited = HashSet::with_capacity(self.count);
-        let mut pending = roots;
+        let mut visited = 0;
         while let Some(reference) = pending.pop() {
-            if visited.len() % 4096 == 0 && cancelled() {
+            if visited % 4096 == 0 && cancelled() {
                 return Err("MFT topology validation cancelled".to_owned());
             }
-            if !visited.insert(reference) {
+            if !first_visit(reference) {
                 return Err("MFT index contains a cyclic or multiply-parented topology".to_owned());
             }
+            visited += 1;
             if let Some(children) = self.index.children.get(&reference) {
                 pending.extend(
                     children
@@ -154,7 +160,7 @@ impl<'a> MftSnapshot<'a> {
                 );
             }
         }
-        if visited.len() != self.count {
+        if visited != self.count {
             return Err("MFT index contains a disconnected cycle".to_owned());
         }
         Ok(())
@@ -220,7 +226,10 @@ impl MftIndexBuilder {
             dead_name_bytes: 0,
             memory_cache: Default::default(),
         };
-        index.validate_topology_cancelled(cancelled)?;
+        // Each unique record contributes at most one child edge, under its own
+        // parent. A cycle cannot be reached from a root, and counting the
+        // reachable records detects any cycle disconnected from every root.
+        index.snapshot().walk_topology(cancelled, |_| true)?;
         Ok(index)
     }
 }
@@ -1761,6 +1770,35 @@ mod tests {
                 .aggregate_subtree_bounded(1, 2, || false)
                 .unwrap_err()
                 .contains("interactive bound")
+        );
+    }
+
+    #[test]
+    fn snapshot_builder_counts_rooted_records_and_rejects_disconnected_cycles() {
+        let entry = |reference, parent_reference| MftEntryV1 {
+            reference,
+            parent_reference,
+            name: "entry",
+            logical_bytes: 0,
+            allocated_bytes: 0,
+            is_directory: true,
+        };
+        let mut forest = super::MftIndexBuilder::default();
+        for edge in [entry(1, 1), entry(2, 1), entry(3, 99), entry(4, 3)] {
+            forest.push(edge).unwrap();
+        }
+        assert!(forest.push(entry(2, 3)).is_err());
+        assert_eq!(forest.finish(|| false).unwrap().entries().len(), 4);
+
+        let mut cyclic = super::MftIndexBuilder::default();
+        for edge in [entry(1, 1), entry(2, 3), entry(3, 2), entry(4, 3)] {
+            cyclic.push(edge).unwrap();
+        }
+        assert!(
+            cyclic
+                .finish(|| false)
+                .unwrap_err()
+                .contains("disconnected cycle")
         );
     }
 
