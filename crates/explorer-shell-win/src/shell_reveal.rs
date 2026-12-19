@@ -7,13 +7,13 @@
 
 use std::{
     collections::HashMap,
-    ffi::c_void,
+    ffi::{OsString, c_void},
     io::Read as _,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     ptr,
     sync::{
         Arc, Mutex, OnceLock,
@@ -324,7 +324,8 @@ fn application_folder_browsers(executable: &Path, folder: &Path) -> Vec<(u64, IW
             if !belongs_to_application(hwnd, executable) {
                 return None;
             }
-            let location = unsafe { browser.LocationName() }.ok()?.to_string();
+            let location = unsafe { browser.LocationName() }.ok()?;
+            let location = OsString::from_wide(&location);
             windows_path_eq(Path::new(&location), folder).then_some((hwnd, browser))
         })
         .collect::<Vec<_>>();
@@ -378,7 +379,7 @@ fn belongs_to_application(hwnd: u64, executable: &Path) -> bool {
     {
         return false;
     }
-    let path = std::ffi::OsString::from_wide(&wide[..size as usize]);
+    let path = OsString::from_wide(&wide[..size as usize]);
     windows_path_eq(Path::new(&path), executable)
 }
 
@@ -549,7 +550,8 @@ impl Registration {
             return Err(E_INVALIDARG.into());
         }
         let root = folder.ancestors().last().ok_or(E_INVALIDARG)?;
-        let drive: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
+        let mut drive = shell_path_units(root);
+        drive.push(0);
         if !matches!(unsafe { GetDriveTypeW(PCWSTR(drive.as_ptr())) }, 2 | 3 | 6) {
             return Err(E_INVALIDARG.into());
         }
@@ -614,9 +616,26 @@ impl Drop for OwnedPidl {
     }
 }
 
+fn shell_path_units(path: &Path) -> Vec<u16> {
+    let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+    let disk_path = match path.components().next() {
+        Some(Component::Prefix(prefix)) => matches!(prefix.kind(), Prefix::Disk(_)),
+        _ => false,
+    };
+    // Ordinary drive paths accept both separators. Verbatim paths do not.
+    if disk_path {
+        for unit in &mut units {
+            if *unit == u16::from(b'/') {
+                *unit = u16::from(b'\\');
+            }
+        }
+    }
+    units
+}
+
 fn folder_pidl(folder: &Path, desktop_spelling: bool) -> Result<OwnedPidl> {
     let mut raw = ptr::null_mut();
-    let mut name: Vec<_> = folder.as_os_str().encode_wide().collect();
+    let mut name = shell_path_units(folder);
     if desktop_spelling && !name.last().is_some_and(|&c| c == u16::from(b'\\')) {
         name.push(u16::from(b'\\'));
     }
@@ -682,7 +701,8 @@ impl RevealTarget {
         }
         let name = unsafe { SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH).ok()? };
         let owned = unsafe { crate::native::CoTaskMem::from_raw(name.0)? };
-        let path = PathBuf::from(unsafe { PCWSTR(owned.as_ptr()).to_string().ok()? });
+        let name = PCWSTR(owned.as_ptr());
+        let path = PathBuf::from(OsString::from_wide(unsafe { name.as_wide() }));
         let parent = path.parent()?;
         windows_path_eq(parent, &self.folder).then_some(path)
     }
@@ -697,11 +717,8 @@ fn windows_path_eq(a: &Path, b: &Path) -> bool {
         return false;
     }
     let without_trailing_separators = |path: &Path| {
-        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
-        while units
-            .last()
-            .is_some_and(|&unit| unit == u16::from(b'\\') || unit == u16::from(b'/'))
-        {
+        let mut units = shell_path_units(path);
+        while units.last() == Some(&u16::from(b'\\')) {
             units.pop();
         }
         units
@@ -818,7 +835,7 @@ impl IWebBrowser_Impl for RevealBrowser_Impl {
         .into())
     }
     fn LocationName(&self) -> Result<BSTR> {
-        Ok(BSTR::from(self.target.folder.to_string_lossy().as_ref()))
+        Ok(BSTR::from_wide(&shell_path_units(&self.target.folder)))
     }
     fn LocationURL(&self) -> Result<BSTR> {
         Ok(BSTR::from(format!(
@@ -1062,15 +1079,15 @@ mod tests {
         let other = temporary.path().join("other");
         std::fs::create_dir(&folder).unwrap();
         std::fs::create_dir(&other).unwrap();
-        let item = folder.join("報告 å.txt");
-        let unrelated = other.join("報告 å.txt");
+        let item = folder.join("報告 å 📄.txt");
+        let unrelated = other.join("報告 å 📄.txt");
         std::fs::write(&item, "fixture").unwrap();
         std::fs::write(&unrelated, "unrelated fixture").unwrap();
         let window = TestWindow::new();
         let (sender, receiver) = mpsc::channel();
         let target = RevealTarget {
             hwnd: window.id(),
-            folder: PathBuf::from(format!("{}\\", folder.display())),
+            folder: PathBuf::from(format!("{}/", folder.display()).replace('\\', "/")),
             callback: Arc::new(move |_, item| sender.send(item).unwrap()),
             active: AtomicBool::new(true),
         };
@@ -1087,6 +1104,22 @@ mod tests {
             Path::new(r"c:\Windows")
         ));
         assert!(!windows_path_eq(Path::new(r"C:\"), Path::new("C:")));
+    }
+
+    #[test]
+    fn reveal_compares_mixed_separators_and_unicode_case_in_local_paths() {
+        assert!(windows_path_eq(
+            Path::new(r"C:\下載\ Å 📄\"),
+            Path::new("c:/下載/ å 📄/")
+        ));
+        assert!(!windows_path_eq(
+            Path::new(r"C:\下載\ Å 📄"),
+            Path::new("c:/下載/ å 📁")
+        ));
+        assert!(!windows_path_eq(
+            Path::new(r"\\?\C:\下載\ Å 📄"),
+            Path::new(r"\\?\c:\下載/ å 📄")
+        ));
     }
 
     #[test]
@@ -1161,7 +1194,8 @@ mod tests {
                 let _ = send.send((2, folder, item));
             });
         first_registration.set_folder(Some(&first));
-        let second_with_separator = PathBuf::from(format!("{}\\", second.display()));
+        let second_with_separator =
+            PathBuf::from(format!("{}/", second.display()).replace('\\', "/"));
         second_registration.set_folder(Some(&second_with_separator));
         wait_for_registration(&first, first_window.id());
         wait_for_registration(&second, second_window.id());
@@ -1248,8 +1282,8 @@ mod tests {
         let second = root.join("文件 資料");
         std::fs::create_dir(&folder).unwrap();
         std::fs::create_dir(&second).unwrap();
-        let item = folder.join("報告 å.txt");
-        let second_item = second.join("報告 å.txt");
+        let item = folder.join("報告 å 📄.txt");
+        let second_item = second.join("報告 å 📄.txt");
         std::fs::write(&item, "fixture").unwrap();
         std::fs::write(&second_item, "second fixture").unwrap();
 
@@ -1287,7 +1321,7 @@ fn main() {
         );
 
         let mut resident = Command::new(helper)
-            .arg(format!("{}\\", folder.display()))
+            .arg(format!("{}/", folder.display()).replace('\\', "/"))
             .arg(&folder)
             .arg(&second)
             .env("REVEAL_FIXTURE_CAPTURE", &capture)

@@ -6,6 +6,7 @@
 - 本機證據位於 `target/edge-reveal-probe-936e8bfd42ab499e92b1d05e0e4d1a01` 的 `fixture.json`、`fixture.py` 與 `selection.txt`。實測使用獨立資料夾註冊及測試接收端，涵蓋 Edge 到 Windows Shell、常駐程序及啟動參數的交接。
 - 使用相同 Windows 與 Edge 版本另測兩個已開啟的 SuperExplorer 視窗。點擊 Edge 下載項目的「開啟所屬資料夾」後，下載資料夾原有視窗的檔案列反白，狀態列顯示已選取一個項目。另一個含同名檔案的視窗維持未選取，兩個原程序全程存活，隔離環境也沒有產生備援啟動紀錄。實測使用 `95315511-dirty` 工作樹建置的 GUI，瀏覽器及視窗各用獨立的設定檔。證據位於 `target/edge-reveal-warm-035af7650dd745f1b21fc1de1c922723` 的 `fixture.py`、`fixture.json` 與 `selection-verified.txt`。
 - `native_pin_change_updates_registrations_without_replacing_known_windows` 驗證 Win32 目錄變更通知後，新增的釘選可在 Shell 找到，取消的釘選已撤銷，既有已知資料夾的視窗控制代碼保持相同。另有選檔常駐程序結束及多視窗選擇的隔離測試。
+- 在 Windows 原生 Shell 重跑兩個已註冊視窗與冷啟動接收端測試。涵蓋以 `/` 註冊、帶結尾分隔符的資料夾，以及含中文、重音字母和表情符號的檔名。路徑比較的回歸測試涵蓋磁碟路徑的混用斜線及大小寫、不同檔名、磁碟根與磁碟相對路徑，以及 `\\?\` 路徑的特殊分隔符語意。
 - 正式接管後的 Chrome 與 Firefox 操作仍待實測。
 
 ## 2026-07-27 真實 D: 排序與欄寬
