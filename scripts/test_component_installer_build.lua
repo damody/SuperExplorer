@@ -277,6 +277,10 @@ assert_contains(desktop_include,
     "separate explicit shell launch")
 assert_contains(desktop_include, 'Delete "$SMPROGRAMS\\SuperDesktop\\SuperDesktop Shell.lnk"',
     "uninstall removes the separate shell shortcut")
+assert_contains(desktop_include, 'SetOutPath "$PLUGINSDIR\\superdesktop-payload"',
+    "SuperDesktop payload is staged before modifying installed files")
+assert_contains(desktop_include, '-PayloadDirectory "$PLUGINSDIR\\superdesktop-payload"',
+    "notification identity registration owns the payload transaction")
 for _, executable in ipairs({
     "superdesktop-app.exe", "superdesktop-guardian.exe", "shell-installer.exe",
     "shell-provider-host.exe", "notification-area-host.exe", "taskbar-state-host.exe",

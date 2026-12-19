@@ -105,7 +105,9 @@
 !macroend
 
 !macro InstallSuperDesktopFiles TARGET OWNER
-    SetOutPath "${TARGET}"
+    CreateDirectory "${TARGET}"
+    InitPluginsDir
+    SetOutPath "$PLUGINSDIR\superdesktop-payload"
     SetOverwrite on
     File /oname=superdesktop-app.exe "${SD_APP_EXE}"
     File /oname=superdesktop-guardian.exe "${SD_GUARDIAN_EXE}"
@@ -118,15 +120,17 @@
     File /oname=SuperDesktop.WindowsShell.cer "${SD_IDENTITY_CER}"
     File /oname=register-windows-identity-package.ps1 "${SD_IDENTITY_REGISTER_PS1}"
 
-    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${TARGET}\register-windows-identity-package.ps1" -PackagePath "${TARGET}\SuperDesktop.WindowsShell.msix" -InstallDirectory "${TARGET}" -CertificatePath "${TARGET}\SuperDesktop.WindowsShell.cer"'
+    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\superdesktop-payload\register-windows-identity-package.ps1" -PackagePath "$PLUGINSDIR\superdesktop-payload\SuperDesktop.WindowsShell.msix" -InstallDirectory "${TARGET}" -CertificatePath "$PLUGINSDIR\superdesktop-payload\SuperDesktop.WindowsShell.cer" -PayloadDirectory "$PLUGINSDIR\superdesktop-payload"'
     Pop $0
     Pop $1
     ${If} $0 != 0
         DetailPrint "SuperDesktop Windows notification identity registration failed: exit=$0 $1"
-        MessageBox MB_ICONSTOP|MB_OK "無法註冊 SuperDesktop 的 Windows 通知事件權限：$1"
+        SetErrorLevel 1603
+        MessageBox MB_ICONSTOP|MB_OK "無法註冊 SuperDesktop 的 Windows 通知事件權限：$1" /SD IDOK
         Abort
     ${EndIf}
     DetailPrint "SuperDesktop Windows notification identity registered."
+    SetOutPath "${TARGET}"
 
     CreateDirectory "$SMPROGRAMS\SuperDesktop"
     CreateShortcut "$SMPROGRAMS\SuperDesktop\SuperDesktop.lnk" "${TARGET}\superdesktop-app.exe" "--preview"

@@ -1,5 +1,10 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 SuperDesktop 通知套件註冊與回復
+
+- 安裝器先暫存新版檔案並備份已安裝的 SuperDesktop 檔案。同版本且登錄健康的通知套件沿用原登錄。其他版本交由 Windows 套件部署更新。出現部署錯誤時回復舊檔案，若登錄已改變則嘗試回到先前的套件版本。回復未完成時保留備份。 [Microsoft 外部位置套件文件](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/grant-identity-to-nonpackaged-apps)
+- Windows PowerShell 5.1 的 9 個隔離案例通過，涵蓋檔案被鎖定、註冊錯誤、登錄與檔案回復、首次註冊失敗及回復失敗時保留備份。Windows 套件部署和憑證操作在案例中使用替身。另以唯讀模式核對目前已安裝套件的版本、狀態、外部路徑和本機簽章。測試位於 `target/installer-identity-fixture-cb80aea0d95c46a6bd5cca0ce84aa4bc`。通知元件的 9 項 Rust 測試與安裝器選裝的 12 項案例通過。NSIS 封裝位於 `target/installer-identity-verified-7e6a64b719f64a44af89adbc493399a3`。由 Windows 實際完成 MSIX 更新和整套安裝器回復仍待隔離環境驗收。
+
 ## 2026-12-20 SuperDesktop 合併安裝器選裝
 
 - 全新安裝預設只選取 SuperExplorer。可在元件頁勾選 SuperDesktop，或以 `/S /SUPERDESKTOP` 明確選裝。既有合併安裝在升級時保留 SuperDesktop。獨立安裝由原有安裝程式維護，合併安裝器只會移除由自己安裝的 SuperDesktop。
