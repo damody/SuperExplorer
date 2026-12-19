@@ -36,6 +36,11 @@ pub(crate) struct TabDragPreview {
 }
 
 impl TabDragPreview {
+    #[cfg(test)]
+    pub(crate) fn window_handle(&self) -> HWND {
+        self.window
+    }
+
     pub(crate) fn new(source: HWND, show_content: bool) -> Option<Self> {
         // Layered transparent windows are ignored for mouse targeting across processes.
         let window = unsafe {

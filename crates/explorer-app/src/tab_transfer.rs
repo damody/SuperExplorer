@@ -114,6 +114,16 @@ impl WindowTabTransfer {
         target != self.hwnd && !unsafe { GetPropW(target, WINDOW_PROPERTY) }.is_invalid()
     }
 
+    fn preview_at(&mut self, target: HWND, point: POINT, title: &str, can_show_content: bool) {
+        let merge = self.merge_target(target);
+        if self.preview.is_none() {
+            self.preview = TabDragPreview::new(self.hwnd, can_show_content);
+        }
+        if let Some(preview) = &mut self.preview {
+            preview.position(point, if merge { target } else { self.hwnd }, title, merge);
+        }
+    }
+
     fn drop_window(&self, (x, y): (i32, i32)) -> Option<(HWND, POINT)> {
         let mut point = POINT { x, y };
         if !unsafe { ClientToScreen(self.hwnd, &mut point) }.as_bool() {
@@ -173,13 +183,7 @@ impl TabTransferPort for WindowTabTransfer {
             self.clear_preview();
             return;
         };
-        let merge = self.merge_target(target);
-        if self.preview.is_none() {
-            self.preview = TabDragPreview::new(self.hwnd, can_show_content);
-        }
-        if let Some(preview) = &mut self.preview {
-            preview.position(point, if merge { target } else { self.hwnd }, title, merge);
-        }
+        self.preview_at(target, point, title, can_show_content);
     }
 
     fn clear_preview(&mut self) {
@@ -609,6 +613,84 @@ mod tests {
             matches!(&source.drain()[..], [TabTransferEvent::Finished { ticket: received, accepted: true }]
             if *received == ticket.as_u128())
         );
+    }
+
+    #[test]
+    #[ignore = "creates private Windows desktop windows without switching the interactive desktop"]
+    fn native_hover_shows_a_merge_preview_before_the_tab_is_sent() {
+        use windows::Win32::{
+            System::{
+                StationsAndDesktops::{
+                    CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, DESKTOP_CREATEWINDOW,
+                    DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, GetThreadDesktop, HDESK,
+                    SetThreadDesktop,
+                },
+                Threading::GetCurrentThreadId,
+            },
+            UI::WindowsAndMessaging::{GetWindowTextW, IsWindow, IsWindowVisible, SWP_SHOWWINDOW},
+        };
+
+        struct PrivateDesktop {
+            original: HDESK,
+            isolated: HDESK,
+        }
+        impl Drop for PrivateDesktop {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = SetThreadDesktop(self.original);
+                    let _ = CloseDesktop(self.isolated);
+                }
+            }
+        }
+
+        std::thread::spawn(|| {
+            let name = windows::core::HSTRING::from(format!("SuperExplorerTabTest-{}", Uuid::new_v4()));
+            let desktop = unsafe {
+                PrivateDesktop {
+                    original: GetThreadDesktop(GetCurrentThreadId()).unwrap(),
+                    isolated: CreateDesktopW(
+                        &name, PCWSTR::null(), None, DESKTOP_CONTROL_FLAGS(0),
+                        DESKTOP_CREATEWINDOW.0 | DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0, None,
+                    ).unwrap(),
+                }
+            };
+            unsafe { SetThreadDesktop(desktop.isolated) }.unwrap();
+            let directory = tempfile::tempdir().unwrap();
+            let source_window = TestWindow::new();
+            let destination_window = TestWindow::new();
+            let mut source = source_window.register(directory.path());
+            let mut destination = destination_window.register(directory.path());
+            unsafe {
+                SetWindowPos(source_window.0, None, 40, 40, 240, 180, SWP_NOACTIVATE | SWP_SHOWWINDOW).unwrap();
+                SetWindowPos(destination_window.0, None, 400, 40, 250, 180, SWP_NOACTIVATE | SWP_SHOWWINDOW).unwrap();
+            }
+            // WindowFromPoint is tied to the input desktop. Use the registered fixture HWND
+            // on this private desktop so preview painting can be checked without switching it.
+            source.preview_at(source_window.0, POINT { x: 80, y: 120 }, "Fixture tab", true);
+            let preview = source.preview.as_ref().unwrap().window_handle();
+            let mut caption = [0_u16; 64];
+            let length = unsafe { GetWindowTextW(preview, &mut caption) } as usize;
+            assert_eq!(String::from_utf16_lossy(&caption[..length]), "Fixture tab");
+            source.preview_at(destination_window.0, POINT { x: 470, y: 120 }, "Fixture tab", false);
+            assert_eq!(source.preview.as_ref().unwrap().window_handle(), preview);
+            assert!(unsafe { IsWindowVisible(preview) }.as_bool());
+            let length = unsafe { GetWindowTextW(preview, &mut caption) } as usize;
+            assert_eq!(String::from_utf16_lossy(&caption[..length]), "+ Fixture tab");
+            assert!(source.pending.is_empty());
+            assert!(destination.drain().is_empty());
+
+            source.clear_preview();
+            assert!(!unsafe { IsWindow(Some(preview)) }.as_bool());
+            let tab = PersistedTab::from_runtime(&TabState::new(HistoryEntry::new(
+                LocationDescriptor::file_system(r"D:\fixture"), "Fixture tab",
+            ))).unwrap();
+            let ticket = Uuid::new_v4();
+            let pending = source.send_to_window(destination_window.0, ticket, &serde_json::to_vec(&tab).unwrap()).unwrap();
+            source.pending.insert(ticket, pending);
+            destination.next_poll = Instant::now();
+            assert!(matches!(destination.drain().as_slice(), [TabTransferEvent::Incoming { ticket: received, tab: received_tab }]
+                if *received == ticket.as_u128() && **received_tab == tab));
+        }).join().unwrap();
     }
 
     #[test]

@@ -109,6 +109,9 @@ explorer-automation-win = { path = "../explorer-automation-win" }
 explorer-shell-win = { path = "../explorer-shell-win" }
 gpui_windows.workspace = true
 
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = ["Win32_System_StationsAndDesktops"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 explorer-shell-linux = { path = "../explorer-shell-linux" }
 explorer-linux-fileops = { path = "../explorer-linux-fileops" }
