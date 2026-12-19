@@ -1,5 +1,9 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 SuperDesktop 外觀設定頁
+
+- 在隔離的 Windows 設定視窗，從「跟隨 Windows」以滑鼠切到「淺色」，用 Enter 切到「深色」，再開啟高對比，畫面立即更新。關閉及重啟後仍顯示深色及高對比。三次變更將測試設定檔的修訂版從 11 更新至 14，也保留工作列對齊、列數及減少動態效果的設定。另將同一份設定交給 SuperDesktop 預覽，確認載入高對比並完成開始選單繪製。日誌與設定檔位於 `SuperDesktop/target/appearance-settings-6a0c6bedcdc84fe2a01db1054604717f`。
+
 ## 2026-12-20 SuperDesktop 外觀跟隨系統
 
 - Windows 隔離預覽分三種設定檔測試。跟隨系統解析為當時的深色，另外兩個設定檔分別解析為淺色與高對比。三次皆繪製開始選單、完成操作流程並正常退出。日誌位於 `SuperDesktop/target/appearance-verified-5672364a5fdf4a5b88210efbcc810ddd`。Win32 測試另送出合成的系統色彩事件，確認會觸發一次外觀更新。
