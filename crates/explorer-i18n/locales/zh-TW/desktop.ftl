@@ -176,6 +176,7 @@ desktop-context-task-manager = 工作管理員
 desktop-context-lock-taskbar = 鎖定工作列
 desktop-context-taskbar-settings = 工作列設定
 desktop-context-return-explorer = 回到預設 Explorer
+desktop-context-close-preview = 關閉 SuperDesktop 試用
 
 desktop-start = 開始
 desktop-start-search-placeholder = 搜尋應用程式、設定及檔案

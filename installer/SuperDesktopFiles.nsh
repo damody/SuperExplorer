@@ -35,6 +35,15 @@
 !define SUPERDESKTOP_PRODUCT_KEY "Software\SuperDesktop"
 !define SUPERDESKTOP_UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\SuperDesktop"
 
+!macro SuperDesktopInstallLanguages
+    LangString SuperDesktopPreviewAction ${LANG_ENGLISH} "Try SuperDesktop"
+    LangString SuperDesktopPreviewAction ${LANG_TRADCHINESE} "試用 SuperDesktop"
+    LangString SuperDesktopPreviewAction ${LANG_SIMPCHINESE} "试用 SuperDesktop"
+    LangString SuperDesktopShellDescription ${LANG_ENGLISH} "Use SuperDesktop as the Windows shell"
+    LangString SuperDesktopShellDescription ${LANG_TRADCHINESE} "讓 SuperDesktop 接管 Windows 桌面"
+    LangString SuperDesktopShellDescription ${LANG_SIMPCHINESE} "让 SuperDesktop 接管 Windows 桌面"
+!macroend
+
 !macro QuiesceSuperDesktopFiles TARGET
     InitPluginsDir
     SetOutPath "$PLUGINSDIR"
@@ -75,8 +84,9 @@
     DetailPrint "SuperDesktop Windows notification identity registered."
 
     CreateDirectory "$SMPROGRAMS\SuperDesktop"
-    CreateShortcut "$SMPROGRAMS\SuperDesktop\SuperDesktop.lnk" "${TARGET}\superdesktop-app.exe" "--shell"
-    CreateShortcut "$DESKTOP\SuperDesktop.lnk" "${TARGET}\superdesktop-app.exe" "--shell"
+    CreateShortcut "$SMPROGRAMS\SuperDesktop\SuperDesktop.lnk" "${TARGET}\superdesktop-app.exe" "--preview"
+    CreateShortcut "$DESKTOP\SuperDesktop.lnk" "${TARGET}\superdesktop-app.exe" "--preview"
+    CreateShortcut "$SMPROGRAMS\SuperDesktop\SuperDesktop Shell.lnk" "${TARGET}\superdesktop-app.exe" "--shell" "" 0 SW_SHOWNORMAL "" "$(SuperDesktopShellDescription)"
 
     WriteRegStr HKLM "${SUPERDESKTOP_PRODUCT_KEY}" "InstallDir" "${TARGET}"
     WriteRegStr HKLM "${SUPERDESKTOP_UNINSTALL_KEY}" "DisplayName" "SuperDesktop"
@@ -94,6 +104,7 @@
     nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Get-AppxPackage -Name SuperDesktop.WindowsShell -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue"'
     Delete "$DESKTOP\SuperDesktop.lnk"
     Delete "$SMPROGRAMS\SuperDesktop\SuperDesktop.lnk"
+    Delete "$SMPROGRAMS\SuperDesktop\SuperDesktop Shell.lnk"
     RMDir "$SMPROGRAMS\SuperDesktop"
     Delete "${TARGET}\superdesktop-app.exe"
     Delete "${TARGET}\superdesktop-guardian.exe"

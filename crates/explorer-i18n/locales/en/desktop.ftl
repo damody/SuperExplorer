@@ -179,6 +179,7 @@ desktop-context-task-manager = Task Manager
 desktop-context-lock-taskbar = Lock the taskbar
 desktop-context-taskbar-settings = Taskbar settings
 desktop-context-return-explorer = Return to default Explorer
+desktop-context-close-preview = Close SuperDesktop preview
 
 desktop-start = Start
 desktop-start-search-placeholder = Search apps, settings, and files

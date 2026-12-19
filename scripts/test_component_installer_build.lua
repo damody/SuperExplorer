@@ -223,8 +223,8 @@ assert_contains(explorer_nsis, '!insertmacro QuiesceSuperDesktopFiles "$INSTDIR"
 assert_contains(explorer_nsis, '!insertmacro UninstallSuperDesktopFiles "$INSTDIR"', "combined uninstall")
 assert_contains(explorer_nsis, '!define MUI_FINISHPAGE_RUN "$INSTDIR\\superdesktop-app.exe"',
     "combined installer finish launch")
-assert_contains(explorer_nsis, '!define MUI_FINISHPAGE_RUN_PARAMETERS "--shell"',
-    "combined installer shell mode")
+assert_contains(explorer_nsis, '!define MUI_FINISHPAGE_RUN_PARAMETERS "--preview"',
+    "combined installer preview mode")
 assert_contains(desktop_nsis, 'InstallDir "$PROGRAMFILES64\\${PRODUCT_NAME}"', "desktop install root")
 assert_contains(desktop_nsis, '!insertmacro QuiesceSuperDesktopFiles "$INSTDIR"',
     "desktop process quiescence")
@@ -236,14 +236,23 @@ assert_contains(desktop_include, 'superdesktop-process-closer.exe', "embedded pr
 assert_contains(desktop_include, 'quiesce --install-dir "${TARGET}"', "exact install root quiescence")
 assert_contains(desktop_nsis, '!define MUI_FINISHPAGE_RUN "$INSTDIR\\superdesktop-app.exe"',
     "desktop installer finish launch")
-assert_contains(desktop_nsis, '!define MUI_FINISHPAGE_RUN_PARAMETERS "--shell"',
-    "desktop installer shell mode")
+assert_contains(desktop_nsis, '!define MUI_FINISHPAGE_RUN_PARAMETERS "--preview"',
+    "desktop installer preview mode")
 assert_contains(desktop_include,
-    'CreateShortcut "$SMPROGRAMS\\SuperDesktop\\SuperDesktop.lnk" "${TARGET}\\superdesktop-app.exe" "--shell"',
-    "start menu shell launch")
+    'CreateShortcut "$SMPROGRAMS\\SuperDesktop\\SuperDesktop.lnk" "${TARGET}\\superdesktop-app.exe" "--preview"',
+    "start menu preview launch")
 assert_contains(desktop_include,
-    'CreateShortcut "$DESKTOP\\SuperDesktop.lnk" "${TARGET}\\superdesktop-app.exe" "--shell"',
-    "desktop shortcut shell launch")
+    'CreateShortcut "$DESKTOP\\SuperDesktop.lnk" "${TARGET}\\superdesktop-app.exe" "--preview"',
+    "desktop shortcut preview launch")
+assert_contains(explorer_nsis, '!define MUI_FINISHPAGE_RUN_NOTCHECKED',
+    "combined installer leaves the preview unchecked")
+assert_contains(desktop_nsis, '!define MUI_FINISHPAGE_RUN_NOTCHECKED',
+    "desktop installer leaves the preview unchecked")
+assert_contains(desktop_include,
+    'CreateShortcut "$SMPROGRAMS\\SuperDesktop\\SuperDesktop Shell.lnk" "${TARGET}\\superdesktop-app.exe" "--shell"',
+    "separate explicit shell launch")
+assert_contains(desktop_include, 'Delete "$SMPROGRAMS\\SuperDesktop\\SuperDesktop Shell.lnk"',
+    "uninstall removes the separate shell shortcut")
 for _, executable in ipairs({
     "superdesktop-app.exe", "superdesktop-guardian.exe", "shell-installer.exe",
     "shell-provider-host.exe", "notification-area-host.exe", "taskbar-state-host.exe",

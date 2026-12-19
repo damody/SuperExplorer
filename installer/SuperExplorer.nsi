@@ -98,8 +98,9 @@ VIAddVersionKey /LANG=1033 "OriginalFilename" "${OUTPUT_BASENAME}"
 !define SHORTCUT_ARGS ""
 !ifdef INCLUDE_SUPERDESKTOP
     !define MUI_FINISHPAGE_RUN "$INSTDIR\superdesktop-app.exe"
-    !define MUI_FINISHPAGE_RUN_TEXT "執行 SuperDesktop"
-    !define MUI_FINISHPAGE_RUN_PARAMETERS "--shell"
+    !define MUI_FINISHPAGE_RUN_TEXT "$(SuperDesktopPreviewAction)"
+    !define MUI_FINISHPAGE_RUN_PARAMETERS "--preview"
+    !define MUI_FINISHPAGE_RUN_NOTCHECKED
 !else
     !define MUI_FINISHPAGE_RUN "$INSTDIR\SuperExplorer.exe"
     !define MUI_FINISHPAGE_RUN_TEXT "執行 SuperExplorer"
@@ -117,6 +118,9 @@ VIAddVersionKey /LANG=1033 "OriginalFilename" "${OUTPUT_BASENAME}"
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "TradChinese"
 !insertmacro MUI_LANGUAGE "SimpChinese"
+!ifdef INCLUDE_SUPERDESKTOP
+    !insertmacro SuperDesktopInstallLanguages
+!endif
 
 Section "SuperExplorer" SEC_MAIN
     SetShellVarContext current
