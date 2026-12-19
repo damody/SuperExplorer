@@ -2277,7 +2277,12 @@ mod tests {
 
     #[test]
     #[ignore = "requires an installed read-only MFT snapshot and a live folder reference"]
+    #[expect(unsafe_code, reason = "read current-process Windows memory totals for this benchmark")]
     fn benchmark_installed_snapshot_cold_load_and_warm_aggregates() {
+        use windows::Win32::System::{
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+            Threading::GetCurrentProcess,
+        };
         let root = std::env::var_os("SUPEREXPLORER_MFT_SEARCH_BENCH_ROOT")
             .map(PathBuf::from)
             .expect("set SUPEREXPLORER_MFT_SEARCH_BENCH_ROOT");
@@ -2316,6 +2321,21 @@ mod tests {
                 actual.allocated_bytes,
             );
         }
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: this is the current process pseudo-handle and the writable
+        // extended counter structure has the matching byte count.
+        unsafe {
+            GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut counters).cast(), counters.cb)
+        }
+        .unwrap();
+        println!(
+            "cold_process_retained_working_set_bytes={} retained_private_bytes={}",
+            counters.WorkingSetSize, counters.PrivateUsage
+        );
+        std::hint::black_box(&index);
     }
 
     #[test]
