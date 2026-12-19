@@ -1180,6 +1180,62 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a current installed NTFS search snapshot for System32"]
+    fn live_mft_search_uses_durable_candidates_through_the_shell_entry_point() {
+        let root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .expect("Windows SystemRoot is required")
+            .join(r"System32\drivers\etc");
+        let expected = root.join("hosts");
+        assert!(expected.is_file());
+        let context = RequestContext::new(
+            explorer_model::TabId::new(),
+            explorer_model::Generation::new(1),
+        );
+        let (events, receiver) = mpsc::sync_channel(32);
+        execute_with_terminals(
+            &context,
+            &LocationDescriptor::FileSystem(root),
+            &SearchInput::new("name:hosts"),
+            SearchEnginePreference::Mft,
+            &events,
+            &events,
+        )
+        .unwrap();
+        let mut target_count = 0;
+        let mut outcomes = Vec::new();
+        let mut sources = Vec::new();
+        let mut statuses = Vec::new();
+        for event in receiver.try_iter() {
+            match event {
+                ExplorerEvent::SearchBatch {
+                    source, entries, ..
+                } => {
+                    sources.push(source);
+                    target_count += entries
+                        .iter()
+                        .filter(|entry| {
+                            entry.location.path().is_some_and(|path| {
+                                path.to_string_lossy()
+                                    .eq_ignore_ascii_case(&expected.to_string_lossy())
+                            })
+                        })
+                        .count();
+                }
+                ExplorerEvent::SearchFinished { outcome, .. } => outcomes.push(outcome),
+                ExplorerEvent::SearchStatus { status, .. } => statuses.push(status),
+                _ => {}
+            }
+        }
+        assert!(
+            !sources.is_empty() && sources.iter().all(|source| *source == SearchBackend::Mft),
+            "sources={sources:?} statuses={statuses:?} outcomes={outcomes:?}"
+        );
+        assert_eq!(target_count, 1);
+        assert!(matches!(outcomes.as_slice(), [SearchTerminal::Finished]));
+    }
+
+    #[test]
     #[ignore = "requires a large folder in the installed read-only NTFS search snapshot"]
     fn benchmark_mft_filename_filter_without_results() {
         let root = std::env::var_os("SUPEREXPLORER_MFT_SEARCH_BENCH_ROOT")
@@ -1190,8 +1246,10 @@ mod tests {
             explorer_model::Generation::new(1),
         );
         let (events, receiver) = mpsc::sync_channel(8);
-        let expression = parse("type:superexplorerfixtureunmatchedextension").unwrap();
-        let started = std::time::Instant::now();
+        let query = std::env::var("SUPEREXPLORER_MFT_SEARCH_BENCH_QUERY")
+            .unwrap_or_else(|_| "type:superexplorerfixtureunmatchedextension".to_owned());
+        let expression = parse(&query).unwrap();
+        let started = Instant::now();
         let outcome = search_mft_entries(&context, &root, &expression, &events, |visitor| {
             visit_mft_candidates(&context, &root, visitor)
         })

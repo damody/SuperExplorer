@@ -382,7 +382,7 @@ fn contains(a: &str, b: &str) -> bool {
 /// Plain text retains substring behavior. Glob text is matched against the complete filename;
 /// backslash escapes `*`, `?`, and backslash itself.
 pub fn matches_text(filename: &str, pattern: &str, phrase: bool, glob: bool) -> bool {
-    if phrase {
+    if phrase || (!glob && !pattern.contains('\\')) {
         return contains(filename, pattern);
     }
     let tokens = glob_tokens(pattern);
@@ -433,16 +433,16 @@ fn glob_tokens(pattern: &str) -> Vec<GlobToken> {
 
 fn glob_matches(filename: &str, tokens: &[GlobToken]) -> bool {
     let filename: Vec<char> = filename.chars().flat_map(char::to_lowercase).collect();
-    let tokens: Vec<GlobToken> = tokens
-        .iter()
-        .flat_map(|token| match token {
-            GlobToken::Literal(character) => character
-                .to_lowercase()
-                .map(GlobToken::Literal)
-                .collect::<Vec<_>>(),
-            other => vec![*other],
-        })
-        .collect();
+    let mut folded = Vec::with_capacity(tokens.len());
+    for &token in tokens {
+        match token {
+            GlobToken::Literal(character) => {
+                folded.extend(character.to_lowercase().map(GlobToken::Literal));
+            }
+            other => folded.push(other),
+        }
+    }
+    let tokens = folded;
     let (mut name_index, mut pattern_index) = (0, 0);
     let (mut star_index, mut star_match) = (None, 0);
     while name_index < filename.len() {
@@ -538,6 +538,11 @@ mod tests {
         assert!(!matches_text("file10.rs", "file?.rs", false, true));
         assert!(matches_text("測試.rs", "測?.rs", false, true));
         assert!(matches_text("quarter-report.txt", "report", false, false));
+        assert!(matches_text("quarter-REPORT.txt", "report", true, false));
+        assert!(matches_text("quarter-report.txt", "", true, false));
+        assert!(matches_text("ΟΣ", "ος", true, false));
+        assert!(!matches_text("İ.txt", "?.txt", false, true));
+        assert!(matches_text("İ.txt", "??.txt", false, true));
         assert!(matches_text("literal*star", r"literal\*star", false, false));
         assert!(matches_text(
             "literal*star1.rs",
