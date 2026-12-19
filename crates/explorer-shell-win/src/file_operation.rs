@@ -11,7 +11,8 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    os::windows::{ffi::OsStrExt as _, process::CommandExt as _},
+    io::Write as _,
+    os::windows::{ffi::OsStrExt as _, fs::OpenOptionsExt as _, process::CommandExt as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex, MutexGuard, mpsc::SyncSender},
@@ -26,7 +27,10 @@ use explorer_model::{
 use windows::{
     Win32::{
         Foundation::{HWND, POINTL},
-        Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL},
+        Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_READ,
+        },
         System::{
             Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile},
             Ole::{DROPEFFECT, DROPEFFECT_COPY, IDropTarget},
@@ -39,7 +43,7 @@ use windows::{
                 FOFX_RECYCLEONDELETE, FOFX_SHOWELEVATIONPROMPT, FileOperation, IFileOperation,
                 IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
                 IShellLinkW, SHBindToParent, SHGetNewLinkInfoW, SIGDN_DESKTOPABSOLUTEPARSING,
-                ShellLink,
+                SIGDN_FILESYSPATH, ShellLink,
             },
             WindowsAndMessaging::{
                 GetForegroundWindow, IDCANCEL, IDNO, IDYES, MB_ICONWARNING, MB_TASKMODAL,
@@ -49,6 +53,9 @@ use windows::{
     },
     core::{BOOL, HRESULT, HSTRING, Interface as _, PCWSTR, Ref, implement},
 };
+
+// The Windows SDK declares this informational HRESULT in sherrors.h.
+const COPYENGINE_S_USER_IGNORED: HRESULT = HRESULT(0x0027_0005);
 
 pub(crate) fn execute(
     context: &RequestContext,
@@ -173,7 +180,18 @@ pub(crate) fn execute(
         }
         return Err(native_error("perform file operation", &error));
     }
-    write_create_item_data(&request.kind)?;
+    let mut outcomes = skipped_outcomes(&request.kind, &skipped);
+    let created_item_path = {
+        let mut state = lock_progress_state(&sink_state);
+        outcomes.append(&mut state.outcomes);
+        state.created_item_path.take()
+    };
+    let succeeded = outcomes
+        .iter()
+        .all(|outcome| outcome.result == OperationItemResult::Succeeded);
+    if succeeded {
+        write_create_item_data(&request.kind, created_item_path.as_deref())?;
+    }
     let _ = events.try_send(ExplorerEvent::OperationProgress {
         context: context.clone(),
         progress: OperationProgress {
@@ -185,12 +203,7 @@ pub(crate) fn execute(
             current_item: None,
         },
     });
-    let mut outcomes = skipped_outcomes(&request.kind, &skipped);
-    outcomes.extend(lock_progress_state(&sink_state).outcomes.clone());
-    if outcomes
-        .iter()
-        .all(|outcome| outcome.result == OperationItemResult::Succeeded)
-    {
+    if succeeded {
         Ok(OperationTerminal::Finished)
     } else {
         Ok(OperationTerminal::Partial { outcomes })
@@ -640,6 +653,7 @@ struct ProgressSinkState {
     source_items: HashMap<String, VecDeque<usize>>,
     expected_completion: Option<SourceCompletion>,
     transfer_destination: Option<String>,
+    created_item_path: Option<PathBuf>,
     outcomes: Vec<OperationItemOutcome>,
     completed_roots: usize,
     last_emitted_progress: Option<(Option<u8>, usize)>,
@@ -660,6 +674,7 @@ impl ProgressSinkState {
                 .collect(),
             source_items: HashMap::new(),
             transfer_destination: None,
+            created_item_path: None,
             expected_completion: match request.kind {
                 FileOperationKind::Copy { .. } => Some(SourceCompletion::Copy),
                 FileOperationKind::Move { .. } => Some(SourceCompletion::Move),
@@ -715,14 +730,16 @@ impl ProgressSinkState {
         let seed = index
             .and_then(|index| self.seeds.get_mut(index))
             .and_then(Option::take);
-        // Shell also reports callbacks for recursively copied children. Keep unmatched failures
-        // without attributing them to a different root or counting them as root progress.
-        if seed.is_none() && result.is_ok() {
+        // Shell also reports callbacks for recursively copied children. Keep unmatched skips and
+        // failures without attributing them to a different root or counting them as root progress.
+        if seed.is_none() && result.is_ok() && result != COPYENGINE_S_USER_IGNORED {
             return;
         }
         self.completed_roots += usize::from(seed.is_some());
         let (item, destination) = seed.map_or((None, None), |seed| (seed.item, seed.destination));
-        let result = if result.is_ok() {
+        let result = if result == COPYENGINE_S_USER_IGNORED {
+            OperationItemResult::Skipped
+        } else if result.is_ok() {
             OperationItemResult::Succeeded
         } else {
             OperationItemResult::Failed(native_error(
@@ -852,9 +869,19 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         _template: &PCWSTR,
         _attributes: u32,
         result: HRESULT,
-        _created: Ref<'_, IShellItem>,
+        created: Ref<'_, IShellItem>,
     ) -> windows::core::Result<()> {
-        lock_progress_state(&self.state).finish_creation(result);
+        let created_path = if result.is_ok() && result != COPYENGINE_S_USER_IGNORED {
+            created
+                .as_ref()
+                .and_then(|item| crate::navigation::shell_item_name(item, SIGDN_FILESYSPATH).ok())
+                .map(PathBuf::from)
+        } else {
+            None
+        };
+        let mut state = lock_progress_state(&self.state);
+        state.created_item_path = created_path;
+        state.finish_creation(result);
         Ok(())
     }
 
@@ -1328,25 +1355,43 @@ fn item_count(kind: &FileOperationKind) -> usize {
     }
 }
 
-fn write_create_item_data(kind: &FileOperationKind) -> Result<(), ExplorerError> {
+fn write_create_item_data(
+    kind: &FileOperationKind,
+    created_path: Option<&Path>,
+) -> Result<(), ExplorerError> {
     let FileOperationKind::CreateItem {
-        parent,
-        name,
         recipe: ShellNewItemRecipe::Data(data),
+        ..
     } = kind
     else {
         return Ok(());
     };
-    let Some(parent) = parent.path() else {
+    let Some(path) = created_path else {
         return Err(ExplorerError::new(
             ExplorerErrorKind::Availability,
             "initialize new item data",
             true,
             "This registered file type cannot be initialized in this location.",
-            "ShellNew Data requires a filesystem destination",
+            "Shell did not return a filesystem path for the newly created item",
         ));
     };
-    std::fs::write(parent.join(name), data).map_err(|error| {
+    let initialize = || -> std::io::Result<()> {
+        // Open the item Shell created without recreating or truncating it, and prevent another
+        // writer or rename while checking that it is still an empty regular file.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() != 0 {
+            return Err(std::io::Error::other(
+                "created item is no longer an empty file",
+            ));
+        }
+        file.write_all(data)
+    };
+    initialize().map_err(|error| {
         ExplorerError::new(
             ExplorerErrorKind::Availability,
             "initialize new item data",
@@ -1639,6 +1684,87 @@ mod tests {
             Some(50)
         );
         assert_eq!(super::estimated_work_percent(u32::MAX, u32::MAX), Some(99));
+    }
+
+    #[test]
+    fn shell_new_data_initializes_the_renamed_file_when_keeping_both() {
+        use super::*;
+
+        let _apartment = crate::sta::ApartmentGuard::initialize().expect("STA");
+        let fixture = tempfile::tempdir().expect("fixture");
+        let existing = fixture.path().join("new.txt");
+        std::fs::write(&existing, b"existing file").expect("collision fixture");
+        let request = FileOperationRequest {
+            kind: FileOperationKind::CreateItem {
+                parent: LocationDescriptor::file_system(fixture.path()),
+                name: "new.txt".into(),
+                recipe: ShellNewItemRecipe::Data(b"registered initial contents".to_vec()),
+            },
+            flags: FileOperationFlags {
+                conflict: ConflictDecision::KeepBoth,
+                allow_undo: false,
+                ..FileOperationFlags::default()
+            },
+        };
+        let context = RequestContext::new(
+            explorer_model::TabId::new(),
+            explorer_model::Generation::new(1),
+        );
+        let (events, _receiver) = std::sync::mpsc::sync_channel(32);
+        assert!(matches!(
+            execute(&context, &request, &events).expect("create item"),
+            OperationTerminal::Finished
+        ));
+        assert_eq!(
+            std::fs::read(&existing).expect("collision contents"),
+            b"existing file"
+        );
+        let files: Vec<_> = std::fs::read_dir(fixture.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path != &existing)
+            .collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            std::fs::read(&files[0]).expect("new contents"),
+            b"registered initial contents"
+        );
+    }
+
+    #[test]
+    fn shell_new_data_leaves_missing_or_populated_items_untouched() {
+        use super::*;
+
+        let fixture = tempfile::tempdir().expect("fixture");
+        let kind = FileOperationKind::CreateItem {
+            parent: LocationDescriptor::file_system(fixture.path()),
+            name: "new.txt".into(),
+            recipe: ShellNewItemRecipe::Data(b"initial content".to_vec()),
+        };
+        let item = fixture.path().join("new.txt");
+        assert!(write_create_item_data(&kind, Some(&item)).is_err());
+        assert!(!item.exists());
+        std::fs::write(&item, b"concurrent contents").expect("populated item");
+        assert!(write_create_item_data(&kind, Some(&item)).is_err());
+        assert_eq!(std::fs::read(&item).unwrap(), b"concurrent contents");
+    }
+
+    #[test]
+    fn shell_reported_ignore_is_a_skipped_creation() {
+        use super::*;
+
+        let request = FileOperationRequest {
+            kind: FileOperationKind::CreateFolder {
+                parent: LocationDescriptor::file_system(r"C:\fixture"),
+                name: "ignored".into(),
+            },
+            flags: FileOperationFlags::default(),
+        };
+        let mut state = ProgressSinkState::new(&request, &[]);
+        state.finish_creation(COPYENGINE_S_USER_IGNORED);
+        assert_eq!(state.completed_roots, 1);
+        assert_eq!(state.outcomes[0].result, OperationItemResult::Skipped);
+        assert!(state.created_item_path.is_none());
     }
 
     #[test]
