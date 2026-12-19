@@ -10,7 +10,7 @@
 )]
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, VecDeque},
     os::windows::{ffi::OsStrExt as _, process::CommandExt as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -38,7 +38,8 @@ use windows::{
                 FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOFX_EARLYFAILURE,
                 FOFX_RECYCLEONDELETE, FOFX_SHOWELEVATIONPROMPT, FileOperation, IFileOperation,
                 IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
-                IShellLinkW, SHBindToParent, SHGetNewLinkInfoW, ShellLink,
+                IShellLinkW, SHBindToParent, SHGetNewLinkInfoW, SIGDN_DESKTOPABSOLUTEPARSING,
+                ShellLink,
             },
             WindowsAndMessaging::{
                 GetForegroundWindow, IDCANCEL, IDNO, IDYES, MB_ICONWARNING, MB_TASKMODAL,
@@ -120,7 +121,15 @@ pub(crate) fn execute(
             current_item: None,
         },
     });
-    let sink_state = Arc::new(Mutex::new(ProgressSinkState::new(request, &skipped)));
+    let mut progress = ProgressSinkState::new(request, &skipped);
+    queue_request(
+        &operation,
+        &request.kind,
+        &skipped,
+        request.flags.conflict,
+        &mut progress,
+    )?;
+    let sink_state = Arc::new(Mutex::new(progress));
     let sink: IFileOperationProgressSink = ProgressSink {
         context: context.clone(),
         events: events.clone(),
@@ -135,7 +144,6 @@ pub(crate) fn execute(
         operation: operation.clone(),
         cookie,
     };
-    queue_request(&operation, &request.kind, &skipped, request.flags.conflict)?;
     if context.cancellation.is_cancelled() {
         return Ok(OperationTerminal::Cancelled);
     }
@@ -619,9 +627,21 @@ struct OutcomeSeed {
     destination: Option<LocationDescriptor>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceCompletion {
+    Copy,
+    Move,
+    Rename,
+    Delete,
+}
+
 struct ProgressSinkState {
-    seeds: Vec<OutcomeSeed>,
+    seeds: Vec<Option<OutcomeSeed>>,
+    source_items: HashMap<String, VecDeque<usize>>,
+    expected_completion: Option<SourceCompletion>,
+    transfer_destination: Option<String>,
     outcomes: Vec<OperationItemOutcome>,
+    completed_roots: usize,
     last_progress: Option<(u32, u32)>,
     last_emitted_percent: Option<u32>,
     last_progress_emit: std::time::Instant,
@@ -637,9 +657,20 @@ impl ProgressSinkState {
             seeds: all_seeds
                 .into_iter()
                 .enumerate()
-                .filter_map(|(index, seed)| (!skipped.contains(&index)).then_some(seed))
+                .map(|(index, seed)| (!skipped.contains(&index)).then_some(seed))
                 .collect(),
+            source_items: HashMap::new(),
+            transfer_destination: None,
+            expected_completion: match request.kind {
+                FileOperationKind::Copy { .. } => Some(SourceCompletion::Copy),
+                FileOperationKind::Move { .. } => Some(SourceCompletion::Move),
+                FileOperationKind::Rename { .. } => Some(SourceCompletion::Rename),
+                FileOperationKind::RecycleDelete { .. }
+                | FileOperationKind::PermanentDelete { .. } => Some(SourceCompletion::Delete),
+                _ => None,
+            },
             outcomes: Vec::new(),
+            completed_roots: 0,
             last_progress: None,
             last_emitted_percent: None,
             last_progress_emit: std::time::Instant::now()
@@ -649,15 +680,50 @@ impl ProgressSinkState {
         }
     }
 
-    fn finish_item(&mut self, result: HRESULT) {
-        let seed = self
+    fn remember_source(&mut self, index: usize, item: &IShellItem) {
+        if let Ok(key) = crate::navigation::shell_item_name(item, SIGDN_DESKTOPABSOLUTEPARSING) {
+            self.source_items.entry(key).or_default().push_back(index);
+        }
+    }
+
+    fn finish_source(
+        &mut self,
+        completion: SourceCompletion,
+        key: Option<&str>,
+        destination: Option<&str>,
+        result: HRESULT,
+    ) {
+        let index = key
+            .filter(|_| self.expected_completion == Some(completion))
+            .filter(|_| {
+                self.transfer_destination
+                    .as_deref()
+                    .is_none_or(|expected| destination == Some(expected))
+            })
+            .and_then(|key| self.source_items.get_mut(key))
+            .and_then(VecDeque::pop_front);
+        self.finish_item(index, result);
+    }
+
+    fn finish_creation(&mut self, result: HRESULT) {
+        let index = self
             .seeds
-            .get(self.outcomes.len())
-            .cloned()
-            .unwrap_or(OutcomeSeed {
-                item: None,
-                destination: None,
-            });
+            .iter()
+            .position(|seed| seed.as_ref().is_some_and(|seed| seed.item.is_none()));
+        self.finish_item(index, result);
+    }
+
+    fn finish_item(&mut self, index: Option<usize>, result: HRESULT) {
+        let seed = index
+            .and_then(|index| self.seeds.get_mut(index))
+            .and_then(Option::take);
+        // Shell also reports callbacks for recursively copied children. Keep unmatched failures
+        // without attributing them to a different root or counting them as root progress.
+        if seed.is_none() && result.is_ok() {
+            return;
+        }
+        self.completed_roots += usize::from(seed.is_some());
+        let (item, destination) = seed.map_or((None, None), |seed| (seed.item, seed.destination));
         let result = if result.is_ok() {
             OperationItemResult::Succeeded
         } else {
@@ -667,8 +733,8 @@ impl ProgressSinkState {
             ))
         };
         self.outcomes.push(OperationItemOutcome {
-            item: seed.item,
-            destination: seed.destination,
+            item,
+            destination,
             result,
         });
     }
@@ -709,12 +775,12 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn PostRenameItem(
         &self,
         _flags: u32,
-        _item: Ref<'_, IShellItem>,
+        item: Ref<'_, IShellItem>,
         _name: &PCWSTR,
         result: HRESULT,
         _created: Ref<'_, IShellItem>,
     ) -> windows::core::Result<()> {
-        self.finish_item(result);
+        self.finish_source(SourceCompletion::Rename, item, None, result);
         Ok(())
     }
     fn PreMoveItem(
@@ -729,13 +795,13 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn PostMoveItem(
         &self,
         _flags: u32,
-        _item: Ref<'_, IShellItem>,
-        _destination: Ref<'_, IShellItem>,
+        item: Ref<'_, IShellItem>,
+        destination: Ref<'_, IShellItem>,
         _name: &PCWSTR,
         result: HRESULT,
         _created: Ref<'_, IShellItem>,
     ) -> windows::core::Result<()> {
-        self.finish_item(result);
+        self.finish_source(SourceCompletion::Move, item, destination.as_ref(), result);
         Ok(())
     }
     fn PreCopyItem(
@@ -750,13 +816,13 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn PostCopyItem(
         &self,
         _flags: u32,
-        _item: Ref<'_, IShellItem>,
-        _destination: Ref<'_, IShellItem>,
+        item: Ref<'_, IShellItem>,
+        destination: Ref<'_, IShellItem>,
         _name: &PCWSTR,
         result: HRESULT,
         _created: Ref<'_, IShellItem>,
     ) -> windows::core::Result<()> {
-        self.finish_item(result);
+        self.finish_source(SourceCompletion::Copy, item, destination.as_ref(), result);
         Ok(())
     }
     fn PreDeleteItem(&self, _flags: u32, _item: Ref<'_, IShellItem>) -> windows::core::Result<()> {
@@ -765,11 +831,11 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn PostDeleteItem(
         &self,
         _flags: u32,
-        _item: Ref<'_, IShellItem>,
+        item: Ref<'_, IShellItem>,
         result: HRESULT,
         _created: Ref<'_, IShellItem>,
     ) -> windows::core::Result<()> {
-        self.finish_item(result);
+        self.finish_source(SourceCompletion::Delete, item, None, result);
         Ok(())
     }
     fn PreNewItem(
@@ -790,7 +856,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         result: HRESULT,
         _created: Ref<'_, IShellItem>,
     ) -> windows::core::Result<()> {
-        self.finish_item(result);
+        lock_progress_state(&self.state).finish_creation(result);
         Ok(())
     }
 
@@ -812,7 +878,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         }
         state.last_emitted_percent = Some(percent);
         state.last_progress_emit = std::time::Instant::now();
-        let completed_items = state.skipped_items + state.outcomes.len();
+        let completed_items = state.skipped_items + state.completed_roots;
         let total_items = state.total_items;
         drop(state);
         let _ = self.events.try_send(ExplorerEvent::OperationProgress {
@@ -849,8 +915,25 @@ impl ProgressSink_Impl {
         }
     }
 
-    fn finish_item(&self, result: HRESULT) {
-        lock_progress_state(&self.state).finish_item(result);
+    fn finish_source(
+        &self,
+        completion: SourceCompletion,
+        item: Ref<'_, IShellItem>,
+        destination: Option<&IShellItem>,
+        result: HRESULT,
+    ) {
+        let key = item.as_ref().and_then(|item| {
+            crate::navigation::shell_item_name(item, SIGDN_DESKTOPABSOLUTEPARSING).ok()
+        });
+        let destination = destination.and_then(|item| {
+            crate::navigation::shell_item_name(item, SIGDN_DESKTOPABSOLUTEPARSING).ok()
+        });
+        lock_progress_state(&self.state).finish_source(
+            completion,
+            key.as_deref(),
+            destination.as_deref(),
+            result,
+        );
     }
 }
 
@@ -908,6 +991,7 @@ fn queue_request(
     kind: &FileOperationKind,
     skipped: &[usize],
     conflict: ConflictDecision,
+    progress: &mut ProgressSinkState,
 ) -> Result<(), ExplorerError> {
     match kind {
         FileOperationKind::CreateFolder { parent, name } => {
@@ -948,6 +1032,7 @@ fn queue_request(
                 return Ok(());
             }
             let item = crate::navigation::shell_item(&item.location)?;
+            progress.remember_source(0, &item);
             let name = HSTRING::from(new_name);
             // SAFETY: references and HSTRING remain live through the synchronous queue call.
             unsafe { operation.RenameItem(&item, &name, None) }
@@ -956,11 +1041,14 @@ fn queue_request(
         FileOperationKind::Copy { items, destination } => {
             let copy_names = keep_both_copy_names(items, destination, conflict)?;
             let destination = crate::navigation::shell_item(destination)?;
+            progress.transfer_destination =
+                crate::navigation::shell_item_name(&destination, SIGDN_DESKTOPABSOLUTEPARSING).ok();
             for (index, item) in items.iter().enumerate() {
                 if skipped.contains(&index) {
                     continue;
                 }
                 let item = crate::navigation::shell_item(&item.location)?;
+                progress.remember_source(index, &item);
                 if let Some(copy_name) = &copy_names[index] {
                     let copy_name = HSTRING::from(copy_name);
                     // SAFETY: item/destination references and copy_name remain live through the
@@ -977,11 +1065,14 @@ fn queue_request(
         }
         FileOperationKind::Move { items, destination } => {
             let destination = crate::navigation::shell_item(destination)?;
+            progress.transfer_destination =
+                crate::navigation::shell_item_name(&destination, SIGDN_DESKTOPABSOLUTEPARSING).ok();
             for (index, item) in items.iter().enumerate() {
                 if skipped.contains(&index) {
                     continue;
                 }
                 let item = crate::navigation::shell_item(&item.location)?;
+                progress.remember_source(index, &item);
                 // SAFETY: item/destination references remain live through the queue call.
                 unsafe { operation.MoveItem(&item, &destination, None, None) }
                     .map_err(|error| native_error("queue move", &error))?;
@@ -995,6 +1086,7 @@ fn queue_request(
                     continue;
                 }
                 let item = crate::navigation::shell_item(&item.location)?;
+                progress.remember_source(index, &item);
                 // SAFETY: item reference remains live through the queue call.
                 unsafe { operation.DeleteItem(&item, None) }
                     .map_err(|error| native_error("queue delete", &error))?;
@@ -1492,6 +1584,86 @@ mod tests {
             "Folder.name_4",
             "directory dots are part of the directory name, not an extension"
         );
+    }
+
+    #[test]
+    fn shell_copy_outcomes_report_the_requested_roots_not_nested_items() {
+        use super::*;
+        let _apartment = crate::sta::ApartmentGuard::initialize().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let directory = fixture.path().join("folder");
+        let destination = fixture.path().join("destination");
+        let loose = fixture.path().join("loose.txt");
+        std::fs::create_dir_all(directory.join("nested")).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        let nested = directory.join("nested").join("file.txt");
+        std::fs::write(&nested, "nested file").unwrap();
+        std::fs::write(&loose, "loose file").unwrap();
+        let items = [&directory, &loose, &nested]
+            .into_iter()
+            .enumerate()
+            .map(|(index, path)| ItemDescriptor {
+                id: ShellItemId::from_provider_bytes(index.to_le_bytes()).unwrap(),
+                location: LocationDescriptor::file_system(path),
+            })
+            .collect();
+        let request = FileOperationRequest {
+            kind: FileOperationKind::Copy {
+                items,
+                destination: LocationDescriptor::file_system(&destination),
+            },
+            flags: FileOperationFlags {
+                allow_undo: false,
+                conflict: ConflictDecision::Skip,
+                ..Default::default()
+            },
+        };
+        let class_id = FileOperation;
+        let operation: IFileOperation =
+            unsafe { CoCreateInstance(&raw const class_id, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        unsafe { operation.SetOperationFlags(operation_flags(&request)) }.unwrap();
+        let (events, _receiver) = std::sync::mpsc::sync_channel(32);
+        let mut progress = ProgressSinkState::new(&request, &[]);
+        queue_request(
+            &operation,
+            &request.kind,
+            &[],
+            request.flags.conflict,
+            &mut progress,
+        )
+        .unwrap();
+        let state = Arc::new(Mutex::new(progress));
+        let sink: IFileOperationProgressSink = ProgressSink {
+            context: RequestContext::new(
+                explorer_model::TabId::new(),
+                explorer_model::Generation::new(1),
+            ),
+            events,
+            state: Arc::clone(&state),
+        }
+        .into();
+        let cookie = unsafe { operation.Advise(&sink) }.unwrap();
+        let _subscription = ProgressSubscription {
+            operation: operation.clone(),
+            cookie,
+        };
+        unsafe { operation.PerformOperations() }.unwrap();
+        assert!(destination.join("folder/nested/file.txt").is_file());
+        assert!(destination.join("loose.txt").is_file());
+        assert!(destination.join("file.txt").is_file());
+        let state = lock_progress_state(&state);
+        assert_eq!(state.completed_roots, 3);
+        assert_eq!(state.outcomes.len(), 3);
+        for item in [&directory, &loose, &nested] {
+            assert!(state.outcomes.iter().any(|outcome| {
+                outcome.result == OperationItemResult::Succeeded
+                    && outcome
+                        .item
+                        .as_ref()
+                        .and_then(|entry| entry.location.path())
+                        == Some(item.as_path())
+            }));
+        }
     }
 
     #[test]
