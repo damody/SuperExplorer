@@ -217,14 +217,32 @@ assert_contains(build, 'for _, view in ipairs({ "64", "32" }) do',
 assert_not_contains(formal_batch, "--auto-install", "formal batch auto-install isolation")
 assert_not_contains(desktop_batch, "--auto-install", "desktop batch auto-install isolation")
 assert_contains(explorer_nsis, "!ifdef INCLUDE_SUPERDESKTOP", "combined installer guard")
-assert_contains(explorer_nsis, '!insertmacro InstallSuperDesktopFiles "$INSTDIR"', "combined install")
+assert_contains(explorer_nsis, 'Section /o "SuperDesktop" SEC_SUPERDESKTOP',
+    "the fresh combined installer makes SuperDesktop optional")
+assert_contains(explorer_nsis, '!insertmacro MUI_PAGE_COMPONENTS', "component picker")
+assert_contains(explorer_nsis, '!insertmacro InstallSuperDesktopFiles "$INSTDIR" "SuperExplorer"',
+    "combined install records its owner")
+assert_contains(explorer_nsis, '${GetOptions} $0 "/SUPERDESKTOP" $1',
+    "explicit silent component selection")
+assert_contains(explorer_nsis, 'Call ValidateSuperDesktopSelection',
+    "upgrade and silent selection validation")
+assert_contains(explorer_nsis, '!insertmacro SelectSection ${SEC_SUPERDESKTOP}',
+    "existing bundled upgrades select SuperDesktop")
+assert_contains(explorer_nsis, 'If} $BundledDesktopInstalled == 1',
+    "component operations are limited to the bundled install")
+assert_contains(desktop_nsis, '!insertmacro InstallSuperDesktopFiles "$INSTDIR" "SuperDesktop"',
+    "standalone install records its owner")
+assert_contains(desktop_include, 'ReadSuperDesktopOwner DIRECTORY OWNER',
+    "shared owner detection for upgrades")
 assert_contains(explorer_nsis, '!insertmacro QuiesceSuperDesktopFiles "$INSTDIR"',
     "combined process quiescence")
 assert_contains(explorer_nsis, '!insertmacro UninstallSuperDesktopFiles "$INSTDIR"', "combined uninstall")
-assert_contains(explorer_nsis, '!define MUI_FINISHPAGE_RUN "$INSTDIR\\superdesktop-app.exe"',
-    "combined installer finish launch")
-assert_contains(explorer_nsis, '!define MUI_FINISHPAGE_RUN_PARAMETERS "--preview"',
-    "combined installer preview mode")
+assert_contains(explorer_nsis, '!define MUI_FINISHPAGE_RUN_FUNCTION LaunchSelectedPreview',
+    "combined install finish follows the selected component")
+assert_contains(explorer_nsis, 'Exec \'"$INSTDIR\\superdesktop-app.exe" --preview\'',
+    "the installed SuperDesktop component launches in preview")
+assert_contains(explorer_nsis, 'Exec \'"$INSTDIR\\SuperExplorer.exe" ${APP_ARGS}\'',
+    "an Explorer-only install offers to launch Explorer")
 assert_contains(desktop_nsis, 'InstallDir "$PROGRAMFILES64\\${PRODUCT_NAME}"', "desktop install root")
 assert_contains(desktop_nsis, '!insertmacro QuiesceSuperDesktopFiles "$INSTDIR"',
     "desktop process quiescence")

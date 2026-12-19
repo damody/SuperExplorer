@@ -42,6 +42,9 @@
     LangString SuperDesktopShellDescription ${LANG_ENGLISH} "Use SuperDesktop as the Windows shell"
     LangString SuperDesktopShellDescription ${LANG_TRADCHINESE} "讓 SuperDesktop 接管 Windows 桌面"
     LangString SuperDesktopShellDescription ${LANG_SIMPCHINESE} "让 SuperDesktop 接管 Windows 桌面"
+    LangString SuperDesktopInstallConflict ${LANG_ENGLISH} "SuperDesktop already belongs to another installation. Use that installer to update it, or uninstall it before selecting a different installation."
+    LangString SuperDesktopInstallConflict ${LANG_TRADCHINESE} "SuperDesktop 已屬於另一套安裝。請使用原安裝程式更新，或解除安裝後再選擇其他安裝方式。"
+    LangString SuperDesktopInstallConflict ${LANG_SIMPCHINESE} "SuperDesktop 已属于另一套安装。请使用原安装程序更新，或卸载后再选择其他安装方式。"
 !macroend
 
 !macro CheckSuperDesktopProcesses TARGET COMMAND
@@ -60,6 +63,39 @@
     DetailPrint "Running SuperExplorer/SuperDesktop processes closed and verified: $1"
 !macroend
 
+!macro NormalizeSuperDesktopDirectory OUTPUT INPUT
+    Push $9
+    StrCpy $9 "${INPUT}"
+    GetFullPathName ${OUTPUT} "$9"
+    ${If} ${OUTPUT} == ""
+        ; Fresh targets and stale registrations may not exist on disk.
+        StrCpy ${OUTPUT} "$9"
+    ${EndIf}
+    Pop $9
+!macroend
+
+!macro ReadSuperDesktopOwner DIRECTORY OWNER
+    ReadRegStr ${DIRECTORY} HKLM "${SUPERDESKTOP_PRODUCT_KEY}" "InstallDir"
+    StrCpy ${OWNER} ""
+    ${If} ${DIRECTORY} != ""
+        !insertmacro NormalizeSuperDesktopDirectory ${DIRECTORY} "${DIRECTORY}"
+        ReadRegStr ${OWNER} HKLM "${SUPERDESKTOP_PRODUCT_KEY}" "InstallOwner"
+        ${If} ${OWNER} == ""
+            ; Older builds recorded the shared path without an owner.
+            ReadRegStr ${OWNER} HKLM "Software\SuperExplorer" "InstallDir"
+            ${If} ${OWNER} != ""
+                !insertmacro NormalizeSuperDesktopDirectory ${OWNER} "${OWNER}"
+            ${EndIf}
+            ${If} ${OWNER} == ${DIRECTORY}
+                StrCpy ${OWNER} "SuperExplorer"
+            ${Else}
+                StrCpy ${OWNER} "SuperDesktop"
+            ${EndIf}
+        ${EndIf}
+    ${EndIf}
+    ClearErrors
+!macroend
+
 !macro QuiesceSuperDesktopFiles TARGET
     !insertmacro CheckSuperDesktopProcesses "${TARGET}" quiesce
 !macroend
@@ -68,7 +104,7 @@
     !insertmacro CheckSuperDesktopProcesses "${TARGET}" quiesce-uninstall
 !macroend
 
-!macro InstallSuperDesktopFiles TARGET
+!macro InstallSuperDesktopFiles TARGET OWNER
     SetOutPath "${TARGET}"
     SetOverwrite on
     File /oname=superdesktop-app.exe "${SD_APP_EXE}"
@@ -98,15 +134,20 @@
     CreateShortcut "$SMPROGRAMS\SuperDesktop\SuperDesktop Shell.lnk" "${TARGET}\superdesktop-app.exe" "--shell" "" 0 SW_SHOWNORMAL "" "$(SuperDesktopShellDescription)"
 
     WriteRegStr HKLM "${SUPERDESKTOP_PRODUCT_KEY}" "InstallDir" "${TARGET}"
-    WriteRegStr HKLM "${SUPERDESKTOP_UNINSTALL_KEY}" "DisplayName" "SuperDesktop"
-    WriteRegStr HKLM "${SUPERDESKTOP_UNINSTALL_KEY}" "DisplayVersion" "${APP_VERSION}"
-    WriteRegStr HKLM "${SUPERDESKTOP_UNINSTALL_KEY}" "Publisher" "Damody"
-    WriteRegStr HKLM "${SUPERDESKTOP_UNINSTALL_KEY}" "URLInfoAbout" "https://github.com/damody/SuperDesktop"
-    WriteRegStr HKLM "${SUPERDESKTOP_UNINSTALL_KEY}" "InstallLocation" "${TARGET}"
-    WriteRegStr HKLM "${SUPERDESKTOP_UNINSTALL_KEY}" "DisplayIcon" "${TARGET}\superdesktop-app.exe"
-    WriteRegStr HKLM "${SUPERDESKTOP_UNINSTALL_KEY}" "UninstallString" "$\"${TARGET}\Uninstall.exe$\""
-    WriteRegDWORD HKLM "${SUPERDESKTOP_UNINSTALL_KEY}" "NoModify" 1
-    WriteRegDWORD HKLM "${SUPERDESKTOP_UNINSTALL_KEY}" "NoRepair" 1
+    WriteRegStr HKLM "${SUPERDESKTOP_PRODUCT_KEY}" "InstallOwner" "${OWNER}"
+    !if "${OWNER}" == "SuperDesktop"
+        WriteRegStr HKLM "${SUPERDESKTOP_UNINSTALL_KEY}" "DisplayName" "SuperDesktop"
+        WriteRegStr HKLM "${SUPERDESKTOP_UNINSTALL_KEY}" "DisplayVersion" "${APP_VERSION}"
+        WriteRegStr HKLM "${SUPERDESKTOP_UNINSTALL_KEY}" "Publisher" "Damody"
+        WriteRegStr HKLM "${SUPERDESKTOP_UNINSTALL_KEY}" "URLInfoAbout" "https://github.com/damody/SuperDesktop"
+        WriteRegStr HKLM "${SUPERDESKTOP_UNINSTALL_KEY}" "InstallLocation" "${TARGET}"
+        WriteRegStr HKLM "${SUPERDESKTOP_UNINSTALL_KEY}" "DisplayIcon" "${TARGET}\superdesktop-app.exe"
+        WriteRegStr HKLM "${SUPERDESKTOP_UNINSTALL_KEY}" "UninstallString" "$\"${TARGET}\Uninstall.exe$\""
+        WriteRegDWORD HKLM "${SUPERDESKTOP_UNINSTALL_KEY}" "NoModify" 1
+        WriteRegDWORD HKLM "${SUPERDESKTOP_UNINSTALL_KEY}" "NoRepair" 1
+    !else
+        DeleteRegKey HKLM "${SUPERDESKTOP_UNINSTALL_KEY}"
+    !endif
 !macroend
 
 !macro UninstallSuperDesktopFiles TARGET

@@ -59,15 +59,30 @@ VIAddVersionKey /LANG=1033 "OriginalFilename" "${OUTPUT_BASENAME}"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro SuperDesktopInstallLanguages
 
+!macro ValidateStandaloneSuperDesktopOwnership
+    !insertmacro ReadSuperDesktopOwner $4 $5
+    ${If} $4 != ""
+        !insertmacro NormalizeSuperDesktopDirectory $6 "$INSTDIR"
+        ${If} $4 != $6
+        ${OrIf} $5 != "SuperDesktop"
+            SetErrorLevel 1603
+            MessageBox MB_ICONSTOP|MB_OK "$(SuperDesktopInstallConflict)" /SD IDOK
+            Abort
+        ${EndIf}
+    ${EndIf}
+!macroend
+
 Section "SuperDesktop" SEC_MAIN
     SetShellVarContext current
+    !insertmacro ValidateStandaloneSuperDesktopOwnership
     !insertmacro QuiesceSuperDesktopFiles "$INSTDIR"
-    !insertmacro InstallSuperDesktopFiles "$INSTDIR"
+    !insertmacro InstallSuperDesktopFiles "$INSTDIR" "SuperDesktop"
     WriteUninstaller "$INSTDIR\Uninstall.exe"
 SectionEnd
 
 Section "Uninstall"
     SetShellVarContext current
+    !insertmacro ValidateStandaloneSuperDesktopOwnership
     !insertmacro QuiesceSuperDesktopUninstall "$INSTDIR"
     !insertmacro UninstallSuperDesktopFiles "$INSTDIR"
     Delete "$INSTDIR\Uninstall.exe"

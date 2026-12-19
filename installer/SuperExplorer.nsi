@@ -51,7 +51,10 @@ ${Using:StrFunc} UnStrStr
 !endif
 
 !ifdef INCLUDE_SUPERDESKTOP
+    !include "Sections.nsh"
+    !include "FileFunc.nsh"
     !include "SuperDesktopFiles.nsh"
+    Var BundledDesktopInstalled
 !endif
 
 !define PRODUCT_NAME "SuperExplorer"
@@ -96,19 +99,21 @@ VIAddVersionKey /LANG=1033 "OriginalFilename" "${OUTPUT_BASENAME}"
     !define APP_ARGS ""
 !endif
 !define SHORTCUT_ARGS ""
-!ifdef INCLUDE_SUPERDESKTOP
-    !define MUI_FINISHPAGE_RUN "$INSTDIR\superdesktop-app.exe"
-    !define MUI_FINISHPAGE_RUN_TEXT "$(SuperDesktopPreviewAction)"
-    !define MUI_FINISHPAGE_RUN_PARAMETERS "--preview"
-    !define MUI_FINISHPAGE_RUN_NOTCHECKED
-!else
-    !define MUI_FINISHPAGE_RUN "$INSTDIR\SuperExplorer.exe"
-    !define MUI_FINISHPAGE_RUN_TEXT "執行 SuperExplorer"
-    !define MUI_FINISHPAGE_RUN_PARAMETERS "${APP_ARGS}"
-!endif
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
+!ifdef INCLUDE_SUPERDESKTOP
+    !define MUI_PAGE_CUSTOMFUNCTION_PRE UpdateSuperDesktopComponents
+    !insertmacro MUI_PAGE_COMPONENTS
+!endif
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN "$INSTDIR\SuperExplorer.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "執行 SuperExplorer"
+!define MUI_FINISHPAGE_RUN_PARAMETERS "${APP_ARGS}"
+!ifdef INCLUDE_SUPERDESKTOP
+    !define MUI_FINISHPAGE_RUN_NOTCHECKED
+    !define MUI_FINISHPAGE_RUN_FUNCTION LaunchSelectedPreview
+    !define MUI_PAGE_CUSTOMFUNCTION_SHOW UpdateFinishLaunch
+!endif
 !insertmacro MUI_PAGE_FINISH
 
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -120,12 +125,19 @@ VIAddVersionKey /LANG=1033 "OriginalFilename" "${OUTPUT_BASENAME}"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !ifdef INCLUDE_SUPERDESKTOP
     !insertmacro SuperDesktopInstallLanguages
+    LangString BundledDesktopDescription ${LANG_ENGLISH} "Install the SuperDesktop taskbar and Start menu. Try it before choosing to use it as the Windows shell."
+    LangString BundledDesktopDescription ${LANG_TRADCHINESE} "安裝 SuperDesktop 工作列與開始選單。可先試用，再選擇是否接管 Windows 桌面。"
+    LangString BundledDesktopDescription ${LANG_SIMPCHINESE} "安装 SuperDesktop 任务栏和开始菜单。可先试用，再选择是否接管 Windows 桌面。"
 !endif
 
 Section "SuperExplorer" SEC_MAIN
+    SectionIn RO
     SetShellVarContext current
     !ifdef INCLUDE_SUPERDESKTOP
-        !insertmacro QuiesceSuperDesktopFiles "$INSTDIR"
+        Call ValidateSuperDesktopSelection
+        ${If} $BundledDesktopInstalled == 1
+            !insertmacro QuiesceSuperDesktopFiles "$INSTDIR"
+        ${EndIf}
     !endif
 
     InitPluginsDir
@@ -252,10 +264,6 @@ service_ready_for_files:
     File /oname=rust-7z-virtual-folder.sepack "${PLUGIN_7Z}"
     File /oname=lua-bulk-folder-generator.sepack "${PLUGIN_BULK_FOLDER}"
 
-    !ifdef INCLUDE_SUPERDESKTOP
-        !insertmacro InstallSuperDesktopFiles "$INSTDIR"
-    !endif
-
     SetOutPath "$INSTDIR"
     ; sc.exe strips one quote layer. Nested quotes keep ImagePath quoted so
     ; SCM can start the binary from "C:\Program Files\...".
@@ -311,10 +319,104 @@ service_running:
     WriteRegDWORD HKLM "${PRODUCT_UNINSTALL_KEY}" "NoRepair" 1
 SectionEnd
 
+!ifdef INCLUDE_SUPERDESKTOP
+Section /o "SuperDesktop" SEC_SUPERDESKTOP
+    !insertmacro InstallSuperDesktopFiles "$INSTDIR" "SuperExplorer"
+SectionEnd
+
+!insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
+    !insertmacro MUI_DESCRIPTION_TEXT ${SEC_SUPERDESKTOP} "$(BundledDesktopDescription)"
+!insertmacro MUI_FUNCTION_DESCRIPTION_END
+
+Function .onInit
+    ${GetParameters} $0
+    ClearErrors
+    ${GetOptions} $0 "/SUPERDESKTOP" $1
+    ${IfNot} ${Errors}
+        !insertmacro SelectSection ${SEC_SUPERDESKTOP}
+    ${EndIf}
+FunctionEnd
+
+Function UpdateSuperDesktopComponents
+    !insertmacro ReadSuperDesktopOwner $4 $5
+    !insertmacro NormalizeSuperDesktopDirectory $6 "$INSTDIR"
+    !insertmacro ClearSectionFlag ${SEC_SUPERDESKTOP} ${SF_RO}
+    ${If} $4 != ""
+        ${If} $4 == $6
+        ${AndIf} $5 == "SuperExplorer"
+            !insertmacro SelectSection ${SEC_SUPERDESKTOP}
+        ${Else}
+            !insertmacro UnselectSection ${SEC_SUPERDESKTOP}
+        ${EndIf}
+        !insertmacro SetSectionFlag ${SEC_SUPERDESKTOP} ${SF_RO}
+    ${EndIf}
+FunctionEnd
+
+Function ValidateSuperDesktopSelection
+    !insertmacro ReadSuperDesktopOwner $4 $5
+    !insertmacro NormalizeSuperDesktopDirectory $6 "$INSTDIR"
+    StrCpy $BundledDesktopInstalled 0
+    ${If} $4 != ""
+    ${AndIf} $4 == $6
+        ${If} $5 != "SuperExplorer"
+            Goto superdesktop_selection_conflict
+        ${EndIf}
+        !insertmacro SelectSection ${SEC_SUPERDESKTOP}
+    ${EndIf}
+    ${If} ${SectionIsSelected} ${SEC_SUPERDESKTOP}
+        ${If} $4 != ""
+        ${AndIf} $4 != $6
+            Goto superdesktop_selection_conflict
+        ${EndIf}
+        StrCpy $BundledDesktopInstalled 1
+    ${EndIf}
+    Return
+
+superdesktop_selection_conflict:
+    SetErrorLevel 1603
+    MessageBox MB_ICONSTOP|MB_OK "$(SuperDesktopInstallConflict)" /SD IDOK
+    Abort
+FunctionEnd
+
+Function UpdateFinishLaunch
+    ${If} $BundledDesktopInstalled == 1
+        ${NSD_SetText} $mui.FinishPage.Run "$(SuperDesktopPreviewAction)"
+    ${EndIf}
+FunctionEnd
+
+Function LaunchSelectedPreview
+    ${If} $BundledDesktopInstalled == 1
+        Exec '"$INSTDIR\superdesktop-app.exe" --preview'
+    ${Else}
+        Exec '"$INSTDIR\SuperExplorer.exe" ${APP_ARGS}'
+    ${EndIf}
+FunctionEnd
+!endif
+
+!ifdef INCLUDE_SUPERDESKTOP
+Function un.ValidateSuperDesktopOwnership
+    !insertmacro ReadSuperDesktopOwner $4 $5
+    !insertmacro NormalizeSuperDesktopDirectory $6 "$INSTDIR"
+    StrCpy $BundledDesktopInstalled 0
+    ${If} $4 != ""
+    ${AndIf} $4 == $6
+        ${If} $5 != "SuperExplorer"
+            SetErrorLevel 1603
+            MessageBox MB_ICONSTOP|MB_OK "$(SuperDesktopInstallConflict)" /SD IDOK
+            Abort
+        ${EndIf}
+        StrCpy $BundledDesktopInstalled 1
+    ${EndIf}
+FunctionEnd
+!endif
+
 Section "Uninstall"
     SetShellVarContext current
     !ifdef INCLUDE_SUPERDESKTOP
-        !insertmacro QuiesceSuperDesktopUninstall "$INSTDIR"
+        Call un.ValidateSuperDesktopOwnership
+        ${If} $BundledDesktopInstalled == 1
+            !insertmacro QuiesceSuperDesktopUninstall "$INSTDIR"
+        ${EndIf}
     !endif
 
     InitPluginsDir
@@ -427,7 +529,9 @@ un.service_ready_for_delete:
     ${EndIf}
 
     !ifdef INCLUDE_SUPERDESKTOP
-        !insertmacro UninstallSuperDesktopFiles "$INSTDIR"
+        ${If} $BundledDesktopInstalled == 1
+            !insertmacro UninstallSuperDesktopFiles "$INSTDIR"
+        ${EndIf}
     !endif
 
     Delete "$DESKTOP\${PRODUCT_NAME}.lnk"

@@ -1,5 +1,10 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 SuperDesktop 合併安裝器選裝
+
+- 全新安裝預設只選取 SuperExplorer。可在元件頁勾選 SuperDesktop，或以 `/S /SUPERDESKTOP` 明確選裝。既有合併安裝在升級時保留 SuperDesktop。獨立安裝由原有安裝程式維護，合併安裝器只會移除由自己安裝的 SuperDesktop。
+- Windows 執行 `scripts/test_installer_component_selection.ps1` 通過 12 個案例，涵蓋全新安裝、明確選裝、新舊安裝紀錄升級、安裝位置衝突和移除範圍。測試執行正式的 NSIS 選擇與所有權分流，透過隔離檔案與環境值驗證，不註冊服務或套件。報告位於 `target/installer-selection-067ad9f83a60437bac72bcd4bdce3f49`。兩種正式安裝程式的封裝位於 `target/installer-component-final-6e29e3e1e6c14cf6b5d43819c806f10e`。MSIX 註冊、安裝失敗回滾與正式 Shell 接管仍待隔離 Windows 實機驗收。
+
 ## 2026-12-20 SuperDesktop 安裝器試用入口
 
 - 兩種安裝器完成頁的「試用 SuperDesktop」預設不勾選。桌面及一般開始選單捷徑啟動試用。開始選單的「SuperDesktop Shell」捷徑供使用者明確選擇接管。試用的工作列右鍵可直接關閉試用，只有正式 Shell 模式提供回到預設 Explorer 的選項。
