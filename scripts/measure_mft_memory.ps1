@@ -43,11 +43,49 @@ function Read-MftDiagnostics([byte]$Kind) {
     }
 }
 
+function Get-MftServiceIdentity {
+    $service = Get-CimInstance Win32_Service -Filter "Name = 'SuperExplorerMft'"
+    if ($null -eq $service) { return $null }
+    $pidValue = [uint32]$service.ProcessId
+    $observed = if ($pidValue -gt 0) {
+        Get-CimInstance Win32_Process -Filter "ProcessId = $pidValue"
+    } else { $null }
+    $configuredImage = $null
+    $commandLine = [Environment]::ExpandEnvironmentVariables([string]$service.PathName)
+    $match = [regex]::Match($commandLine, '^\s*(?:"(?<path>[^"]+)"|(?<path>[A-Za-z]:\\.+?\.exe))(?:\s|$)', 'IgnoreCase')
+    if ($match.Success) {
+        $imagePath = $match.Groups['path'].Value
+        if ($imagePath -match '^[A-Za-z]:\\' -and (Test-Path -LiteralPath $imagePath -PathType Leaf)) {
+            try {
+                $image = Get-Item -LiteralPath $imagePath
+                $configuredImage = [ordered]@{
+                    path = $image.FullName
+                    size_bytes = $image.Length
+                    last_write_utc = $image.LastWriteTimeUtc.ToString('o')
+                    file_version = $image.VersionInfo.FileVersion
+                    sha256 = (Get-FileHash -LiteralPath $image.FullName -Algorithm SHA256).Hash
+                }
+            } catch {
+                # The installed image can be replaced between identifying it and reading it.
+                $configuredImage = $null
+            }
+        }
+    }
+    [ordered]@{
+        pid = $pidValue
+        process_created_utc = if ($null -ne $observed -and $null -ne $observed.CreationDate) {
+            $observed.CreationDate.ToUniversalTime().ToString('o')
+        } else { $null }
+        configured_image_on_disk = $configuredImage
+    }
+}
+
 $root = Split-Path $PSScriptRoot -Parent
 $revision = git -C $root rev-parse HEAD
 if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the workspace revision.' }
 $output = [IO.Path]::GetFullPath($OutputPath)
 $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($output))
+$serviceBefore = Get-MftServiceIdentity
 $samples = @(for ($sample = 0; $sample -lt $SampleCount; $sample++) {
     $diag = $null
     $diagnosticsError = $null
@@ -89,6 +127,8 @@ $samples = @(for ($sample = 0; $sample -lt $SampleCount; $sample++) {
 [ordered]@{
     phase = $Phase
     workspace_revision = $revision
+    service_before = $serviceBefore
+    service_after = Get-MftServiceIdentity
     samples = $samples
 } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $output -Encoding utf8
 Get-Item -LiteralPath $output
