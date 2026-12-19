@@ -4,6 +4,7 @@
 
 - 本機檔案備援搜尋使用 Windows 目前登錄的桌面、文件和下載位置，支援將資料夾移到其他磁碟或同步目錄。單一位置無法取得時沿用使用者設定檔裡的對應資料夾。已有的釘選和最近使用項目仍可在舊路徑讀取。隔離試用指定了其他使用者設定檔時，搜尋範圍保持在該設定檔。 [Windows 已知資料夾 API](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetknownfolderpath)
 - 331 項單元測試通過，包含從替身的重新導向目錄搜尋繁中檔名、合併相同的搜尋根目錄及驗證隔離設定檔。第一次 release 驗證的本機結果正常，索引結果未在期限內回傳。重跑時本機結果 81 ms、索引結果 761 ms，停用索引時本機結果 77 ms。實際開始按鈕暖開首繪中位數 16 ms。紀錄位於 `target/registered-explorer-691421985617464aad901adfa8ef1db9`。
+- 同一執行檔追加三輪驗證均通過，索引結果於 778–836 ms 回傳，有索引及停用索引時的本機結果分別為 74–76 ms 與 67–80 ms。
 
 ## 2026-12-20 獨立 SuperDesktop 解析已安裝的 SuperExplorer
 
