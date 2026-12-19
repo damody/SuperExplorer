@@ -1,5 +1,9 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 SuperDesktop 安裝器與 Guardian 回歸複驗
+
+- Windows 執行 `cargo test --locked --offline -p shell-installer -p superdesktop-guardian`，共 21 項測試通過。涵蓋驗證失敗時回復原值、回復失敗時保留復原紀錄、不合規程序被拒絕，以及 Guardian 回報父程序身分和復原結果。測試使用記憶體登錄替身與隔離的暫存位置。實機 Shell 接管及安裝器升級另有獨立驗收。
+
 ## 2026-12-20 SuperExplorer 多視窗選檔分流
 
 - 多個 SuperExplorer 視窗開啟時，要求重用分頁的命令會保留 300 ms，讓已有目標資料夾的視窗優先領取。背景分頁與作用中分頁使用相同的路徑比較。若沒有視窗領取，其他視窗便能處理請求並開啟目標資料夾。只有一個視窗時直接處理。
