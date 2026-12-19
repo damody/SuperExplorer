@@ -115,7 +115,7 @@ impl MftEntryV1 {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct MftIndexV1 {
     entries: BTreeMap<u64, StoredEntry>,
     children: BTreeMap<u64, Vec<u64>>,
@@ -239,21 +239,9 @@ impl MftIndexBuilder {
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<MftIndexV1, String> {
         self.names.shrink_to_fit();
-        let mut children = BTreeMap::<u64, Vec<u64>>::new();
-        for (ordinal, (&reference, entry)) in self.entries.iter().enumerate() {
-            if ordinal % 4096 == 0 && cancelled() {
-                return Err("MFT index construction cancelled".to_owned());
-            }
-            if reference != entry.parent_reference {
-                children
-                    .entry(entry.parent_reference)
-                    .or_default()
-                    .push(reference);
-            }
-        }
         let index = MftIndexV1 {
+            children: build_child_links(&self.entries, &mut cancelled)?,
             entries: self.entries,
-            children,
             names: self.names,
             dead_name_bytes: 0,
             memory_cache: Default::default(),
@@ -264,6 +252,25 @@ impl MftIndexBuilder {
         index.snapshot().walk_topology(cancelled, |_| true)?;
         Ok(index)
     }
+}
+
+fn build_child_links(
+    entries: &BTreeMap<u64, StoredEntry>,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<BTreeMap<u64, Vec<u64>>, String> {
+    let mut children = BTreeMap::<u64, Vec<u64>>::new();
+    for (ordinal, (&reference, entry)) in entries.iter().enumerate() {
+        if ordinal % 4096 == 0 && cancelled() {
+            return Err("MFT index construction cancelled".to_owned());
+        }
+        if reference != entry.parent_reference {
+            children
+                .entry(entry.parent_reference)
+                .or_default()
+                .push(reference);
+        }
+    }
+    Ok(children)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -488,13 +495,7 @@ impl MftIndexV1 {
     pub fn from_entries(entries: BTreeMap<u64, MftEntryV1>) -> Self {
         Self::from_entries_cancelled(entries, || false).unwrap_or_else(|error| {
             tracing::error!(%error, "in-memory MFT construction failed");
-            Self {
-                memory_cache: Default::default(),
-                entries: BTreeMap::new(),
-                children: BTreeMap::new(),
-                names: String::new(),
-                dead_name_bytes: 0,
-            }
+            Self::default()
         })
     }
 
@@ -1025,12 +1026,13 @@ pub fn read_index_bounded(
     }
     let count = read_stream_u64(&mut reader)?;
     let _ = usize::try_from(count).map_err(|_| "MFT index is too large")?;
-    let mut entries = BTreeMap::new();
+    let mut index = MftIndexV1::default();
+    let mut name_buffer = Vec::new();
     let maximum_entries = volume_limit_bytes / 1_024;
     let mut file_bytes = 0_usize;
     let mut complete = true;
     for _ in 0..count {
-        if entries.len() >= maximum_entries {
+        if index.entries.len() >= maximum_entries {
             complete = false;
             break;
         }
@@ -1051,12 +1053,12 @@ pub fn read_index_bounded(
             return Err("MFT index name exceeds the safety limit".to_owned());
         }
         let name = if file_bytes.saturating_add(name_length) <= file_limit_bytes {
-            let mut name = vec![0_u8; name_length];
+            name_buffer.resize(name_length, 0);
             reader
-                .read_exact(&mut name)
+                .read_exact(&mut name_buffer)
                 .map_err(|error| error.to_string())?;
-            file_bytes = file_bytes.saturating_add(name.capacity());
-            String::from_utf8(name).map_err(|error| error.to_string())?
+            file_bytes = file_bytes.saturating_add(name_length);
+            std::str::from_utf8(&name_buffer).map_err(|error| error.to_string())?
         } else {
             let skipped = std::io::copy(
                 &mut std::io::Read::by_ref(&mut reader).take(name_length as u64),
@@ -1067,10 +1069,9 @@ pub fn read_index_bounded(
                 return Err("MFT index name is truncated".to_owned());
             }
             complete = false;
-            String::new()
+            ""
         };
-        entries.insert(
-            reference,
+        let stored = StoredEntry::new(
             MftEntryV1 {
                 reference,
                 parent_reference,
@@ -1079,9 +1080,22 @@ pub fn read_index_bounded(
                 allocated_bytes,
                 is_directory: directory[0] != 0,
             },
+            &mut index.names,
         );
+        if let Some(replaced) = index.entries.insert(reference, stored) {
+            // Legacy snapshots normalize sequence numbers and keep the last
+            // row when multiple records have the same normalized reference.
+            index.dead_name_bytes += replaced.name.len;
+            index.compact_names_if_needed();
+        }
     }
-    Ok((MftIndexV1::from_entries(entries), complete))
+    if index.dead_name_bytes == 0 {
+        index.names.shrink_to_fit();
+    } else {
+        index.compact_names();
+    }
+    index.children = build_child_links(&index.entries, || false)?;
+    Ok((index, complete))
 }
 
 fn read_stream_u64(reader: &mut impl std::io::Read) -> Result<u64, String> {
@@ -1601,6 +1615,78 @@ mod tests {
             );
         }
         MftIndexV1::from_entries(records)
+    }
+
+    #[test]
+    fn bounded_legacy_read_preserves_normalized_duplicates_and_budget_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fixture.semftidx");
+        let early = (2_u64 << 48) | 20;
+        let late = (3_u64 << 48) | 20;
+        let leaf = (2_u64 << 48) | 30;
+        let entry = |reference, parent_reference, name: &str, is_directory| MftEntryV1 {
+            reference,
+            parent_reference,
+            name: name.to_owned(),
+            logical_bytes: 7,
+            allocated_bytes: 12,
+            is_directory,
+        };
+        let fixture = MftIndexV1::from_entries(BTreeMap::from([
+            (10, entry(10, 10, "root", true)),
+            (early, entry(early, 10, "first", true)),
+            (leaf, entry(leaf, early, "leaf", false)),
+            (late, entry(late, 10, "新", true)),
+        ]));
+        write_index_record(&path, &fixture).unwrap();
+
+        let index = read_index(&path).unwrap();
+        assert_eq!(index.entries().len(), 3);
+        assert_eq!(index.entry(20).unwrap().name, "新");
+        assert_eq!(index.entry(30).unwrap().parent_reference, 20);
+        assert_eq!(
+            index
+                .aggregate_subtree_bounded(20, 3, || false)
+                .unwrap()
+                .file_count,
+            1
+        );
+
+        let (name_limited, complete) = read_index_bounded(&path, usize::MAX, 13).unwrap();
+        assert!(!complete);
+        assert_eq!(name_limited.entry(20).unwrap().name, "");
+        assert_eq!(name_limited.entry(30).unwrap().name, "leaf");
+
+        let (record_limited, complete) = read_index_bounded(&path, 2 * 1024, usize::MAX).unwrap();
+        assert!(!complete);
+        assert_eq!(record_limited.entries().len(), 2);
+        assert_eq!(record_limited.entry(20).unwrap().name, "first");
+    }
+
+    #[test]
+    #[ignore = "explicit memory comparison using a generated one-million-record legacy snapshot"]
+    fn benchmark_legacy_snapshot_read() {
+        let path = std::env::var_os("SUPEREXPLORER_MFT_LEGACY_BENCH_PATH")
+            .map(std::path::PathBuf::from)
+            .expect("set SUPEREXPLORER_MFT_LEGACY_BENCH_PATH");
+        let entries = 1_000_000;
+        if std::env::var_os("SUPEREXPLORER_MFT_LEGACY_BENCH_SEED").is_some() {
+            write_index_record(&path, &budget_fixture(entries)).unwrap();
+            return;
+        }
+        let started = std::time::Instant::now();
+        let index = read_index(&path).unwrap();
+        let load_us = started.elapsed().as_micros();
+        assert_eq!(index.entries().len(), entries);
+        assert_eq!(
+            index.entry(entries as u64).unwrap().name,
+            "record-01000000-with-name"
+        );
+        let memory = index.memory_breakdown();
+        println!(
+            "legacy_load_us={load_us} records={entries} volume_index_bytes={} file_data_bytes={}",
+            memory.volume_index_bytes, memory.file_data_bytes,
+        );
     }
 
     #[test]
