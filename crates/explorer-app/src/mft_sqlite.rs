@@ -43,6 +43,13 @@ const MAX_ENTRY_NAME_BYTES: usize = 64 * 1024;
 const SQLITE_LENGTH_LIMIT_BYTES: i32 = (MAX_ENTRY_NAME_BYTES + 4096) as i32;
 const MAX_INDEX_DECODED_BYTES: usize = 8 * 1024 * 1024 * 1024;
 
+pub struct MftSearchEntry<'a> {
+    pub name: &'a str,
+    pub relative_path: &'a str,
+    pub is_directory: bool,
+    pub logical_bytes: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StoreIdentityV1 {
     pub volume: VolumeIdentityV2,
@@ -989,25 +996,45 @@ impl MftSqliteStoreV1 {
         load_index_from_connection(&self.connection)
     }
 
-    /// Read-only filename search load. Identity/journal matching is the service's job;
-    /// search only needs reconstructed names from the admitted store.
-    pub fn load_index_read_only_for_search(
+    /// Streams a subtree from the service-owned durable index as the caller.
+    /// No privileged IPC or volume-wide in-memory search snapshot is needed.
+    pub fn visit_search_subtree(
         path: &Path,
         fixed_root: &Path,
-    ) -> Result<MftIndexV1, String> {
+        volume_serial: u64,
+        root_reference: u64,
+        cancelled: impl Fn() -> bool + Send + 'static,
+        visitor: impl FnMut(MftSearchEntry<'_>) -> Result<(), String>,
+    ) -> Result<(), String> {
         validate_store_path(path, fixed_root)?;
         if !path.is_file() {
             return Err("MFT SQLite store is unavailable".to_owned());
         }
-        let connection = Connection::open_with_flags(
+        let mut connection = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|error| error.to_string())?;
         connection
-            .busy_timeout(BUSY_TIMEOUT)
+            .busy_timeout(Duration::from_millis(250))
             .map_err(|error| error.to_string())?;
-        load_index_from_connection(&connection)
+        // SQLite can spill a wide traversal queue rather than retaining an
+        // entire directory or volume in the caller's private memory.
+        connection
+            .execute_batch(
+                "PRAGMA temp_store=FILE; PRAGMA cache_size=-2048; PRAGMA temp.cache_size=-2048;",
+            )
+            .map_err(|error| error.to_string())?;
+        connection.set_limit(Limit::SQLITE_LIMIT_LENGTH, 128 * 1024);
+        connection.progress_handler(1000, Some(cancelled));
+        let snapshot = connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
+        let identity = read_identity(&snapshot)?;
+        if !identity.complete || identity.volume.serial != volume_serial {
+            return Err("MFT SQLite search index is incomplete or for another volume".to_owned());
+        }
+        visit_search_subtree(&snapshot, root_reference, visitor)
     }
 
     pub fn canonical_members(path: &Path) -> [PathBuf; 3] {
@@ -1269,6 +1296,62 @@ fn atomic_replace_file(
         std::fs::rename(destination, backup).map_err(|error| error.to_string())?;
     }
     std::fs::rename(source, destination).map_err(|error| error.to_string())
+}
+
+fn visit_search_subtree(
+    snapshot: &Connection,
+    root: u64,
+    mut visitor: impl FnMut(MftSearchEntry<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let root = encode_u64(root);
+    let root_exists: bool = snapshot
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM entries WHERE reference = ?1 AND kind = 1)",
+            [root],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if !root_exists {
+        return Err("MFT SQLite search root is unavailable".to_owned());
+    }
+    let mut statement = snapshot
+        .prepare(
+            "WITH RECURSIVE subtree(reference, name, relative_path, kind, logical_bytes, depth) AS (
+                 VALUES (?1, '', '', 1, 0, 0)
+                 UNION ALL
+                 SELECT child.reference, child.name,
+                        CASE WHEN subtree.depth = 0 THEN child.name
+                             ELSE subtree.relative_path || '/' || child.name END,
+                        child.kind, child.logical_bytes, subtree.depth + 1
+                 FROM subtree
+                 JOIN entries child ON child.parent_reference = subtree.reference
+                 WHERE subtree.kind = 1 AND subtree.depth < 1024
+                   AND child.reference != ?1 AND child.reference != child.parent_reference
+                   AND child.name NOT IN ('', '.', '..')
+                   AND length(CAST(child.name AS BLOB)) <= 1024
+                   AND instr(child.name, '/') = 0 AND instr(child.name, char(92)) = 0
+                   AND instr(child.name, ':') = 0 AND instr(child.name, char(0)) = 0
+                 ORDER BY 6 DESC
+             )
+             SELECT name, relative_path, kind, logical_bytes FROM subtree WHERE depth != 0",
+        )
+        .map_err(|error| error.to_string())?;
+    let mut rows = statement.query([root]).map_err(|error| error.to_string())?;
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        let text = |column| -> Result<&str, String> {
+            row.get_ref(column)
+                .map_err(|error| error.to_string())?
+                .as_str()
+                .map_err(|error| error.to_string())
+        };
+        visitor(MftSearchEntry {
+            name: text(0_usize)?,
+            relative_path: text(1_usize)?,
+            is_directory: row.get::<_, i64>(2).map_err(|error| error.to_string())? != 0,
+            logical_bytes: decode_u64(row.get(3).map_err(|error| error.to_string())?),
+        })?;
+    }
+    Ok(())
 }
 
 fn snapshot_name<'a>(row: &'a rusqlite::Row<'_>) -> Result<&'a str, String> {
@@ -1973,6 +2056,146 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn read_only_search_streams_one_subtree_and_checks_volume() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("C.mft.sqlite3");
+        let mut store = MftSqliteStoreV1::create(&path, directory.path(), identity()).unwrap();
+        let entry = |reference, parent_reference, name: &str, is_directory| MftChangeV2 {
+            reference,
+            parent_reference,
+            name: name.to_owned(),
+            is_directory,
+            ..change(reference)
+        };
+        store
+            .commit_changes(
+                &[
+                    entry(5, 5, ".", true),
+                    entry(10, 5, "root", true),
+                    entry(11, 10, "資料", true),
+                    entry(12, 11, "報告.txt", false),
+                    entry(13, 5, "outside.txt", false),
+                    entry(14, 10, "..", true),
+                    entry(15, 14, "hidden.txt", false),
+                ],
+                next(1),
+                CommitFailurePointV1::None,
+            )
+            .unwrap();
+        let mut rows = Vec::new();
+        MftSqliteStoreV1::visit_search_subtree(
+            &path,
+            directory.path(),
+            7,
+            10,
+            || false,
+            |row| {
+                rows.push((
+                    row.relative_path.to_owned(),
+                    row.name.to_owned(),
+                    row.is_directory,
+                ));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("資料".to_owned(), "資料".to_owned(), true),
+                ("資料/報告.txt".to_owned(), "報告.txt".to_owned(), false),
+            ]
+        );
+        assert!(
+            MftSqliteStoreV1::visit_search_subtree(
+                &path,
+                directory.path(),
+                8,
+                10,
+                || false,
+                |_| panic!("wrong volume must emit no rows"),
+            )
+            .is_err()
+        );
+        assert!(
+            MftSqliteStoreV1::visit_search_subtree(
+                &path,
+                directory.path(),
+                7,
+                12,
+                || false,
+                |_| panic!("a file cannot be a search root"),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly selected folder in a real installed MFT index"]
+    fn benchmark_installed_search_subtree() {
+        use crate::mft_size_map::{file_reference_number, volume_serial_number};
+        let root = std::env::var_os("SUPEREXPLORER_MFT_SEARCH_BENCH_ROOT")
+            .map(PathBuf::from)
+            .expect("set SUPEREXPLORER_MFT_SEARCH_BENCH_ROOT");
+        let mode = std::env::var("SUPEREXPLORER_MFT_SEARCH_BENCH_MODE")
+            .expect("set SUPEREXPLORER_MFT_SEARCH_BENCH_MODE to full or stream");
+        let letter = crate::volume_drive_letter(&root).expect("benchmark root needs a drive");
+        let path = crate::mft_sqlite_path(letter);
+        let started = std::time::Instant::now();
+        let count = match mode.as_str() {
+            "full" => {
+                let connection =
+                    Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+                let index = load_index_from_connection(&connection).unwrap();
+                let reference = file_reference_number(&root).unwrap();
+                index
+                    .entries()
+                    .filter(|entry| {
+                        // Count the same anchored descendants even in a store
+                        // whose volume-root record was omitted.
+                        let mut parent = entry.parent_reference;
+                        for _ in 0..1024 {
+                            if parent == reference {
+                                return entry.reference != reference;
+                            }
+                            let Some(ancestor) = index.entry(parent) else {
+                                break;
+                            };
+                            if !ancestor.is_directory || ancestor.parent_reference == parent {
+                                break;
+                            }
+                            parent = ancestor.parent_reference;
+                        }
+                        false
+                    })
+                    .count()
+            }
+            "stream" => {
+                let mut count = 0;
+                MftSqliteStoreV1::visit_search_subtree(
+                    &path,
+                    &crate::mft_index_cache_root(),
+                    volume_serial_number(&root).unwrap(),
+                    file_reference_number(&root).unwrap(),
+                    || false,
+                    |_| {
+                        count += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                count
+            }
+            _ => panic!("unknown benchmark mode"),
+        };
+        println!(
+            "mode={mode} descendants={count} elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
+        assert!(count > 0);
     }
 
     #[test]

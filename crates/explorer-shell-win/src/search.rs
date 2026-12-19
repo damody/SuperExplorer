@@ -455,8 +455,26 @@ fn execute_mft_only<P: RequiredTerminalPublisher>(
         SearchSourcePhase::Active,
         None,
     )?;
-    let outcome = match load_mft_index_for_search(root) {
-        Ok(index) => search_mft_index(context, root, expression, &index, events),
+    let outcome = match search_mft_entries(context, root, expression, events, |visitor| {
+        let letter = indexable_drive_letter(root)
+            .ok_or_else(|| "MFT search requires a local drive-letter path".to_owned())?;
+        let volume_root = PathBuf::from(format!("{letter}:\\"));
+        let serial = explorer_mft::mft_size_map::volume_serial_number(root)?;
+        if serial != explorer_mft::mft_size_map::volume_serial_number(&volume_root)? {
+            return Err("MFT search root resolves to a different volume".to_owned());
+        }
+        let reference = explorer_mft::mft_size_map::file_reference_number(root)?;
+        let cancellation = context.cancellation.clone();
+        explorer_mft::mft_sqlite::MftSqliteStoreV1::visit_search_subtree(
+            &explorer_mft::mft_sqlite_path(letter),
+            &explorer_mft::mft_index_cache_root(),
+            serial,
+            reference,
+            move || cancellation.is_cancelled(),
+            visitor,
+        )
+    }) {
+        Ok(outcome) => outcome,
         Err(detail) => {
             publish_status(
                 events,
@@ -542,57 +560,38 @@ fn execute_mft_only<P: RequiredTerminalPublisher>(
         })
 }
 
-fn load_mft_index_for_search(
-    root: &Path,
-) -> Result<explorer_mft::mft_size_map::MftIndexV1, String> {
-    let letter = indexable_drive_letter(root)
-        .ok_or_else(|| "MFT search requires a local drive-letter path".to_owned())?;
-    let path = explorer_mft::mft_sqlite_path(letter);
-    explorer_mft::mft_sqlite::MftSqliteStoreV1::load_index_read_only_for_search(
-        &path,
-        &explorer_mft::mft_index_cache_root(),
-    )
-}
-
-fn search_mft_index(
+fn search_mft_entries(
     context: &RequestContext,
     root: &Path,
     expression: &Expr,
-    index: &explorer_mft::mft_size_map::MftIndexV1,
     events: &SyncSender<ExplorerEvent>,
-) -> SearchOutcome {
-    let Some(letter) = explorer_mft::volume_drive_letter(root) else {
-        return SearchOutcome::Failed(explorer_search::BackendDiagnostic {
-            source: explorer_search::SearchSource::FileSystemFallback,
-            state: explorer_search::SearchSourceState::Failed,
-            detail: "MFT search requires a local drive-letter path".to_owned(),
-        });
-    };
-    let volume_root = PathBuf::from(format!("{}:\\", letter));
+    visit: impl FnOnce(
+        &mut dyn FnMut(explorer_mft::mft_sqlite::MftSearchEntry<'_>) -> Result<(), String>,
+    ) -> Result<(), String>,
+) -> Result<SearchOutcome, String> {
     let mut batch = Vec::new();
-    let mut matched = 0usize;
-    for (ordinal, entry) in index.entries().enumerate() {
+    let mut metrics = explorer_search::SearchMetrics::default();
+    if context.cancellation.is_cancelled() {
+        return Ok(SearchOutcome::Cancelled(metrics));
+    }
+    std::fs::read_dir(root).map_err(|error| error.to_string())?;
+    let mut published = false;
+    let mut channel_closed = false;
+    let mut parent_access = None;
+    let result = visit(&mut |entry| {
         if context.cancellation.is_cancelled() {
-            return SearchOutcome::Cancelled(explorer_search::SearchMetrics::default());
+            return Err("MFT search cancelled".to_owned());
         }
-        if ordinal % 4_096 == 0 && context.cancellation.is_cancelled() {
-            return SearchOutcome::Cancelled(explorer_search::SearchMetrics::default());
-        }
-        let Some(path) = index.reconstructed_path(entry.reference, &volume_root) else {
-            continue;
+        metrics.visited = metrics.visited.saturating_add(1);
+        let path = root.join(entry.relative_path);
+        let fallback = crate::navigation::fallback_filesystem_identity(&path);
+        let Some(id) = explorer_model::ShellItemId::from_provider_bytes(fallback) else {
+            return Ok(());
         };
-        if !path_is_under(&path, root) {
-            continue;
-        }
-        let bytes = crate::navigation::filesystem_identity(&path, entry.is_directory)
-            .unwrap_or_else(|_| crate::navigation::fallback_filesystem_identity(&path));
-        let Some(id) = explorer_model::ShellItemId::from_provider_bytes(bytes) else {
-            continue;
-        };
-        let file_entry = explorer_model::FileEntry {
+        let mut file_entry = explorer_model::FileEntry {
             id,
             display_name: entry.name.to_owned(),
-            location: LocationDescriptor::FileSystem(path),
+            location: LocationDescriptor::FileSystem(path.clone()),
             is_container: entry.is_directory,
             metadata: explorer_model::FileEntryMetadata {
                 size_bytes: (!entry.is_directory).then_some(entry.logical_bytes),
@@ -600,10 +599,36 @@ fn search_mft_index(
             },
         };
         if !explorer_search::matches_entry(expression, &file_entry) {
-            continue;
+            return Ok(());
         }
+        // The SQLite file can be readable even where the caller cannot list
+        // the indexed directory. Check enumeration as this caller before
+        // publishing a matching name.
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        if parent_access
+            .as_ref()
+            .is_none_or(|(checked, _): &(PathBuf, bool)| checked != parent)
+        {
+            let allowed = parent
+                .ancestors()
+                .take_while(|ancestor| *ancestor != root)
+                .all(|ancestor| std::fs::read_dir(ancestor).is_ok());
+            parent_access = Some((parent.to_path_buf(), allowed));
+        }
+        if !parent_access.as_ref().is_some_and(|(_, allowed)| *allowed) {
+            return Ok(());
+        }
+        let Ok(bytes) = crate::navigation::filesystem_identity(&path, entry.is_directory) else {
+            return Ok(());
+        };
+        let Some(id) = explorer_model::ShellItemId::from_provider_bytes(bytes) else {
+            return Ok(());
+        };
+        file_entry.id = id;
         batch.push(file_entry);
-        matched = matched.saturating_add(1);
+        metrics.matched = metrics.matched.saturating_add(1);
         if batch.len() >= 64 {
             if events
                 .send(ExplorerEvent::SearchBatch {
@@ -613,13 +638,36 @@ fn search_mft_index(
                 })
                 .is_err()
             {
-                return SearchOutcome::Failed(explorer_search::BackendDiagnostic {
-                    source: explorer_search::SearchSource::FileSystemFallback,
-                    state: explorer_search::SearchSourceState::Failed,
-                    detail: "result channel closed".to_owned(),
-                });
+                channel_closed = true;
+                return Err("result channel closed".to_owned());
             }
+            published = true;
         }
+        Ok(())
+    });
+    if context.cancellation.is_cancelled() {
+        return Ok(SearchOutcome::Cancelled(metrics));
+    }
+    if let Err(detail) = result {
+        let source = explorer_search::SearchSource::FileSystemFallback;
+        if channel_closed {
+            return Ok(SearchOutcome::Failed(explorer_search::BackendDiagnostic {
+                source,
+                state: explorer_search::SearchSourceState::Failed,
+                detail,
+            }));
+        }
+        if published {
+            return Ok(SearchOutcome::Partial {
+                metrics,
+                diagnostic: explorer_search::BackendDiagnostic {
+                    source,
+                    state: explorer_search::SearchSourceState::Partial,
+                    detail,
+                },
+            });
+        }
+        return Err(detail);
     }
     if !batch.is_empty()
         && events
@@ -630,27 +678,13 @@ fn search_mft_index(
             })
             .is_err()
     {
-        return SearchOutcome::Failed(explorer_search::BackendDiagnostic {
+        return Ok(SearchOutcome::Failed(explorer_search::BackendDiagnostic {
             source: explorer_search::SearchSource::FileSystemFallback,
             state: explorer_search::SearchSourceState::Failed,
             detail: "result channel closed".to_owned(),
-        });
+        }));
     }
-    let mut metrics = explorer_search::SearchMetrics::default();
-    metrics.matched = matched;
-    SearchOutcome::Finished(metrics)
-}
-
-fn path_is_under(path: &Path, root: &Path) -> bool {
-    let path = normalize_search_path(path);
-    let root = normalize_search_path(root);
-    path != root && (path.starts_with(&(root.clone() + "\\")) || path.starts_with(&(root + "/")))
-}
-
-fn normalize_search_path(path: &Path) -> String {
-    path.to_string_lossy()
-        .trim_end_matches(['\\', '/'])
-        .to_lowercase()
+    Ok(SearchOutcome::Finished(metrics))
 }
 
 enum EverythingWorkerEvent {
@@ -1100,60 +1134,29 @@ mod tests {
     }
 
     #[test]
-    fn mft_index_search_matches_reconstructed_filenames_under_the_root() {
-        use explorer_mft::mft_size_map::{MftEntryV1, MftIndexV1};
-        use std::collections::BTreeMap;
-        let root = MftEntryV1 {
-            reference: 5,
-            parent_reference: 5,
-            name: String::new(),
-            logical_bytes: 0,
-            allocated_bytes: 0,
-            is_directory: true,
-        };
-        let users = MftEntryV1 {
-            reference: 12,
-            parent_reference: 5,
-            name: "Users".to_owned(),
-            logical_bytes: 0,
-            allocated_bytes: 0,
-            is_directory: true,
-        };
-        let hit = MftEntryV1 {
-            reference: 34,
-            parent_reference: 12,
-            name: "報告.txt".to_owned(),
-            logical_bytes: 8,
-            allocated_bytes: 4096,
-            is_directory: false,
-        };
-        let miss = MftEntryV1 {
-            reference: 35,
-            parent_reference: 12,
-            name: "other.bin".to_owned(),
-            logical_bytes: 4,
-            allocated_bytes: 4096,
-            is_directory: false,
-        };
-        let index = MftIndexV1::from_entries(BTreeMap::from([
-            (root.reference, root),
-            (users.reference, users),
-            (hit.reference, hit),
-            (miss.reference, miss),
-        ]));
+    fn mft_search_publishes_only_existing_matches_under_the_root() {
+        use explorer_mft::mft_sqlite::MftSearchEntry;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("報告.txt"), b"report").unwrap();
+        std::fs::write(root.path().join("other.bin"), b"other").unwrap();
         let context = RequestContext::new(
             explorer_model::TabId::new(),
             explorer_model::Generation::new(1),
         );
         let (events, receiver) = mpsc::sync_channel(8);
         let expression = parse("報告").unwrap();
-        let outcome = search_mft_index(
-            &context,
-            Path::new(r"C:\Users"),
-            &expression,
-            &index,
-            &events,
-        );
+        let outcome = search_mft_entries(&context, root.path(), &expression, &events, |visit| {
+            for name in ["報告.txt", "舊報告.txt", "other.bin"] {
+                visit(MftSearchEntry {
+                    name,
+                    relative_path: name,
+                    is_directory: false,
+                    logical_bytes: 8,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
         assert!(matches!(outcome, SearchOutcome::Finished(_)));
         let mut names = Vec::new();
         while let Ok(event) = receiver.try_recv() {
