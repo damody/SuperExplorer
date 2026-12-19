@@ -108,7 +108,8 @@ fn log_operation_terminal(context: &RequestContext, outcome: &OperationTerminal)
     );
 }
 
-fn locations_identify_same_child(
+/// Checks whether a navigation or selection request refers to the same location.
+pub fn locations_identify_same_child(
     candidate: &LocationDescriptor,
     left: &LocationDescriptor,
 ) -> bool {

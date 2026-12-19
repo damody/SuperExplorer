@@ -23,6 +23,14 @@ pub fn activate_existing_window() -> bool {
 
 /// Finds the existing main window of this exact executable, in desktop Z order.
 pub(crate) fn find_existing_window() -> Option<HWND> {
+    search_existing_windows(false).0
+}
+
+pub(crate) fn find_existing_window_and_peer() -> (Option<HWND>, bool) {
+    search_existing_windows(true)
+}
+
+fn search_existing_windows(look_for_peer: bool) -> (Option<HWND>, bool) {
     use windows::Win32::{
         Foundation::LPARAM,
         System::Threading::{
@@ -38,6 +46,8 @@ pub(crate) fn find_existing_window() -> Option<HWND> {
     struct Search {
         executable: std::path::PathBuf,
         window: Option<HWND>,
+        look_for_peer: bool,
+        has_peer: bool,
     }
     // SAFETY: EnumWindows invokes this synchronously while Search is exclusively borrowed.
     #[expect(
@@ -78,16 +88,24 @@ pub(crate) fn find_existing_window() -> Option<HWND> {
                 .to_string_lossy()
                 .eq_ignore_ascii_case(&search.executable.to_string_lossy())
             {
+                if search.window.is_some() {
+                    search.has_peer = true;
+                    return BOOL(0);
+                }
                 search.window = Some(hwnd);
-                return BOOL(0);
+                return BOOL(i32::from(search.look_for_peer));
             }
         }
         BOOL(1)
     }
-    let executable = std::env::current_exe().ok()?;
+    let Ok(executable) = std::env::current_exe() else {
+        return (None, false);
+    };
     let mut search = Search {
         executable,
         window: None,
+        look_for_peer,
+        has_peer: false,
     };
     // SAFETY: Search and the callback remain live throughout synchronous enumeration.
     #[expect(
@@ -97,7 +115,7 @@ pub(crate) fn find_existing_window() -> Option<HWND> {
     unsafe {
         let _ = EnumWindows(Some(visit), LPARAM((&raw mut search) as isize));
     }
-    search.window
+    (search.window, search.has_peer)
 }
 
 pub(crate) fn activate_window(window: HWND) -> bool {

@@ -19,13 +19,15 @@
 use std::{
     collections::VecDeque,
     env, fs,
+    io::Read as _,
+    os::windows::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
     sync::{
         Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use explorer_model::LocationDescriptor;
@@ -35,7 +37,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_SUCCESS, WAIT_ABANDONED, WAIT_OBJECT_0, WIN32_ERROR},
+        Foundation::{CloseHandle, ERROR_SUCCESS, GENERIC_READ, WAIT_ABANDONED, WAIT_OBJECT_0, WIN32_ERROR},
+        Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE},
         System::{
             Registry::{
                 HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -52,6 +55,7 @@ const INTERCEPT_OWNER_MUTEX: &str = "Local\\SuperExplorer.ExplorerInterceptOwner
 const DIRECTORY_SHELL_SUBKEY: &str = r"Software\Classes\Directory\shell";
 const SUPEREXPLORER_VERB_NAME: &str = "SuperExplorerOpen";
 const SUPEREXPLORER_BACKUP_VALUE: &str = "SuperExplorerBackupDefault";
+const BACKGROUND_TAB_CLAIM_INTERVAL: Duration = Duration::from_millis(300);
 
 static IN_PROCESS_QUEUE: OnceLock<Mutex<VecDeque<InterceptedTabEvent>>> = OnceLock::new();
 static STOPPED: AtomicBool = AtomicBool::new(false);
@@ -66,6 +70,8 @@ pub struct InterceptedTabRequest {
     pub selected_item: Option<LocationDescriptor>,
     #[serde(default)]
     reuse_matching_tab: bool,
+    #[serde(default)]
+    prefer_existing_tab_across_windows: bool,
 }
 
 fn in_process_queue() -> &'static Mutex<VecDeque<InterceptedTabEvent>> {
@@ -125,6 +131,7 @@ pub fn forward_tab_to_running_instance(
         location,
         selected_item,
         reuse_matching_tab: false,
+        prefer_existing_tab_across_windows: false,
     })
 }
 
@@ -136,13 +143,20 @@ pub fn forward_reusing_tab(
         location,
         selected_item,
         reuse_matching_tab: true,
+        prefer_existing_tab_across_windows: false,
     })
 }
 
-fn forward_to_running_instance(request: InterceptedTabRequest) -> bool {
-    let Some(window) = crate::launch_coordination::find_existing_window() else {
+fn forward_to_running_instance(mut request: InterceptedTabRequest) -> bool {
+    let (window, has_peer) = if request.reuse_matching_tab {
+        crate::launch_coordination::find_existing_window_and_peer()
+    } else {
+        (crate::launch_coordination::find_existing_window(), false)
+    };
+    let Some(window) = window else {
         return false;
     };
+    request.prefer_existing_tab_across_windows = has_peer;
     // This process was started by the shell for the user's own action, so it may
     // hand its foreground right to the running instance that opens the tab.
     let _ = unsafe {
@@ -156,7 +170,9 @@ fn forward_to_running_instance(request: InterceptedTabRequest) -> bool {
     }
     // Windows can deny activation to a background caller. The running app's
     // queue still accepts the selection and its window can try activation again.
-    let _ = crate::launch_coordination::activate_window(window);
+    if !has_peer {
+        let _ = crate::launch_coordination::activate_window(window);
+    }
     true
 }
 
@@ -176,7 +192,9 @@ pub fn drain_intercepted_tabs(window_hwnd: u64) -> Vec<InterceptedTabEvent> {
     if let Ok(mut queue) = in_process_queue().lock() {
         out.extend(queue.drain(..));
     }
-    for request in drain_queued_tab_files(&intercept_queue_dir()) {
+    for request in drain_queued_tab_files(&intercept_queue_dir(), SystemTime::now(), |location| {
+        crate::explorer_handoff::live_window_has_tab(window_hwnd, location)
+    }) {
         out.push(request.into_event());
     }
     out
@@ -568,7 +586,11 @@ fn write_queued_tab_request(dir: &Path, request: &InterceptedTabRequest) -> bool
     true
 }
 
-fn drain_queued_tab_files(dir: &Path) -> Vec<InterceptedTabRequest> {
+fn drain_queued_tab_files(
+    dir: &Path,
+    now: SystemTime,
+    has_open_tab: impl Fn(&LocationDescriptor) -> bool,
+) -> Vec<InterceptedTabRequest> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -584,12 +606,34 @@ fn drain_queued_tab_files(dir: &Path) -> Vec<InterceptedTabRequest> {
     files.sort();
     let mut out = Vec::new();
     for path in files {
-        if let Ok(raw) = fs::read_to_string(&path)
+        let age = fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok());
+        if age.is_some_and(|age| age < BACKGROUND_TAB_CLAIM_INTERVAL)
+            && let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(request) = serde_json::from_str::<InterceptedTabRequest>(&raw)
+            && request.prefer_existing_tab_across_windows
+            && !has_open_tab(&request.location)
+        {
+            continue;
+        }
+        // An exclusive delete-on-close handle makes delivery a single claim,
+        // even when two processes have already enumerated the same file.
+        let Ok(mut claimed) = fs::OpenOptions::new()
+            .access_mode(GENERIC_READ.0 | DELETE.0)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+            .open(&path)
+        else {
+            continue;
+        };
+        let mut raw = String::new();
+        if claimed.read_to_string(&mut raw).is_ok()
             && let Ok(request) = serde_json::from_str::<InterceptedTabRequest>(&raw)
         {
             out.push(request);
         }
-        let _ = fs::remove_file(path);
     }
     out
 }
@@ -597,6 +641,73 @@ fn drain_queued_tab_files(dir: &Path) -> Vec<InterceptedTabRequest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_windows_deliver_each_queued_selection_once() {
+        const REQUESTS: usize = 32;
+        const WINDOWS: usize = 4;
+        let directory = tempfile::tempdir().unwrap();
+        let expected: Vec<_> = (0..REQUESTS)
+            .map(|index| InterceptedTabRequest {
+                location: LocationDescriptor::file_system(r"D:\Downloads"),
+                selected_item: Some(LocationDescriptor::file_system(format!(
+                    r"D:\Downloads\報告 {index}.txt"
+                ))),
+                reuse_matching_tab: true,
+                prefer_existing_tab_across_windows: false,
+            })
+            .collect();
+        for request in &expected {
+            assert!(write_queued_tab_request(directory.path(), request));
+        }
+        let ready = std::sync::Barrier::new(WINDOWS);
+        let choices = thread::scope(|scope| {
+            let readers: Vec<_> = (0..WINDOWS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        ready.wait();
+                        drain_queued_tab_files(directory.path(), SystemTime::now(), |_| false)
+                    })
+                })
+                .collect();
+            readers
+                .into_iter()
+                .flat_map(|reader| reader.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let mut deliveries = choices;
+        deliveries.extend(drain_queued_tab_files(directory.path(), SystemTime::now(), |_| false));
+        assert_eq!(deliveries.len(), expected.len());
+        assert!(expected.iter().all(|request| deliveries.contains(request)));
+        assert!(drain_queued_tab_files(directory.path(), SystemTime::now(), |_| false).is_empty());
+    }
+
+    #[test]
+    fn background_matching_tab_takes_priority_and_unmatched_requests_still_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let request = InterceptedTabRequest {
+            location: LocationDescriptor::file_system(r"D:\下載"),
+            selected_item: Some(LocationDescriptor::file_system(r"D:\下載\報告.txt")),
+            reuse_matching_tab: true,
+            prefer_existing_tab_across_windows: true,
+        };
+        assert!(write_queued_tab_request(directory.path(), &request));
+        let request_path = fs::read_dir(directory.path()).unwrap().next().unwrap().unwrap().path();
+        let written = request_path.metadata().unwrap().modified().unwrap();
+        assert!(drain_queued_tab_files(directory.path(), written, |_| false).is_empty());
+        let reused = drain_queued_tab_files(directory.path(), written, |location| {
+            location == &request.location
+        });
+        assert_eq!(reused, vec![request.clone()]);
+
+        assert!(write_queued_tab_request(directory.path(), &request));
+        let fallback = drain_queued_tab_files(
+            directory.path(),
+            SystemTime::now() + BACKGROUND_TAB_CLAIM_INTERVAL,
+            |_| false,
+        );
+        assert_eq!(fallback, vec![request]);
+    }
 
     #[test]
     fn resolve_open_in_tab_request_parses_folders_and_select_targets() {
@@ -639,9 +750,10 @@ mod tests {
                 r"D:\SuperExplorer\Cargo.toml",
             )),
             reuse_matching_tab: true,
+            prefer_existing_tab_across_windows: false,
         };
         assert!(write_queued_tab_request(temp.path(), &first));
-        let drained = drain_queued_tab_files(temp.path());
+        let drained = drain_queued_tab_files(temp.path(), SystemTime::now(), |_| false);
         assert_eq!(drained, vec![first.clone()]);
         assert!(matches!(
             first.clone().into_event(),
@@ -657,7 +769,7 @@ mod tests {
             old_request.into_event(),
             InterceptedTabEvent::Open { .. }
         ));
-        assert!(drain_queued_tab_files(temp.path()).is_empty());
+        assert!(drain_queued_tab_files(temp.path(), SystemTime::now(), |_| false).is_empty());
     }
 
     #[test]

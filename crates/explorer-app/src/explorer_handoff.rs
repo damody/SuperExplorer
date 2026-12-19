@@ -66,6 +66,17 @@ pub fn main_hwnd() -> u64 {
     MAIN_HWND.load(Ordering::Acquire)
 }
 
+pub(crate) fn live_window_has_tab(hwnd: u64, location: &LocationDescriptor) -> bool {
+    LIVE_WINDOW.lock().is_ok_and(|window| {
+        window.as_ref().is_some_and(|window| {
+            window.hwnd == hwnd
+                && window.tabs.iter().any(|tab| {
+                    explorer_ui::state::locations_identify_same_child(&tab.location, location)
+                })
+        })
+    })
+}
+
 pub fn is_handoff_in_progress() -> bool {
     HANDOFF_IN_PROGRESS.load(Ordering::Acquire)
 }
@@ -414,6 +425,9 @@ mod tests {
         assert_eq!(window.hwnd, 42);
         assert_eq!(window.tabs.len(), 2);
         assert_eq!(window.active, 1);
+        let same_background_tab = LocationDescriptor::file_system(r"\\?\d:\superexplorer\");
+        assert!(live_window_has_tab(42, &same_background_tab));
+        assert!(!live_window_has_tab(43, &same_background_tab));
         assert_eq!(
             explorer_shell_win::explorer_open_target(&window.tabs[0].location).as_deref(),
             Some(r"D:\SuperExplorer")
