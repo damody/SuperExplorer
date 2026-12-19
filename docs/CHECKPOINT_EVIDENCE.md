@@ -1,5 +1,11 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 工作列保留已釘選的桌面程式
+
+- 已釘選的 Windows 桌面執行檔即使關閉所有視窗，仍照釘選順序顯示。左鍵和右鍵的「開啟」都能從原路徑啟動程式。若程式已在另一個螢幕執行，會還原並嘗試將現有視窗帶到前景，沿用保留位置與大小的切換路徑。尚未執行的程式不顯示執行中底線，右鍵可取消釘選。
+- 344 項單元測試通過，包含釘選排序、同一路徑去重、沒有視窗的螢幕和右鍵動作。Windows 隔離桌面用含繁中與空格的路徑，實際從工作列連續兩次啟動並確認程式退出後仍可再開。證據位於 `SuperDesktop/target/taskbar-pinned-launch-749aea9051c947a6b8efe2d5bcfec8b8`。
+- 同版隔離複測一般視窗、最大化與從兩種最小化狀態還原，四組外框座標均維持一致。隔離桌面拒絕前景焦點切換，互動桌面的焦點切換仍待實機確認。證據位於 `SuperDesktop/target/taskbar-pin-placement-22e9644df2df4599988cfd8ee17eaf42`。
+
 ## 2026-12-20 群組預覽與 Alt+Tab 的視窗切換
 
 - 群組預覽和 Alt+Tab 在切換視窗前核對視窗控制代碼與程序，沿用保留位置和大小的還原路徑，已退役或已離開工作列的卡片會被拒絕。Alt+Tab 會略過工具視窗、遮蔽視窗和 SuperDesktop 自己的介面。現有前景視窗放在切換清單的第一個位置，其餘保留 Windows 的列舉順序。 [Windows 視窗列舉](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumwindows)
