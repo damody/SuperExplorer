@@ -62,7 +62,7 @@ use windows::{
                 OBJID_WINDOW, PostMessageW, RegisterClassW, SPI_GETHIGHCONTRAST, SW_SHOWNORMAL,
                 SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
                 SetWindowPos, SetWindowsHookExW, SystemParametersInfoW, TPM_LEFTALIGN,
-                TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx,
+                TPM_NOANIMATION, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx,
                 UnhookWindowsHookEx, WH_MOUSE_LL, WINDOW_EX_STYLE, WINEVENT_INCONTEXT,
                 WM_CANCELMODE, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
                 WM_NCCREATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW, WS_POPUP, WindowFromPoint,
@@ -183,6 +183,8 @@ pub fn show_owned_popup_menu_with_persistence(
     immersive: bool,
     persistence: Option<&PersistentPopupPublisher>,
 ) -> Result<Option<usize>, ExplorerError> {
+    let high_contrast = high_contrast_active();
+    crate::context_menu_theme::apply_native_menu_theme(dark, high_contrast);
     let mut point = POINT { x, y };
     // Match filesystem context menus: pointer events can cross a DPI-virtualized test or host
     // boundary, while the live cursor is already in the desktop coordinate space required by
@@ -232,7 +234,7 @@ pub fn show_owned_popup_menu_with_persistence(
     }
     let _ = unsafe { SetForegroundWindow(owner) };
     let dpi = unsafe { GetDpiForWindow(owner) }.max(96);
-    let selected = if should_use_owned_popup(immersive, high_contrast_active()) {
+    let selected = if should_use_owned_popup(immersive, high_contrast) {
         let owned_persistence =
             persistence.map(|publisher| crate::immersive_popup::OwnedPopupPersistence {
                 policies: owned_popup_command_policies(entries),
@@ -252,7 +254,7 @@ pub fn show_owned_popup_menu_with_persistence(
             unsafe {
                 TrackPopupMenuEx(
                     popup.get(),
-                    (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN).0,
+                    NATIVE_POPUP_FLAGS,
                     point.x,
                     point.y,
                     owner,
@@ -265,7 +267,7 @@ pub fn show_owned_popup_menu_with_persistence(
         unsafe {
             TrackPopupMenuEx(
                 popup.get(),
-                (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN).0,
+                NATIVE_POPUP_FLAGS,
                 point.x,
                 point.y,
                 owner,
@@ -684,11 +686,18 @@ impl ContextMenuResourceSnapshot {
 }
 
 pub(crate) fn show(request: &ContextMenuRequest) -> Result<ContextMenuOutcome, ExplorerError> {
+    let high_contrast = high_contrast_active();
+    if request.requested_verb.is_none() {
+        crate::context_menu_theme::apply_native_menu_theme(
+            matches!(
+                request.color_scheme,
+                explorer_model::ContextMenuColorScheme::Dark
+            ),
+            high_contrast,
+        );
+    }
     if let Some(quick) = progressive_quick_commands(request)
-        && should_use_owned_popup(
-            request.immersive_native_context_menus,
-            high_contrast_active(),
-        )
+        && should_use_owned_popup(request.immersive_native_context_menus, high_contrast)
     {
         return show_progressive(request, &quick);
     }
@@ -943,6 +952,21 @@ fn show_with_presenter(
         let _ = state.release();
         return Ok(ContextMenuOutcome::Invoked { command_offset });
     }
+    if should_use_owned_popup(
+        request.immersive_native_context_menus,
+        high_contrast_active(),
+    ) {
+        // The custom presenter does not send the root initialization that TrackPopupMenuEx sends.
+        // Give Shell handlers a chance to populate their root rows and images before the first frame.
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                owner.hwnd(),
+                WM_INITMENUPOPUP,
+                Some(WPARAM(popup.get().0 as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+    }
     let presentation = PresentationRequest {
         popup: popup.get(),
         owner: owner.hwnd(),
@@ -960,6 +984,12 @@ fn show_with_presenter(
         let _ = state.release();
         return Ok(ContextMenuOutcome::Cancelled);
     };
+    if matches!(presenter, MenuPresenter::Local)
+        && let Some(cache) = crate::context_menu_cache::exact_cache_context(request)
+        && let Some(entries) = crate::context_menu_cache::snapshot(popup.get(), &cache.names)
+    {
+        crate::context_menu_cache::store(&cache.key, &entries);
+    }
     if selected == 0 {
         // No command needs the queried HMENU after cancellation. Destroy it before replay so the
         // replacement gesture cannot overlap the old native menu's resources or modal lifetime.
@@ -1087,6 +1117,10 @@ impl MenuPresenter<'_> {
     }
 }
 
+// A translucent animation over a light app window makes a dark context menu look light.
+const NATIVE_POPUP_FLAGS: u32 =
+    TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0 | TPM_LEFTALIGN.0 | TPM_TOPALIGN.0 | TPM_NOANIMATION.0;
+
 fn present_locally(request: &PresentationRequest) -> (i32, Option<POINT>) {
     let owner = request.owner;
     let popup_point = request.popup_point;
@@ -1108,7 +1142,7 @@ fn present_locally(request: &PresentationRequest) -> (i32, Option<POINT>) {
         unsafe {
             TrackPopupMenuEx(
                 request.popup,
-                (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN).0,
+                NATIVE_POPUP_FLAGS,
                 popup_point.x,
                 popup_point.y,
                 owner,
@@ -1232,34 +1266,6 @@ fn quick_command_for_id(commands: &[Option<QuickCommand>], id: i32) -> Option<Qu
         .flatten()
 }
 
-fn append_quick_commands(
-    menu: HMENU,
-    commands: &[Option<QuickCommand>],
-) -> Result<(), ExplorerError> {
-    for (index, entry) in commands.iter().enumerate() {
-        let result = match entry {
-            None => unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) },
-            Some(command) => {
-                let id = QUICK_COMMAND_FIRST.saturating_add(u32::try_from(index).unwrap_or(0));
-                let wide = command
-                    .label
-                    .encode_utf16()
-                    .chain(Some(0))
-                    .collect::<Vec<_>>();
-                unsafe { AppendMenuW(menu, MF_STRING, id as usize, PCWSTR(wide.as_ptr())) }
-            }
-        };
-        result.map_err(|error| {
-            menu_error(
-                "append quick context command",
-                "無法建立內容功能表",
-                &error.to_string(),
-            )
-        })?;
-    }
-    Ok(())
-}
-
 /// What the visible progressive popup decided, sent back to the Shell query thread.
 enum ProgressiveSelection {
     /// The user chose from the merged Shell menu; the Shell thread completes the command.
@@ -1309,12 +1315,18 @@ impl ProgressiveProducer {
 
     fn present(&mut self, request: &PresentationRequest) -> Option<(i32, Option<POINT>)> {
         self.delivered = true;
+        // Copy the icons before the renderer can select the Shell bitmaps into a DC.
+        let appearance = self.cache.as_ref().and_then(|cache| {
+            crate::context_menu_cache::snapshot(request.popup, &cache.names)
+                .map(|entries| (&cache.key, entries))
+        });
         self.notify(crate::immersive_popup::ProgressiveUpdate::Menu {
             menu: request.popup,
             command_owner: request.owner,
         });
-        // After delivery, so the popup can start merging while the snapshot is written.
-        self.remember_appearance(request.popup);
+        if let Some((key, entries)) = appearance {
+            crate::context_menu_cache::store(key, &entries);
+        }
         // Fill lazy submenus now, one per loop turn, while the user is still reading the menu:
         // the first WM_INITMENUPOPUP of Open with / Send to / New costs 2-95 ms (330 ms cold)
         // and a repeat costs microseconds, so opening one later no longer blocks the popup.
@@ -1518,13 +1530,14 @@ fn show_progressive(
     let app_owner = validated_owner_window(request.owner_window);
     let mut owner_state = MenuOwnerState { menu3: None };
     let owner = OwnerWindow::create_owned(&raw mut owner_state, app_owner)?;
-    let cache = crate::context_menu_cache::cache_context(request);
+    let cache = crate::context_menu_cache::exact_cache_context(request);
     let mut preview_paths = Vec::new();
-    let mut quick = OwnedMenu::create()?;
+    // A menu bitmap is borrowed by HMENU; retain each recreated DIB until the menu is gone.
+    let mut preview_bitmaps = Vec::new();
+    let quick = OwnedMenu::create()?;
     let mut preview_source = None;
     let previewed = cache.as_ref().is_some_and(|cache| {
-        // This request's own remembered rows, or else the nearest remembered shape: a tiny
-        // quick menu that later grows to full size (and jumps up to fit) is the worst flicker.
+        // An appearance hit contains the selection's complete rows and icon pixels.
         let Some((entries, source)) = crate::context_menu_cache::load_preview(cache) else {
             return false;
         };
@@ -1547,13 +1560,14 @@ fn show_progressive(
             &cache.names,
             &quick_labels,
             &mut preview_paths,
+            &mut preview_bitmaps,
         )
     });
     if !previewed {
-        // No remembered appearance (or it could not be built): show the quick commands.
-        preview_paths.clear();
-        quick = OwnedMenu::create()?;
-        append_quick_commands(quick.get(), quick_commands)?;
+        // Cold and unsupported menus must start with the complete authoritative menu.
+        drop(quick);
+        drop(preview_bitmaps);
+        return show_with_presenter(request, &mut MenuPresenter::Local);
     }
     let (update_sender, updates) = std::sync::mpsc::channel();
     let (selection_sender, selections) = std::sync::mpsc::channel();
@@ -1612,6 +1626,7 @@ fn show_progressive(
     tracing::info!(
         quick_commands = quick_commands.len(),
         remembered = previewed,
+        cached_icons = preview_bitmaps.len(),
         nearest_rank = match preview_source {
             Some(crate::context_menu_cache::PreviewSource::Nearest(rank)) => rank,
             _ => 0,
@@ -5569,14 +5584,12 @@ mod tests {
         unsafe { GetMenuItemCount(Some(HMENU(menu.0 as *mut c_void))) }
     }
 
-    /// The UI responsiveness contract: a real item right-click shows actionable commands within
-    /// 100 ms even though the Shell query (third-party handlers included) takes longer; the
-    /// authoritative Shell menu then replaces them in the same popup.
+    /// A cold right-click starts with the authoritative rows, not the abbreviated command list.
     #[test]
     #[ignore = "drives the real mouse/keyboard; opt in with EXPLORER_DESKTOP_INPUT_TESTS=1 (shared 3 s budget; context menus 3 runs / 1 s)"]
-    fn real_item_menu_is_visible_within_100ms_and_merges_the_shell_menu() {
+    fn cold_item_menu_starts_with_the_authoritative_rows() {
         let Some(_desktop_input) = explorer_test_support::context_menu_budget(
-            "real_item_menu_is_visible_within_100ms_and_merges_the_shell_menu",
+            "cold_item_menu_starts_with_the_authoritative_rows",
         ) else {
             return;
         };
@@ -5601,18 +5614,12 @@ mod tests {
             execute_in_worker(&request)
         });
         let session_thread = thread_receiver.recv().expect("session thread");
-        // The whole context-menu budget is 1 s across every run: close the popup the moment
-        // its quick rows are verified. Merging the Shell menu is covered by the synthetic
-        // progressive popup tests.
-        let deadline = started + Duration::from_millis(500);
+        let deadline = started + Duration::from_millis(900);
         let popup = loop {
             if let Some(popup) = visible_progressive_popup(session_thread) {
                 break popup;
             }
-            assert!(
-                Instant::now() < deadline,
-                "progressive popup never appeared"
-            );
+            assert!(Instant::now() < deadline, "complete popup never appeared");
             std::thread::sleep(Duration::from_millis(1));
         };
         let visible_after = started.elapsed();
@@ -5620,14 +5627,13 @@ mod tests {
         unsafe { PostMessageW(Some(popup), WM_KEYDOWN, WPARAM(0x1B), LPARAM(0)) }.expect("escape");
         let outcome = session.join().expect("session").expect("outcome");
         eprintln!(
-            "progressive popup visible_ms={} quick_rows={first_count}",
+            "authoritative popup visible_ms={} rows={first_count}",
             visible_after.as_millis()
         );
         assert_eq!(outcome, ContextMenuOutcome::Cancelled);
-        assert_eq!(usize::try_from(first_count).ok(), Some(quick_count));
         assert!(
-            visible_after < Duration::from_millis(100),
-            "context menu became visible after {visible_after:?}; budget is 100 ms"
+            usize::try_from(first_count).is_ok_and(|count| count > quick_count),
+            "the first popup only had {first_count} rows"
         );
     }
 }

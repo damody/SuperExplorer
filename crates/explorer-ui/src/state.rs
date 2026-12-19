@@ -8765,7 +8765,7 @@ impl AppViewState {
             } else {
                 explorer_model::ContextMenuInvocationProfile::Explorer
             },
-            color_scheme: if matches!(self.current_theme(), ThemeMode::Dark) {
+            color_scheme: if self.windows_dark() {
                 explorer_model::ContextMenuColorScheme::Dark
             } else {
                 explorer_model::ContextMenuColorScheme::Light
@@ -8901,7 +8901,7 @@ impl AppViewState {
             } else {
                 explorer_model::ContextMenuInvocationProfile::Explorer
             },
-            color_scheme: if matches!(self.current_theme(), ThemeMode::Dark) {
+            color_scheme: if self.windows_dark() {
                 explorer_model::ContextMenuColorScheme::Dark
             } else {
                 explorer_model::ContextMenuColorScheme::Light
@@ -16917,6 +16917,34 @@ mod tests {
         ));
         state.prepare_context_selection(None);
         assert!(state.tabs().active_tab().selection.is_empty());
+    }
+
+    #[test]
+    fn file_context_menu_uses_windows_appearance_even_with_an_explicit_app_theme() {
+        for (windows_dark, theme, expected) in [
+            (
+                true,
+                ColorTheme::WindowsLight,
+                explorer_model::ContextMenuColorScheme::Dark,
+            ),
+            (
+                false,
+                ColorTheme::WindowsDark,
+                explorer_model::ContextMenuColorScheme::Light,
+            ),
+        ] {
+            let mut state = state_with_rows();
+            state.set_color_theme(theme);
+            state.set_windows_dark(windows_dark);
+            let command = state
+                .begin_context_menu_request(None, 42, 100, 200, 10.0, 20.0, false, false)
+                .expect("context menu request");
+            assert!(matches!(
+                command,
+                explorer_model::ExplorerCommand::ShowContextMenu { request, .. }
+                    if request.color_scheme == expected
+            ));
+        }
     }
 
     #[test]

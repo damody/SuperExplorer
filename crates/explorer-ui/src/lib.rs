@@ -4287,17 +4287,28 @@ impl ExplorerRoot {
     /// Items with at least one owner in the lock-owner column offer the close-all menu entry.
     fn publish_context_lock_owner_items(&mut self) {
         let lock_owner_id = code_lines_column::lock_owner_column_descriptor().id;
-        let items = self
+        let mut visuals = self
             .code_lines_visuals
             .iter()
             .filter(|visuals| visuals.config.descriptor.id == lock_owner_id)
-            .flat_map(|visuals| {
-                visuals
-                    .values
-                    .iter()
-                    .filter(|(_, value)| value.code > 0)
-                    .map(|(id, _)| id.clone())
+            .peekable();
+        if visuals.peek().is_none() {
+            self.state.set_context_lock_owner_items(HashSet::new());
+            return;
+        }
+        let items = self
+            .state
+            .selected_items_for_extension_command()
+            .into_iter()
+            .filter(|item| {
+                visuals.clone().any(|column| {
+                    column
+                        .values
+                        .get(&item.id)
+                        .is_some_and(|value| value.code > 0)
+                })
             })
+            .map(|item| item.id)
             .collect();
         self.state.set_context_lock_owner_items(items);
     }
@@ -8994,7 +9005,7 @@ impl ExplorerRoot {
                 owner_window: *owner_window,
                 screen_x: *screen_x,
                 screen_y: *screen_y,
-                dark: matches!(self.tokens.theme.mode, ThemeMode::Dark),
+                dark: self.state.windows_dark(),
                 immersive: settings.immersive_native_context_menus,
                 session_id,
                 entries,
@@ -9990,10 +10001,7 @@ impl ExplorerRoot {
                     false,
                     extended_verbs,
                 ) {
-                    cx.on_next_frame(window, move |this, _, cx| {
-                        this.submit_command(command);
-                        cx.notify();
-                    });
+                    self.submit_command(command);
                 }
                 let _ = self.state.cancel_drag();
             }
@@ -10936,10 +10944,7 @@ impl ExplorerRoot {
                 *extended_verbs,
             )
         {
-            cx.on_next_frame(window, move |this, _, cx| {
-                this.submit_command(command);
-                cx.notify();
-            });
+            self.submit_command(command);
         }
         if let ExplorerAction::ShowNavigationContextMenu {
             location,
@@ -10960,10 +10965,7 @@ impl ExplorerRoot {
                 *extended_verbs,
             )
         {
-            cx.on_next_frame(window, move |this, _, cx| {
-                this.submit_command(command);
-                cx.notify();
-            });
+            self.submit_command(command);
         }
         if matches!(action, ExplorerAction::UpdateExternalDrag { .. }) {
             match self.state.drag_session().state() {

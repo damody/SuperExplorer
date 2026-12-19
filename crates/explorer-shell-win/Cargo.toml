@@ -21,7 +21,7 @@ quick-xml = "0.41"
 zip.workspace = true
 libloading.workspace = true
 intel_tex_2 = "=0.5.0"
-windows = { workspace = true, features = ["Win32_Storage_IndexServer"] }
+windows = { workspace = true, features = ["Win32_Storage_IndexServer", "Win32_System_SystemInformation"] }
 windows-core.workspace = true
 explorer-remote = { path = "../explorer-remote" }
 

@@ -536,7 +536,7 @@ fn present_level(
         .map_err(|_| PopupUnsupportedReason::WindowCreationFailed)?;
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
             class,
             w!(""),
             WS_POPUP | WS_BORDER,
@@ -558,14 +558,32 @@ fn present_level(
     // context the keystrokes reach this window as plain characters, as in a native menu. The
     // context belongs to this window only and goes away with it.
     disable_ime(hwnd);
-    // First frame first: show and paint the menu body before the comparatively slow foreground
-    // synchronization and the seven decorative shadow windows, so the commands appear at once.
+    // Paint into the layered window while transparent. Showing a normal window first can
+    // expose the background of the application underneath while the first frame is rendered.
     unsafe {
+        SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA)
+            .map_err(|_| PopupUnsupportedReason::WindowCreationFailed)?;
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = InvalidateRect(Some(hwnd), None, false);
         let _ = UpdateWindow(hwnd);
+        SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)
+            .map_err(|_| PopupUnsupportedReason::WindowCreationFailed)?;
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
         SetCapture(hwnd);
+    }
+    tracing::debug!(
+        rows = state.rows.len(),
+        icons = state
+            .rows
+            .iter()
+            .filter(|row| !row.bitmap.is_invalid())
+            .count(),
+        cached = updates.is_some(),
+        "context menu first frame painted"
+    );
+    if let Some(on_visible) = on_visible.as_mut() {
+        on_visible();
     }
     state.shadows = create_shadows(owner, origin, width, height, HINSTANCE(instance.0));
     unsafe {
@@ -591,9 +609,6 @@ fn present_level(
         height,
         "application-owned popup is visible"
     );
-    if let Some(on_visible) = on_visible.as_mut() {
-        on_visible();
-    }
     let mut message = MSG::default();
     let mut message_failed = false;
     if popup_message_fault() || popup_cleanup_fault() {
@@ -1145,7 +1160,9 @@ fn materialize(
         };
         unsafe { GetMenuItemInfoW(menu, position, true, &raw mut info) }
             .map_err(|_| PopupUnsupportedReason::EnumerationFailed)?;
-        if info.fType.0 & MFT_OWNERDRAW.0 != 0 {
+        if info.fType.0 & MFT_OWNERDRAW.0 != 0
+            || info.hbmpItem == windows::Win32::UI::WindowsAndMessaging::HBMMENU_CALLBACK
+        {
             return Err(PopupUnsupportedReason::UnsupportedOwnerDraw);
         }
         let mut text = vec![0u16; usize::try_from(info.cch).unwrap_or(0).saturating_add(2)];

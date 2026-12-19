@@ -2,7 +2,7 @@
 //!
 //! A queried Shell menu is bound to the exact selection (`IContextMenu` invokes against the items
 //! it was created for), so it can never be reused to run a command. Only its look is cached: the
-//! next right-click on the same kind of item shows the remembered rows at once while the real
+//! next right-click on the same selection shows the remembered rows and icons while the real
 //! menu is queried in the background. A row picked before that query finishes is matched by its
 //! label path against the real menu and invoked there; nothing runs from cached data.
 //!
@@ -16,6 +16,7 @@
 
 use std::{
     fmt::Write as _,
+    hash::{Hash, Hasher},
     io::Read as _,
     path::{Path, PathBuf},
     sync::OnceLock,
@@ -28,12 +29,15 @@ use explorer_model::{
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
+        Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, HBITMAP,
+        },
         UI::WindowsAndMessaging::{
-            AppendMenuW, CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemInfoW, HMENU,
-            MENU_ITEM_FLAGS, MENUITEMINFOW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
-            MF_STRING, MFS_CHECKED, MFS_DISABLED, MFS_GRAYED, MFT_OWNERDRAW, MFT_SEPARATOR,
-            MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, SendMessageW,
-            WM_INITMENUPOPUP,
+            AppendMenuW, CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemInfoW,
+            HBMMENU_CALLBACK, HMENU, MENU_ITEM_FLAGS, MENUITEMINFOW, MF_CHECKED, MF_GRAYED,
+            MF_POPUP, MF_SEPARATOR, MF_STRING, MFS_CHECKED, MFS_DISABLED, MFS_GRAYED,
+            MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STATE,
+            MIIM_STRING, MIIM_SUBMENU, SendMessageW, SetMenuItemInfoW, WM_INITMENUPOPUP,
         },
     },
     core::{PCWSTR, PWSTR},
@@ -45,7 +49,10 @@ pub(crate) const PREVIEW_COMMAND_FIRST: u32 = 0xD000;
 const PREVIEW_COMMAND_LIMIT: usize = 0x1000;
 const MAXIMUM_DEPTH: usize = 4;
 const MAXIMUM_ENTRIES: usize = 512;
-const MAXIMUM_FILE_BYTES: u64 = 256 * 1024;
+const MAXIMUM_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAXIMUM_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+const MAXIMUM_CACHED_MENUS: usize = 128;
+const MAXIMUM_ICON_DIMENSION: u16 = 64;
 const CACHE_DIRECTORY_ENV: &str = "EXPLORER_CONTEXT_MENU_CACHE_DIR";
 const CACHE_ENABLED_ENV: &str = "EXPLORER_CONTEXT_MENU_CACHE";
 const PLACEHOLDER: char = '\u{1}';
@@ -59,7 +66,109 @@ pub(crate) enum CachedEntry {
         disabled: bool,
         checked: bool,
         submenu: Option<Vec<CachedEntry>>,
+        icon: Option<MenuIcon>,
     },
+}
+
+/// Top-down BGRA pixels copied from the Shell, independent of its GDI handle lifetime.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MenuIcon {
+    width: u16,
+    height: u16,
+    pixels: Vec<u8>,
+}
+
+impl MenuIcon {
+    fn capture(bitmap: HBITMAP) -> Option<Option<Self>> {
+        if bitmap.is_invalid() || (bitmap.0 as usize) <= 11 {
+            return Some(None);
+        }
+        if bitmap == HBMMENU_CALLBACK {
+            return None;
+        }
+        let (width, height, _, pixels) =
+            crate::icon::bitmap_bgra(bitmap, MAXIMUM_ICON_DIMENSION).ok()?;
+        Some(Some(Self {
+            width,
+            height,
+            pixels,
+        }))
+    }
+
+    fn create_bitmap(&self) -> Option<crate::native::OwnedBitmap> {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: i32::from(self.width),
+                biHeight: -i32::from(self.height),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        // SAFETY: `info` describes a top-down 32-bit bitmap and `bits` is writable storage.
+        let raw = unsafe {
+            CreateDIBSection(
+                None,
+                &raw const info,
+                DIB_RGB_COLORS,
+                &raw mut bits,
+                None,
+                0,
+            )
+        }
+        .ok()?;
+        // SAFETY: CreateDIBSection transfers the HBITMAP to us.
+        let bitmap = unsafe { crate::native::OwnedBitmap::from_raw(raw) }?;
+        if bits.is_null() {
+            return None;
+        }
+        // SAFETY: validated dimensions give the DIB exactly the same stride and byte count.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.pixels.as_ptr(), bits.cast(), self.pixels.len())
+        };
+        Some(bitmap)
+    }
+
+    fn encode(&self, output: &mut String) {
+        const HEX: &[u8] = b"0123456789abcdef";
+        let _ = write!(output, "\t{}x{}:", self.width, self.height);
+        for &byte in &self.pixels {
+            output.push(char::from(HEX[usize::from(byte >> 4)]));
+            output.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+    }
+
+    fn decode(text: &str) -> Option<Self> {
+        let (dimensions, hex) = text.split_once(':')?;
+        let (width, height) = dimensions.split_once('x')?;
+        let width = width.parse::<u16>().ok()?;
+        let height = height.parse::<u16>().ok()?;
+        if !(1..=MAXIMUM_ICON_DIMENSION).contains(&width)
+            || !(1..=MAXIMUM_ICON_DIMENSION).contains(&height)
+            || hex.len() != usize::from(width) * usize::from(height) * 8
+        {
+            return None;
+        }
+        let digit = |value: u8| match value {
+            b'0'..=b'9' => Some(value - b'0'),
+            b'a'..=b'f' => Some(value - b'a' + 10),
+            _ => None,
+        };
+        let pixels = hex
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| Some((digit(pair[0])? << 4) | digit(pair[1])?))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            width,
+            height,
+            pixels,
+        })
+    }
 }
 
 /// Names of the clicked selection that Shell handlers commonly quote in their labels.
@@ -144,6 +253,7 @@ pub(crate) fn adjust_app_rows(mut entries: Vec<CachedEntry>, rows: AppRows) -> V
             disabled: false,
             checked: false,
             submenu: None,
+            icon: None,
         }));
     }
     entries
@@ -322,7 +432,8 @@ fn fallback_candidates(directory: &Path, key: &str) -> Vec<CacheCandidate> {
             Some((candidate, time))
         })
         .collect::<Vec<_>>();
-    if !candidates.is_empty() || file_target(wanted.target).is_none() {
+    if !candidates.is_empty() || wanted.target.contains('@') || file_target(wanted.target).is_none()
+    {
         return candidates;
     }
     let Ok(entries) = std::fs::read_dir(directory) else {
@@ -367,7 +478,12 @@ pub(crate) enum PreviewSource {
 pub(crate) fn load_preview(
     context: &MenuCacheContext,
 ) -> Option<(Vec<CachedEntry>, PreviewSource)> {
-    load_preview_at(context, &cache_directory()?, PREVIEW_INDEX.get())
+    let preview = load_preview_at(context, &cache_directory()?, PREVIEW_INDEX.get())?;
+    match preview.1 {
+        PreviewSource::Exact | PreviewSource::Nearest(1..=3) => Some(preview),
+        // Different invocation profiles and selections can add entirely different Shell rows.
+        PreviewSource::Nearest(_) => None,
+    }
 }
 
 fn load_preview_at(
@@ -601,6 +717,29 @@ pub(crate) fn cache_context(request: &ContextMenuRequest) -> Option<MenuCacheCon
     })
 }
 
+/// A menu used on the first frame must describe the same paths. Shell handlers may add
+/// commands or choose different icons for two items with the same extension.
+pub(crate) fn exact_cache_context(request: &ContextMenuRequest) -> Option<MenuCacheContext> {
+    let mut context = cache_context(request)?;
+    let mut hash = std::hash::DefaultHasher::new();
+    match &request.target {
+        ShellContextMenuTarget::Items { parent, items } => {
+            parent.path()?.hash(&mut hash);
+            for item in items {
+                item.location.path()?.hash(&mut hash);
+            }
+        }
+        ShellContextMenuTarget::Background { parent } => parent.path()?.hash(&mut hash),
+    }
+    let dark = matches!(
+        request.color_scheme,
+        explorer_model::ContextMenuColorScheme::Dark
+    );
+    dark.hash(&mut hash);
+    let _ = write!(context.key, "@{:016x}", hash.finish());
+    Some(context)
+}
+
 fn cache_directory() -> Option<PathBuf> {
     if let Some(directory) = std::env::var_os(CACHE_DIRECTORY_ENV) {
         return Some(PathBuf::from(directory));
@@ -609,7 +748,7 @@ fn cache_directory() -> Option<PathBuf> {
         PathBuf::from(base)
             .join("RustGpuiExplorer")
             .join("context-menu-cache")
-            .join("v1")
+            .join("v2")
     })
 }
 
@@ -622,7 +761,7 @@ fn cache_file(directory: &Path, key: &str) -> PathBuf {
     directory.join(format!("{hash:016x}.menu"))
 }
 
-/// Serializes rows as `depth<TAB>flags<TAB>label` lines after a `key<TAB>...` header.
+/// Serializes rows as `depth<TAB>flags<TAB>label` and optional icon data after the key header.
 pub(crate) fn encode(key: &str, entries: &[CachedEntry]) -> String {
     fn write(entries: &[CachedEntry], depth: usize, output: &mut String) {
         for entry in entries {
@@ -635,6 +774,7 @@ pub(crate) fn encode(key: &str, entries: &[CachedEntry]) -> String {
                     disabled,
                     checked,
                     submenu,
+                    icon,
                 } => {
                     let mut flags = String::new();
                     if submenu.is_some() {
@@ -650,7 +790,11 @@ pub(crate) fn encode(key: &str, entries: &[CachedEntry]) -> String {
                         flags.push('-');
                     }
                     let label = label.replace(['\t', '\r', '\n'], " ");
-                    let _ = writeln!(output, "{depth}\t{flags}\t{label}");
+                    let _ = write!(output, "{depth}\t{flags}\t{label}");
+                    if let Some(icon) = icon {
+                        icon.encode(output);
+                    }
+                    output.push('\n');
                     if let Some(children) = submenu {
                         write(children, depth + 1, output);
                     }
@@ -675,22 +819,26 @@ pub(crate) fn decode(key: &str, text: &str) -> Option<Vec<CachedEntry>> {
     }
     let mut rows = Vec::new();
     for line in lines {
-        let mut fields = line.splitn(3, '\t');
+        let mut fields = line.splitn(4, '\t');
         let depth = fields.next()?.parse::<usize>().ok()?;
         let flags = fields.next()?;
         let label = fields.next()?.to_owned();
-        if depth > MAXIMUM_DEPTH {
+        let icon = match fields.next() {
+            Some(data) => Some(MenuIcon::decode(data)?),
+            None => None,
+        };
+        if depth > MAXIMUM_DEPTH || rows.len() == MAXIMUM_ENTRIES {
             return None;
         }
-        rows.push((depth, flags.to_owned(), label));
+        rows.push((depth, flags.to_owned(), label, icon));
     }
     fn build(
-        rows: &[(usize, String, String)],
+        rows: &[(usize, String, String, Option<MenuIcon>)],
         index: &mut usize,
         depth: usize,
     ) -> Option<Vec<CachedEntry>> {
         let mut entries = Vec::new();
-        while let Some((row_depth, flags, label)) = rows.get(*index) {
+        while let Some((row_depth, flags, label, icon)) = rows.get(*index) {
             if *row_depth < depth {
                 break;
             }
@@ -712,6 +860,7 @@ pub(crate) fn decode(key: &str, text: &str) -> Option<Vec<CachedEntry>> {
                 disabled: flags.contains('D'),
                 checked: flags.contains('C'),
                 submenu,
+                icon: icon.clone(),
             });
         }
         Some(entries)
@@ -743,7 +892,11 @@ pub(crate) fn store(key: &str, entries: &[CachedEntry]) {
     };
     let path = cache_file(&directory, key);
     let text = encode(key, entries);
-    if std::fs::read_to_string(&path).is_ok_and(|existing| existing == text) {
+    if text.len() as u64 > MAXIMUM_FILE_BYTES {
+        return;
+    }
+    let existed = cache_file_modified(&path).is_some();
+    if existed && std::fs::read_to_string(&path).is_ok_and(|existing| existing == text) {
         return;
     }
     let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
@@ -753,6 +906,53 @@ pub(crate) fn store(key: &str, entries: &[CachedEntry]) {
     if let Err(error) = written {
         let _ = std::fs::remove_file(&temporary);
         tracing::debug!(%error, "context menu appearance cache was not written");
+    } else if !existed {
+        trim_cache(&directory, &path);
+    }
+}
+
+fn trim_cache(directory: &Path, just_written: &Path) {
+    let Ok(files) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let mut candidates = files
+        .flatten()
+        .filter_map(|file| {
+            let path = file.path();
+            let stem = path.file_stem()?.to_str()?;
+            if path.extension()?.to_str()? != "menu"
+                || stem.len() != 16
+                || !stem.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            let metadata = file.metadata().ok()?;
+            metadata
+                .is_file()
+                .then_some((metadata.modified().ok()?, metadata.len(), path))
+        })
+        .collect::<Vec<_>>();
+    let mut count = candidates.len();
+    let mut bytes = candidates
+        .iter()
+        .fold(0_u64, |sum, (_, size, _)| sum.saturating_add(*size));
+    if count <= MAXIMUM_CACHED_MENUS && bytes <= MAXIMUM_CACHE_BYTES {
+        return;
+    }
+    candidates.sort_unstable();
+    for (time, size, path) in candidates {
+        if count <= MAXIMUM_CACHED_MENUS && bytes <= MAXIMUM_CACHE_BYTES {
+            break;
+        }
+        if path != just_written
+            && read_header(&path)
+                .is_some_and(|key| key.contains('@') && cache_file(directory, &key) == path)
+            && cache_file_modified(&path) == Some(time)
+            && std::fs::remove_file(&path).is_ok()
+        {
+            count -= 1;
+            bytes = bytes.saturating_sub(size);
+        }
     }
 }
 
@@ -767,6 +967,7 @@ struct MenuRow {
     disabled: bool,
     checked: bool,
     submenu: HMENU,
+    bitmap: HBITMAP,
     label: String,
 }
 
@@ -778,7 +979,7 @@ fn menu_rows(menu: HMENU) -> Option<Vec<MenuRow>> {
     for position in 0..count {
         let mut info = MENUITEMINFOW {
             cbSize: u32::try_from(size_of::<MENUITEMINFOW>()).unwrap_or(u32::MAX),
-            fMask: MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU | MIIM_STRING,
+            fMask: MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU | MIIM_STRING | MIIM_BITMAP,
             ..Default::default()
         };
         // SAFETY: info is initialized with its size; a null string pointer queries the length.
@@ -796,6 +997,7 @@ fn menu_rows(menu: HMENU) -> Option<Vec<MenuRow>> {
             disabled: info.fState.0 & (MFS_DISABLED.0 | MFS_GRAYED.0) != 0,
             checked: info.fState.0 & MFS_CHECKED.0 != 0,
             submenu: info.hSubMenu,
+            bitmap: info.hbmpItem,
             label: String::from_utf16_lossy(&text),
         });
     }
@@ -837,6 +1039,7 @@ pub(crate) fn snapshot(menu: HMENU, names: &MenuNames) -> Option<Vec<CachedEntry
                 disabled: row.disabled,
                 checked: row.checked,
                 submenu,
+                icon: MenuIcon::capture(row.bitmap)?,
             });
         }
         while matches!(entries.last(), Some(CachedEntry::Separator)) {
@@ -857,6 +1060,7 @@ pub(crate) fn append_preview(
     names: &MenuNames,
     quick: &[(String, u32)],
     paths: &mut Vec<Vec<String>>,
+    bitmaps: &mut Vec<crate::native::OwnedBitmap>,
 ) -> bool {
     fn append(
         menu: HMENU,
@@ -865,6 +1069,7 @@ pub(crate) fn append_preview(
         quick: &[(String, u32)],
         paths: &mut Vec<Vec<String>>,
         prefix: &mut Vec<String>,
+        bitmaps: &mut Vec<crate::native::OwnedBitmap>,
     ) -> bool {
         for entry in entries {
             let CachedEntry::Item {
@@ -872,6 +1077,7 @@ pub(crate) fn append_preview(
                 disabled,
                 checked,
                 submenu,
+                icon,
             } = entry
             else {
                 // SAFETY: menu is a live popup menu owned by the caller.
@@ -896,7 +1102,7 @@ pub(crate) fn append_preview(
                     return false;
                 };
                 prefix.push(normalized);
-                let filled = append(child, children, names, quick, paths, prefix);
+                let filled = append(child, children, names, quick, paths, prefix, bitmaps);
                 prefix.pop();
                 // SAFETY: appending transfers ownership of `child` to `menu`.
                 let appended = filled
@@ -912,6 +1118,9 @@ pub(crate) fn append_preview(
                 if !appended {
                     // SAFETY: child was not attached, so it is still exclusively ours.
                     let _ = unsafe { DestroyMenu(child) };
+                    return false;
+                }
+                if !append_icon(menu, icon.as_ref(), bitmaps) {
                     return false;
                 }
                 continue;
@@ -938,10 +1147,41 @@ pub(crate) fn append_preview(
             if unsafe { AppendMenuW(menu, flags, id as usize, PCWSTR(wide.as_ptr())) }.is_err() {
                 return false;
             }
+            if !append_icon(menu, icon.as_ref(), bitmaps) {
+                return false;
+            }
         }
         true
     }
-    append(menu, entries, names, quick, paths, &mut Vec::new())
+    append(menu, entries, names, quick, paths, &mut Vec::new(), bitmaps)
+}
+
+fn append_icon(
+    menu: HMENU,
+    icon: Option<&MenuIcon>,
+    bitmaps: &mut Vec<crate::native::OwnedBitmap>,
+) -> bool {
+    let Some(icon) = icon else {
+        return true;
+    };
+    let Some(bitmap) = icon.create_bitmap() else {
+        return false;
+    };
+    // SAFETY: the last row belongs to the live popup. The caller retains its bitmap.
+    let Ok(position) = u32::try_from(unsafe { GetMenuItemCount(Some(menu)) } - 1) else {
+        return false;
+    };
+    let info = MENUITEMINFOW {
+        cbSize: size_of::<MENUITEMINFOW>() as u32,
+        fMask: MIIM_BITMAP,
+        hbmpItem: bitmap.get(),
+        ..Default::default()
+    };
+    if unsafe { SetMenuItemInfoW(menu, position, true, &raw const info) }.is_err() {
+        return false;
+    }
+    bitmaps.push(bitmap);
+    true
 }
 
 /// The preview row behind a selected command id, if it is one.
@@ -1024,6 +1264,7 @@ mod tests {
             disabled: false,
             checked: false,
             submenu: None,
+            icon: None,
         }
     }
 
@@ -1098,12 +1339,18 @@ mod tests {
                 disabled: false,
                 checked: true,
                 submenu: Some(vec![leaf("解壓縮至此"), leaf("x\u{1}N")]),
+                icon: Some(MenuIcon {
+                    width: 1,
+                    height: 2,
+                    pixels: vec![0, 0, 128, 128, 255, 0, 0, 255],
+                }),
             },
             CachedEntry::Item {
                 label: "傳送到".to_owned(),
                 disabled: true,
                 checked: false,
                 submenu: Some(Vec::new()),
+                icon: None,
             },
         ];
         let text = encode("n---:1:.zip", &entries);
@@ -1113,6 +1360,56 @@ mod tests {
             decode("n---:1:.zip", "key\tn---:1:.zip\n2\t-\tskip\n"),
             None
         );
+        assert_eq!(decode("k", "key\tk\n0\t-\tbad icon\t64x64:1234\n"), None);
+    }
+
+    #[test]
+    fn cached_menu_recreates_the_first_frame_bitmap_after_shell_releases_it() {
+        let pixels = vec![0, 0, 100, 128, 0, 120, 0, 255, 13, 0, 0, 32, 0, 0, 0, 0];
+        let image = MenuIcon {
+            width: 2,
+            height: 2,
+            pixels,
+        };
+        let entries = {
+            let mut bitmaps = Vec::new();
+            let source = real_menu();
+            let bitmap = image.create_bitmap().expect("original bitmap");
+            let info = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_BITMAP,
+                hbmpItem: bitmap.get(),
+                ..Default::default()
+            };
+            unsafe { SetMenuItemInfoW(source.0, 0, true, &raw const info) }.expect("set icon");
+            bitmaps.push(bitmap);
+            let snapshot = snapshot(source.0, &MenuNames::default()).expect("capture");
+            decode("fixture", &encode("fixture", &snapshot)).expect("read cache")
+        };
+        let mut owned = Vec::new();
+        let preview = Menu(unsafe { CreatePopupMenu() }.expect("preview"));
+        assert!(append_preview(
+            preview.0,
+            &entries,
+            &MenuNames::default(),
+            &[],
+            &mut Vec::new(),
+            &mut owned
+        ));
+        assert_eq!(owned.len(), 1);
+        let menu = menu_rows(preview.0).expect("first frame");
+        assert_eq!(MenuIcon::capture(menu[0].bitmap), Some(Some(image)));
+    }
+
+    #[test]
+    fn first_frame_key_distinguishes_items_with_the_same_extension() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let parent = fixture.path();
+        let one = request(items(parent, &[&parent.join("one.txt")]));
+        let two = request(items(parent, &[&parent.join("two.txt")]));
+        let one = exact_cache_context(&one).expect("first cache key");
+        let two = exact_cache_context(&two).expect("second cache key");
+        assert_ne!(one.key, two.key);
     }
 
     #[test]
@@ -1341,7 +1638,12 @@ mod tests {
         let mut paths = Vec::new();
         let quick = vec![("開啟".to_owned(), 0xC000)];
         assert!(append_preview(
-            preview.0, &entries, &other, &quick, &mut paths
+            preview.0,
+            &entries,
+            &other,
+            &quick,
+            &mut paths,
+            &mut Vec::new()
         ));
         let rows = menu_rows(preview.0).expect("rows");
         assert_eq!(rows[0].id, 0xC000, "quick rows keep their instant command");

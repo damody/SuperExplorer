@@ -1326,8 +1326,16 @@ impl RenderOnce for ExplorerWindow {
             .when_some(
                 self.state.pending_right_drop().cloned(),
                 |element, pending| {
+                    let mut tokens = self.tokens;
+                    if !tokens.theme.high_contrast_active {
+                        tokens.theme = if self.state.windows_dark() {
+                            crate::theme::ThemeTokens::dark()
+                        } else {
+                            crate::theme::ThemeTokens::light()
+                        };
+                    }
                     element.child(right_drag_terminal_menu(
-                        self.tokens,
+                        tokens,
                         self.state.catalog(),
                         pending.allowed,
                         pending.point,

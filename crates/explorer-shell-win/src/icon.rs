@@ -13,7 +13,7 @@ use windows::{
         Foundation::SIZE,
         Graphics::Gdi::{
             BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS,
-            GetDIBits, GetObjectW, HGDIOBJ,
+            GetDIBits, GetObjectW, HBITMAP, HGDIOBJ,
         },
         Storage::FileSystem::{
             FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
@@ -374,13 +374,23 @@ fn bitmap_to_rgba(
 pub(crate) fn bitmap_to_owned_rgba(
     bitmap: &crate::native::OwnedBitmap,
 ) -> Result<(u16, u16, u32, Vec<u8>), ExplorerError> {
+    let (width, height, stride, mut bgra) = bitmap_bgra(bitmap.get(), u16::MAX)?;
+    convert_bgra_to_rgba(&mut bgra);
+    Ok((width, height, stride, bgra))
+}
+
+/// Copies pixels while the caller's bitmap is live and not selected into a device context.
+pub(crate) fn bitmap_bgra(
+    bitmap: HBITMAP,
+    max_dimension: u16,
+) -> Result<(u16, u16, u32, Vec<u8>), ExplorerError> {
     let bitmap_size = i32::try_from(size_of::<BITMAP>())
         .map_err(|_| icon_error("inspect Shell icon", "BITMAP size exceeds i32"))?;
     let mut object = BITMAP::default();
     // SAFETY: object is writable BITMAP storage and bitmap remains live for the call.
     let copied = unsafe {
         GetObjectW(
-            HGDIOBJ::from(bitmap.get()),
+            HGDIOBJ::from(bitmap),
             bitmap_size,
             Some(ptr::from_mut(&mut object).cast()),
         )
@@ -393,6 +403,12 @@ pub(crate) fn bitmap_to_owned_rgba(
     let height_i32 = object.bmHeight.unsigned_abs();
     let height = u16::try_from(height_i32)
         .map_err(|_| icon_error("inspect Shell icon", "bitmap height exceeds protocol"))?;
+    if width > max_dimension || height > max_dimension {
+        return Err(icon_error(
+            "inspect Shell icon",
+            "bitmap exceeds the requested size limit",
+        ));
+    }
     let stride = u32::from(width) * 4;
     let mut bgra = vec![0_u8; stride as usize * usize::from(height)];
     let header_size = u32::try_from(size_of::<BITMAPINFOHEADER>())
@@ -418,7 +434,7 @@ pub(crate) fn bitmap_to_owned_rgba(
     let lines = unsafe {
         GetDIBits(
             dc.get(),
-            bitmap.get(),
+            bitmap,
             0,
             u32::from(height),
             Some(bgra.as_mut_ptr().cast()),
@@ -432,7 +448,11 @@ pub(crate) fn bitmap_to_owned_rgba(
             "GetDIBits returned incomplete rows",
         ));
     }
-    convert_bgra_to_rgba(&mut bgra);
+    if object.bmBitsPixel != 32 {
+        for pixel in bgra.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+    }
     Ok((width, height, stride, bgra))
 }
 
