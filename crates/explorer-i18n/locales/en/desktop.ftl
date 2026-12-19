@@ -100,6 +100,17 @@ desktop-setting-search = Search
 desktop-setting-search-help = Show or hide the Search control
 desktop-setting-task-view = Task View
 desktop-setting-task-view-help = Show the Task View button
+desktop-task-view-desktops = Virtual desktops
+desktop-task-view-observed-desktop = Observed desktop { $index }
+desktop-task-view-current = Current desktop
+desktop-task-view-window-count = { $count ->
+    [one] 1 window
+   *[other] { $count } windows
+}
+desktop-task-view-move-here = Move selected window to { $desktop }
+desktop-task-view-provider-unavailable = Windows virtual desktop information is unavailable.
+desktop-task-view-observed-only = This view lists desktops identified through open windows. The documented Windows interface does not provide desktop switching.
+desktop-task-view-move-failed = Windows could not move the selected window.
 desktop-setting-widgets = Widgets
 desktop-setting-widgets-help = Show the Widgets button
 desktop-setting-pen-menu = Pen menu
