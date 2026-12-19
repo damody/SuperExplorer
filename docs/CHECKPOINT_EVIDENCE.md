@@ -1,5 +1,10 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 SuperDesktop 開始選單索引搜尋驗收
+
+- Windows 11 隱藏預覽透過正式工作列回呼開啟搜尋，再經開始選單的輸入處理送出 `notepad.exe`。兩組測試的本機檔案在 72 至 75 ms 出現在結果中，系統磁碟索引結果在 804 至 845 ms 補上，原本的本機結果保留。隔離到沒有索引的環境時，本機結果在 69 至 79 ms 出現。各次預覽皆正常退出，使用中的桌面與預覽程序維持原狀。
+- 同一份 release 另跑十次開始選單開關，首幀 17.52 ms，暖開首幀中位數 15.56 ms。`superdesktop-app` 80 項與 `taskbar-ui` 103 項測試通過。搜尋與開啟報告分別位於 `SuperDesktop/target/start-indexed-verification-92b51891de764a27a3b32308db74f18c` 和 `SuperDesktop/target/start-opening-after-index-d913fdbe43bb49aea45bfe49c043b17e`。本輪驗證到搜尋結果送達開始選單，未操作檔案或完整安裝器升級。
+
 ## 2026-12-20 SuperDesktop 接入既有 SuperExplorer 索引
 
 - 共用啟動器先顯示本機搜尋結果，再由短暫的查詢程序唯讀取用已就緒的 NTFS 索引。候選路徑以目前使用者身分驗證，取消搜尋會停止查詢程序。查詢有時間和結果數上限，索引缺失時本機結果仍可使用。資料庫格式與 MFT 壓縮設定沿用既有實作。
