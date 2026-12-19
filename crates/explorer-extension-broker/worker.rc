@@ -1,0 +1,2 @@
+#define EXPLORER_EXTENSION_WORKER
+#include "broker.rc"
