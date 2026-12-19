@@ -47,24 +47,54 @@ struct NameRange {
     len: usize,
 }
 
+const MFT_DIRECTORY_FLAG: usize = 1 << (usize::BITS - 1);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StoredName {
+    // String's maximum capacity is isize::MAX. Its offsets leave the high
+    // bit free to represent the record's directory flag.
+    offset_and_kind: usize,
+    len: usize,
+}
+
+impl StoredName {
+    fn new(range: NameRange, is_directory: bool) -> Self {
+        debug_assert_eq!(range.start & MFT_DIRECTORY_FLAG, 0);
+        let kind = if is_directory { MFT_DIRECTORY_FLAG } else { 0 };
+        Self {
+            offset_and_kind: range.start | kind,
+            len: range.len,
+        }
+    }
+
+    fn range(self) -> NameRange {
+        NameRange {
+            start: self.offset_and_kind & !MFT_DIRECTORY_FLAG,
+            len: self.len,
+        }
+    }
+
+    fn is_directory(self) -> bool {
+        self.offset_and_kind & MFT_DIRECTORY_FLAG != 0
+    }
+}
+
 /// The index keeps the file reference in the map key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct StoredEntry {
     parent_reference: u64,
-    name: NameRange,
+    name: StoredName,
     logical_bytes: u64,
     allocated_bytes: u64,
-    is_directory: bool,
 }
 
 impl StoredEntry {
     fn new(entry: MftEntryViewV1<'_>, names: &mut String) -> Self {
         Self {
             parent_reference: entry.parent_reference,
-            name: append_name(names, entry.name),
+            name: StoredName::new(append_name(names, entry.name), entry.is_directory),
             logical_bytes: entry.logical_bytes,
             allocated_bytes: entry.allocated_bytes,
-            is_directory: entry.is_directory,
         }
     }
 
@@ -72,10 +102,10 @@ impl StoredEntry {
         MftEntryV1 {
             reference,
             parent_reference: self.parent_reference,
-            name: read_name(names, self.name),
+            name: read_name(names, self.name.range()),
             logical_bytes: self.logical_bytes,
             allocated_bytes: self.allocated_bytes,
-            is_directory: self.is_directory,
+            is_directory: self.name.is_directory(),
         }
     }
 }
@@ -459,8 +489,8 @@ fn direct_aggregate(entry: &StoredEntry) -> MftAggregateV1 {
     MftAggregateV1 {
         logical_bytes: entry.logical_bytes,
         allocated_bytes: entry.allocated_bytes,
-        file_count: u64::from(!entry.is_directory),
-        directory_count: u64::from(entry.is_directory),
+        file_count: u64::from(!entry.name.is_directory()),
+        directory_count: u64::from(entry.name.is_directory()),
     }
 }
 
@@ -601,7 +631,7 @@ impl MftIndexV1 {
             if entry.name.len != 0 {
                 used -= entry.name.len;
                 self.dead_name_bytes += entry.name.len;
-                entry.name = NameRange::default();
+                entry.name = StoredName::new(NameRange::default(), entry.name.is_directory());
                 trimmed = true;
             }
         }
@@ -624,7 +654,8 @@ impl MftIndexV1 {
     fn compact_names(&mut self) {
         let mut compacted = String::with_capacity(self.names.len() - self.dead_name_bytes);
         for entry in self.entries.values_mut() {
-            entry.name = append_name(&mut compacted, read_name(&self.names, entry.name));
+            let range = append_name(&mut compacted, read_name(&self.names, entry.name.range()));
+            entry.name = StoredName::new(range, entry.name.is_directory());
         }
         self.names = compacted;
         self.dead_name_bytes = 0;
@@ -723,7 +754,7 @@ impl MftIndexV1 {
         }
         match change.kind {
             MftChangeKindV2::Upsert => {
-                let old_name = old.map_or(NameRange::default(), |entry| entry.name);
+                let old_name = old.map_or(NameRange::default(), |entry| entry.name.range());
                 let name = if read_name(&self.names, old_name) == change.name {
                     old_name
                 } else {
@@ -734,10 +765,9 @@ impl MftIndexV1 {
                     change.reference,
                     StoredEntry {
                         parent_reference: change.parent_reference,
-                        name,
+                        name: StoredName::new(name, change.is_directory),
                         logical_bytes: change.logical_bytes,
                         allocated_bytes: change.allocated_bytes,
-                        is_directory: change.is_directory,
                     },
                 );
                 let children = self.children.entry(change.parent_reference).or_default();
@@ -1303,10 +1333,12 @@ pub fn read_volume_index_bounded(
                         reference,
                         StoredEntry {
                             parent_reference,
-                            name,
+                            name: StoredName::new(
+                                name,
+                                attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+                            ),
                             logical_bytes,
                             allocated_bytes,
-                            is_directory: attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
                         },
                     ) {
                         dead_name_bytes += old.name.len;
@@ -1805,7 +1837,24 @@ mod tests {
         let mut cloned = index.clone();
         assert!(cloned.trim_file_data_to_bytes(64));
         assert!(cloned.memory_breakdown().file_data_bytes <= 64);
+        assert!(cloned.entry(1).unwrap().is_directory);
+        assert!(!cloned.entry(2).unwrap().is_directory);
         assert_eq!(index.entry(2).unwrap().name, change.name);
+    }
+
+    #[test]
+    fn packed_name_kind_keeps_complete_ranges_and_record_kind() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<StoredEntry>(), 40);
+        let range = NameRange {
+            start: isize::MAX as usize - 1024,
+            len: 1024,
+        };
+        for is_directory in [false, true] {
+            let stored = StoredName::new(range, is_directory);
+            assert_eq!(stored.range(), range);
+            assert_eq!(stored.is_directory(), is_directory);
+        }
     }
 
     #[test]
