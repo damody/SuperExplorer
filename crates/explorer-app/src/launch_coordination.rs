@@ -4,7 +4,7 @@ use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE},
+        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND},
         System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS},
     },
     core::PCWSTR,
@@ -17,17 +17,20 @@ pub const fn should_activate_existing_window(repeated: bool, explicit_target: bo
     repeated && !explicit_target
 }
 
-/// Finds the existing main window of this exact executable, in desktop Z order.
 pub fn activate_existing_window() -> bool {
+    find_existing_window().is_some_and(activate_window)
+}
+
+/// Finds the existing main window of this exact executable, in desktop Z order.
+pub(crate) fn find_existing_window() -> Option<HWND> {
     use windows::Win32::{
-        Foundation::{HWND, LPARAM},
+        Foundation::LPARAM,
         System::Threading::{
             OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
             QueryFullProcessImageNameW,
         },
         UI::WindowsAndMessaging::{
-            EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-            SW_RESTORE, SetForegroundWindow, ShowWindow,
+            EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
         },
     };
     use windows::core::{BOOL, PWSTR};
@@ -81,9 +84,7 @@ pub fn activate_existing_window() -> bool {
         }
         BOOL(1)
     }
-    let Ok(executable) = std::env::current_exe() else {
-        return false;
-    };
+    let executable = std::env::current_exe().ok()?;
     let mut search = Search {
         executable,
         window: None,
@@ -91,13 +92,23 @@ pub fn activate_existing_window() -> bool {
     // SAFETY: Search and the callback remain live throughout synchronous enumeration.
     #[expect(
         unsafe_code,
-        reason = "activating a verified sibling window requires Win32"
+        reason = "finding a verified sibling window requires Win32"
     )]
     unsafe {
         let _ = EnumWindows(Some(visit), LPARAM((&raw mut search) as isize));
-        let Some(window) = search.window else {
-            return false;
-        };
+    }
+    search.window
+}
+
+pub(crate) fn activate_window(window: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+    #[expect(
+        unsafe_code,
+        reason = "restoring and activating a sibling window requires Win32"
+    )]
+    unsafe {
         if IsIconic(window).as_bool() {
             let _ = ShowWindow(window, SW_RESTORE);
         }

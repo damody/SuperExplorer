@@ -119,6 +119,9 @@ pub fn forward_tab_to_running_instance(
     location: LocationDescriptor,
     selected_item: Option<LocationDescriptor>,
 ) -> bool {
+    let Some(window) = crate::launch_coordination::find_existing_window() else {
+        return false;
+    };
     // This process was started by the shell for the user's own action, so it may
     // hand its foreground right to the running instance that opens the tab.
     let _ = unsafe {
@@ -126,9 +129,6 @@ pub fn forward_tab_to_running_instance(
             u32::MAX, // ASFW_ANY
         )
     };
-    if !crate::launch_coordination::activate_existing_window() {
-        return false;
-    }
     let dir = intercept_queue_dir();
     if !write_queued_tab_request(
         &dir,
@@ -139,7 +139,9 @@ pub fn forward_tab_to_running_instance(
     ) {
         return false;
     }
-    let _ = crate::launch_coordination::activate_existing_window();
+    // Windows can deny activation to a background caller. The running app's
+    // queue still accepts the selection and its window can try activation again.
+    let _ = crate::launch_coordination::activate_window(window);
     true
 }
 
