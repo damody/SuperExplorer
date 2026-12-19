@@ -26,6 +26,8 @@ pub use clipboard::{
 mod context_menu;
 mod context_menu_cache;
 mod directory_indexer;
+mod document_search;
+pub use document_search::document_search_worker;
 mod drag_drop;
 mod everything;
 pub use everything::{IndexedFolderEntryV1, query_folder_index};

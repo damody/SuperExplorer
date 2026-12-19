@@ -9,6 +9,8 @@
     )
 )]
 
+#[cfg(not(windows))]
+use explorer_app::shell::ShellPlatform;
 use explorer_app::{
     application::ApplicationLifecycle,
     explorer_handoff, explorer_import, explorer_intercept,
@@ -21,8 +23,6 @@ use explorer_common::{
 };
 use explorer_jobs::JobSchedulerConfig;
 use explorer_model::WorkspaceModel;
-#[cfg(not(windows))]
-use explorer_app::shell::ShellPlatform;
 #[cfg(windows)]
 use explorer_shell_win::ShellPlatform;
 use explorer_ui::ExplorerUiState;
@@ -51,6 +51,10 @@ fn main() {
             startup_failure::report("切換為一般使用者啟動", &format!("{error:#}"), None);
             std::process::exit(1);
         }
+    }
+    #[cfg(windows)]
+    if let Some(status) = explorer_shell_win::document_search_worker() {
+        std::process::exit(status);
     }
     let diagnostics_console = diagnostics_console_requested();
     #[cfg(windows)]

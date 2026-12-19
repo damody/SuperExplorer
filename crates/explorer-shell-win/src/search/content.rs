@@ -198,7 +198,12 @@ impl ContentScan<'_> {
                 return Ok(());
             }
         };
-        match self.query.matches_file(&canonical, cancellation) {
+        let outcome = if crate::document_search::supports(&canonical) {
+            crate::document_search::matches_document(&canonical, self.query, cancellation)
+        } else {
+            self.query.matches_file(&canonical, cancellation)
+        };
+        match outcome {
             Ok(ContentMatch::NoMatch) => return Ok(()),
             Ok(ContentMatch::Cancelled) => return Err("content search cancelled".to_owned()),
             Ok(ContentMatch::TooLarge) | Err(_) => {

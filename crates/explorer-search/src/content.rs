@@ -25,6 +25,11 @@ pub enum ContentMatch {
 }
 
 impl ContentQuery {
+    /// The normalized phrase used by local document matching workers.
+    pub fn phrase(&self) -> &str {
+        &self.needle
+    }
+
     pub fn parse(input: &str) -> Result<Option<Self>, ParseError> {
         let input = input.trim();
         let Some((prefix, phrase)) = input.split_once(':') else {
