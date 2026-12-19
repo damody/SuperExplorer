@@ -1772,6 +1772,11 @@ pub enum InterceptedTabEvent {
         location: explorer_model::LocationDescriptor,
         select_item: Option<explorer_model::LocationDescriptor>,
     },
+    /// Reuse a tab showing this folder before opening another one.
+    OpenOrReuse {
+        location: explorer_model::LocationDescriptor,
+        select_item: Option<explorer_model::LocationDescriptor>,
+    },
     /// Select `item` in the tab opened for `request_id`, if that tab still
     /// shows `location` and the user has not selected anything there.
     LateSelection {
@@ -5586,6 +5591,7 @@ impl ExplorerRoot {
         }
         let mut took_request = false;
         let mut opened = false;
+        let mut reused_or_opened = false;
         let mut selected_late = false;
         for event in events {
             match event {
@@ -5615,6 +5621,19 @@ impl ExplorerRoot {
                         .state
                         .apply_late_intercepted_selection(request_id, &location, item);
                 }
+                InterceptedTabEvent::OpenOrReuse {
+                    location,
+                    select_item,
+                } => {
+                    took_request = true;
+                    reused_or_opened = true;
+                    if let Some(command) =
+                        self.state.open_or_reuse_intercepted_tab(location, select_item)
+                    {
+                        self.submit_command(command);
+                        opened = true;
+                    }
+                }
                 InterceptedTabEvent::RegisteredSelection { location, item } => {
                     took_request = true;
                     if let Some(command) = self.state.reveal_in_registered_window(location, item) {
@@ -5628,13 +5647,15 @@ impl ExplorerRoot {
         }
         if opened {
             self.submit_navigation_icon_loads();
+        }
+        if opened || reused_or_opened {
             self.publish_live_window();
             self.notify_durable_state();
         }
         if took_request && let Some(activator) = self.intercepted_tab_activator.as_ref() {
             activator();
         }
-        opened || selected_late
+        opened || reused_or_opened || selected_late
     }
 
     pub fn attach_closed_window_bridge(

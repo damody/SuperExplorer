@@ -10318,6 +10318,42 @@ impl AppViewState {
         command
     }
 
+    pub(crate) fn open_or_reuse_intercepted_tab(
+        &mut self,
+        location: LocationDescriptor,
+        select_item: Option<LocationDescriptor>,
+    ) -> Option<ExplorerCommand> {
+        let active = self.tabs.active_tab();
+        let matching = std::iter::once(active)
+            .chain(self.tabs.tabs().iter().filter(|tab| tab.id != active.id))
+            .find(|tab| {
+                matches!(tab.search, explorer_model::TabSearchState::Idle)
+                    && matches!(
+                        tab.directory,
+                        DirectoryState::Idle | DirectoryState::Ready(_)
+                    )
+                    && tab.history.current().is_some_and(|entry| {
+                        locations_identify_same_child(&entry.location, &location)
+                    })
+            })
+            .map(|tab| tab.id);
+        let Some(tab_id) = matching else {
+            return self.open_intercepted_tab(location, select_item);
+        };
+        if tab_id != self.tabs.active_tab_id() {
+            self.activate_tab(tab_id);
+        }
+        let command = self.begin_idle_active_location_load();
+        if let Some(item) = select_item {
+            if command.is_none() {
+                return self.reveal_in_registered_window(location, item);
+            }
+            self.queue_leave_selection(item);
+        }
+        self.focus(FocusSurface::FileView);
+        command
+    }
+
     pub(crate) fn reveal_in_registered_window(
         &mut self,
         location: LocationDescriptor,
@@ -27164,6 +27200,41 @@ mod tests {
         assert_eq!(state.pending_leave_selection.as_ref().unwrap().child, new);
         assert_eq!(state.tabs().active_tab_id(), tab_id);
         assert_eq!(state.tabs().tabs().len(), tab_count);
+    }
+
+    #[test]
+    fn forwarded_selection_reuses_a_background_folder_tab() {
+        use explorer_model::{DirectoryState, ExplorerEvent, LocationDescriptor};
+
+        let (mut state, folder) = intercepted_tab_with_rows(47);
+        let existing_id = state.tabs().active_tab_id();
+        let DirectoryState::Loading { request, .. } = &state.tabs().active_tab().directory else {
+            panic!("expected the fixture directory to be loading");
+        };
+        let context = request.clone();
+        state.apply_service_event(ExplorerEvent::DirectoryFinished { context });
+        let destination = LocationDescriptor::file_system(r"C:\elsewhere");
+        state.open_intercepted_tab(destination, None);
+        let count = state.tabs().tabs().len();
+        let file = LocationDescriptor::file_system(r"C:\fixture\zzz");
+        assert!(
+            state
+                .open_or_reuse_intercepted_tab(folder, Some(file))
+                .is_none()
+        );
+        assert_eq!(state.tabs().active_tab_id(), existing_id);
+        assert_eq!(state.tabs().tabs().len(), count);
+        assert_eq!(focused_display_name(&state).as_deref(), Some("zzz"));
+    }
+
+    #[test]
+    fn forwarded_folder_leaves_an_in_progress_tab_untouched() {
+        let (mut state, folder) = intercepted_tab_with_rows(48);
+        let old_id = state.tabs().active_tab_id();
+        let count = state.tabs().tabs().len();
+        assert!(state.open_or_reuse_intercepted_tab(folder, None).is_some());
+        assert_ne!(state.tabs().active_tab_id(), old_id);
+        assert_eq!(state.tabs().tabs().len(), count + 1);
     }
 
     #[test]

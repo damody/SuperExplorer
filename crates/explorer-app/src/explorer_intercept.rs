@@ -64,6 +64,8 @@ static REGISTRATION: Mutex<()> = Mutex::new(());
 pub struct InterceptedTabRequest {
     pub location: LocationDescriptor,
     pub selected_item: Option<LocationDescriptor>,
+    #[serde(default)]
+    reuse_matching_tab: bool,
 }
 
 fn in_process_queue() -> &'static Mutex<VecDeque<InterceptedTabEvent>> {
@@ -119,6 +121,25 @@ pub fn forward_tab_to_running_instance(
     location: LocationDescriptor,
     selected_item: Option<LocationDescriptor>,
 ) -> bool {
+    forward_to_running_instance(InterceptedTabRequest {
+        location,
+        selected_item,
+        reuse_matching_tab: false,
+    })
+}
+
+pub fn forward_reusing_tab(
+    location: LocationDescriptor,
+    selected_item: Option<LocationDescriptor>,
+) -> bool {
+    forward_to_running_instance(InterceptedTabRequest {
+        location,
+        selected_item,
+        reuse_matching_tab: true,
+    })
+}
+
+fn forward_to_running_instance(request: InterceptedTabRequest) -> bool {
     let Some(window) = crate::launch_coordination::find_existing_window() else {
         return false;
     };
@@ -130,13 +151,7 @@ pub fn forward_tab_to_running_instance(
         )
     };
     let dir = intercept_queue_dir();
-    if !write_queued_tab_request(
-        &dir,
-        &InterceptedTabRequest {
-            location,
-            selected_item,
-        },
-    ) {
+    if !write_queued_tab_request(&dir, &request) {
         return false;
     }
     // Windows can deny activation to a background caller. The running app's
@@ -162,13 +177,26 @@ pub fn drain_intercepted_tabs(window_hwnd: u64) -> Vec<InterceptedTabEvent> {
         out.extend(queue.drain(..));
     }
     for request in drain_queued_tab_files(&intercept_queue_dir()) {
-        out.push(InterceptedTabEvent::Open {
-            request_id: None,
-            location: request.location,
-            select_item: request.selected_item,
-        });
+        out.push(request.into_event());
     }
     out
+}
+
+impl InterceptedTabRequest {
+    fn into_event(self) -> InterceptedTabEvent {
+        if self.reuse_matching_tab {
+            InterceptedTabEvent::OpenOrReuse {
+                location: self.location,
+                select_item: self.selected_item,
+            }
+        } else {
+            InterceptedTabEvent::Open {
+                request_id: None,
+                location: self.location,
+                select_item: self.selected_item,
+            }
+        }
+    }
 }
 
 /// Brings `window_hwnd` to the foreground after it opened intercepted tabs.
@@ -610,10 +638,25 @@ mod tests {
             selected_item: Some(LocationDescriptor::file_system(
                 r"D:\SuperExplorer\Cargo.toml",
             )),
+            reuse_matching_tab: true,
         };
         assert!(write_queued_tab_request(temp.path(), &first));
         let drained = drain_queued_tab_files(temp.path());
-        assert_eq!(drained, vec![first]);
+        assert_eq!(drained, vec![first.clone()]);
+        assert!(matches!(
+            first.clone().into_event(),
+            InterceptedTabEvent::OpenOrReuse { .. }
+        ));
+        let mut old_wire_format = serde_json::to_value(first).unwrap();
+        old_wire_format
+            .as_object_mut()
+            .unwrap()
+            .remove("reuse_matching_tab");
+        let old_request: InterceptedTabRequest = serde_json::from_value(old_wire_format).unwrap();
+        assert!(matches!(
+            old_request.into_event(),
+            InterceptedTabEvent::Open { .. }
+        ));
         assert!(drain_queued_tab_files(temp.path()).is_empty());
     }
 

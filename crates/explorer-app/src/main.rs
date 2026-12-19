@@ -160,7 +160,14 @@ fn run(
         if repeated_launch {
             let (location, selected_item) =
                 explorer_intercept::resolve_open_in_tab_request(target.raw());
-            if explorer_intercept::forward_tab_to_running_instance(location, selected_item) {
+            let forwarded = match target {
+                #[cfg(windows)]
+                OpenTarget::Reveal(_) => {
+                    explorer_intercept::forward_reusing_tab(location, selected_item)
+                }
+                _ => explorer_intercept::forward_tab_to_running_instance(location, selected_item),
+            };
+            if forwarded {
                 diagnostics.record_event("startup_forwarded_intercepted_tab", &[])?;
                 return Ok(());
             }
@@ -202,7 +209,7 @@ fn run(
             std::env::var_os(explorer_import::REUSE_INITIAL_FOLDER_ENV).as_deref(),
             std::env::var_os("EXPLORER_INITIAL_PATH"),
         )
-        && explorer_intercept::forward_tab_to_running_instance(location, None)
+        && explorer_intercept::forward_reusing_tab(location, None)
     {
         diagnostics.record_event("startup_forwarded_initial_folder", &[])?;
         return Ok(());
