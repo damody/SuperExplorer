@@ -30,6 +30,8 @@ use windows::{
     core::{GUID, HRESULT, HSTRING, IUnknown, Interface as _, PWSTR},
 };
 
+mod office;
+
 const WORKER_MODE: &str = "--document-search-worker";
 const MAX_PHRASE_BYTES: usize = 4096;
 const MAX_DOCUMENT_BYTES: u64 = 128 * 1024 * 1024;
@@ -48,10 +50,13 @@ const UNAVAILABLE: i32 = 3;
 const JOB_UNAVAILABLE: i32 = 4;
 
 pub(crate) fn supports(path: &Path) -> bool {
+    is_pdf(path) || office::supports(path)
+}
+
+fn is_pdf(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
 }
-
 pub(crate) fn matches_document(
     path: &Path,
     query: &ContentQuery,
@@ -285,6 +290,14 @@ pub fn document_search_worker() -> Option<i32> {
     if metadata.len() > MAX_DOCUMENT_BYTES {
         return Some(TOO_LARGE);
     }
+    if office::supports(path) {
+        return Some(match office::extract(path) {
+            Ok(Some(text)) if text.to_lowercase().contains(&phrase) => MATCH,
+            Ok(Some(_)) => NO_MATCH,
+            Ok(None) => TOO_LARGE,
+            Err(_) => UNAVAILABLE,
+        });
+    }
     Some(match extract_text(path) {
         Ok(Some(text)) if text.to_lowercase().contains(&phrase) => MATCH,
         Ok(Some(_)) => NO_MATCH,
@@ -362,7 +375,7 @@ fn load_document_filter(path: &Path) -> windows::core::Result<IFilter> {
         // SAFETY: LoadIFilter succeeded and supplied a non-null owned IFilter.
         return Ok(unsafe { IFilter::from_raw(raw) });
     }
-    if supports(path) {
+    if is_pdf(path) {
         // The Windows PDF filter initializes from a stream, while LoadIFilter
         // only initializes from a path.
         const WINDOWS_PDF_FILTER: GUID = GUID::from_u128(0x6c337b26_3e38_4f98_813b_fba18bab64f5);

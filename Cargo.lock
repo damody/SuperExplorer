@@ -2344,11 +2344,13 @@ dependencies = [
  "image",
  "intel_tex_2",
  "libloading 0.8.9",
+ "quick-xml 0.41.0",
  "tempfile",
  "thiserror 2.0.19",
  "tracing",
  "windows 0.61.3",
  "windows-core 0.61.2",
+ "zip",
 ]
 
 [[package]]
