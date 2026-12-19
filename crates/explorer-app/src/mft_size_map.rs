@@ -5,6 +5,7 @@
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     ffi::c_void,
+    fmt::Write as _,
     io::{BufReader, BufWriter, Read as _, Write as _},
     mem::size_of,
     os::windows::ffi::OsStrExt,
@@ -47,35 +48,49 @@ struct NameRange {
     len: usize,
 }
 
-const MFT_DIRECTORY_FLAG: usize = 1 << (usize::BITS - 1);
+const MFT_DIRECTORY_FLAG: u64 = 1 << 63;
+const NAME_LENGTH_BITS: u32 = 10;
+const OUT_OF_LINE_LENGTH: usize = (1 << NAME_LENGTH_BITS) - 1;
+const NAME_OFFSET_MASK: u64 = (1 << (63 - NAME_LENGTH_BITS)) - 1;
+const LONG_NAME_HEADER: usize = 16;
+
+fn name_header_bytes(len: usize) -> usize {
+    if len >= OUT_OF_LINE_LENGTH {
+        LONG_NAME_HEADER
+    } else {
+        0
+    }
+}
+
+pub(crate) fn filename_arena_bytes(len: usize) -> usize {
+    len.saturating_add(name_header_bytes(len))
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct StoredName {
-    // String's maximum capacity is isize::MAX. Its offsets leave the high
-    // bit free to represent the record's directory flag.
-    offset_and_kind: usize,
-    len: usize,
-}
+struct StoredName(u64);
 
 impl StoredName {
     fn new(range: NameRange, is_directory: bool) -> Self {
-        debug_assert_eq!(range.start & MFT_DIRECTORY_FLAG, 0);
+        // The offset supports arenas up to 8 PiB, above user address space on Windows.
+        assert!(range.start as u64 <= NAME_OFFSET_MASK);
         let kind = if is_directory { MFT_DIRECTORY_FLAG } else { 0 };
-        Self {
-            offset_and_kind: range.start | kind,
-            len: range.len,
-        }
+        let len = range.len.min(OUT_OF_LINE_LENGTH) as u64;
+        Self(range.start as u64 | (len << (63 - NAME_LENGTH_BITS)) | kind)
     }
 
-    fn range(self) -> NameRange {
-        NameRange {
-            start: self.offset_and_kind & !MFT_DIRECTORY_FLAG,
-            len: self.len,
+    fn range(self, arena: &str) -> NameRange {
+        let start = (self.0 & NAME_OFFSET_MASK) as usize;
+        let mut len = ((self.0 & !MFT_DIRECTORY_FLAG) >> (63 - NAME_LENGTH_BITS)) as usize;
+        if len == OUT_OF_LINE_LENGTH {
+            let header = &arena[start..start + LONG_NAME_HEADER];
+            let payload = usize::from_str_radix(header, 16).expect("stored long-name length");
+            len = LONG_NAME_HEADER + payload;
         }
+        NameRange { start, len }
     }
 
     fn is_directory(self) -> bool {
-        self.offset_and_kind & MFT_DIRECTORY_FLAG != 0
+        self.0 & MFT_DIRECTORY_FLAG != 0
     }
 }
 
@@ -102,7 +117,7 @@ impl StoredEntry {
         MftEntryV1 {
             reference,
             parent_reference: self.parent_reference,
-            name: read_name(names, self.name.range()),
+            name: read_name(names, self.name.range(names)),
             logical_bytes: self.logical_bytes,
             allocated_bytes: self.allocated_bytes,
             is_directory: self.name.is_directory(),
@@ -114,22 +129,25 @@ fn append_name(arena: &mut String, name: &str) -> NameRange {
     if name.is_empty() {
         return NameRange::default();
     }
-    if arena.capacity() - arena.len() < name.len() {
-        arena.reserve_exact(
-            name.len()
-                .max((arena.capacity() / 16).clamp(4096, 1024 * 1024)),
-        );
+    // Native NTFS names fit inline, including UTF-8 expansion from UTF-16.
+    // Preserve longer strings from existing snapshots with a UTF-8-safe length header.
+    let len = filename_arena_bytes(name.len());
+    if arena.capacity() - arena.len() < len {
+        arena.reserve_exact(len.max((arena.capacity() / 16).clamp(4096, 1024 * 1024)));
     }
     let range = NameRange {
         start: arena.len(),
-        len: name.len(),
+        len,
     };
+    if len != name.len() {
+        let _ = write!(arena, "{:016x}", name.len());
+    }
     arena.push_str(name);
     range
 }
 
 fn read_name(arena: &str, name: NameRange) -> &str {
-    &arena[name.start..name.start + name.len]
+    &arena[name.start + name_header_bytes(name.len)..name.start + name.len]
 }
 
 impl MftEntryV1 {
@@ -606,7 +624,8 @@ impl MftIndexV1 {
         };
         let mut remaining = limit.saturating_sub(17);
         for (&reference, entry) in &self.entries {
-            let bytes = 37_usize.saturating_add(entry.name.len);
+            let range = entry.name.range(&self.names);
+            let bytes = 37_usize.saturating_add(range.len - name_header_bytes(range.len));
             if snapshot.count != 0 && bytes > remaining {
                 break;
             }
@@ -628,9 +647,10 @@ impl MftIndexV1 {
             if used <= limit {
                 break;
             }
-            if entry.name.len != 0 {
-                used -= entry.name.len;
-                self.dead_name_bytes += entry.name.len;
+            let len = entry.name.range(&self.names).len;
+            if len != 0 {
+                used -= len;
+                self.dead_name_bytes += len;
                 entry.name = StoredName::new(NameRange::default(), entry.name.is_directory());
                 trimmed = true;
             }
@@ -641,7 +661,7 @@ impl MftIndexV1 {
 
     fn remove_entry(&mut self, reference: u64) {
         if let Some(entry) = self.entries.remove(&reference) {
-            self.dead_name_bytes += entry.name.len;
+            self.dead_name_bytes += entry.name.range(&self.names).len;
         }
     }
 
@@ -654,7 +674,10 @@ impl MftIndexV1 {
     fn compact_names(&mut self) {
         let mut compacted = String::with_capacity(self.names.len() - self.dead_name_bytes);
         for entry in self.entries.values_mut() {
-            let range = append_name(&mut compacted, read_name(&self.names, entry.name.range()));
+            let range = append_name(
+                &mut compacted,
+                read_name(&self.names, entry.name.range(&self.names)),
+            );
             entry.name = StoredName::new(range, entry.name.is_directory());
         }
         self.names = compacted;
@@ -754,7 +777,8 @@ impl MftIndexV1 {
         }
         match change.kind {
             MftChangeKindV2::Upsert => {
-                let old_name = old.map_or(NameRange::default(), |entry| entry.name.range());
+                let old_name =
+                    old.map_or(NameRange::default(), |entry| entry.name.range(&self.names));
                 let name = if read_name(&self.names, old_name) == change.name {
                     old_name
                 } else {
@@ -1082,12 +1106,13 @@ pub fn read_index_bounded(
         if name_length > 64 * 1024 {
             return Err("MFT index name exceeds the safety limit".to_owned());
         }
-        let name = if file_bytes.saturating_add(name_length) <= file_limit_bytes {
+        let arena_bytes = filename_arena_bytes(name_length);
+        let name = if file_bytes.saturating_add(arena_bytes) <= file_limit_bytes {
             name_buffer.resize(name_length, 0);
             reader
                 .read_exact(&mut name_buffer)
                 .map_err(|error| error.to_string())?;
-            file_bytes = file_bytes.saturating_add(name_length);
+            file_bytes = file_bytes.saturating_add(arena_bytes);
             std::str::from_utf8(&name_buffer).map_err(|error| error.to_string())?
         } else {
             let skipped = std::io::copy(
@@ -1115,7 +1140,7 @@ pub fn read_index_bounded(
         if let Some(replaced) = index.entries.insert(reference, stored) {
             // Legacy snapshots normalize sequence numbers and keep the last
             // row when multiple records have the same normalized reference.
-            index.dead_name_bytes += replaced.name.len;
+            index.dead_name_bytes += replaced.name.range(&index.names).len;
             index.compact_names_if_needed();
         }
     }
@@ -1341,7 +1366,7 @@ pub fn read_volume_index_bounded(
                             allocated_bytes,
                         },
                     ) {
-                        dead_name_bytes += old.name.len;
+                        dead_name_bytes += old.name.range(&names).len;
                     }
                     diagnostics.scanned_entries = diagnostics.scanned_entries.saturating_add(1);
                 }
@@ -1823,7 +1848,7 @@ mod tests {
             is_directory: false,
             reason: 0,
         };
-        let long_name = "檔".repeat(255);
+        let long_name = "檔".repeat(400);
         for revision in 0..1800 {
             change.name = format!("{long_name}{revision}");
             index.apply_change(&change).unwrap();
@@ -1845,15 +1870,26 @@ mod tests {
     #[test]
     fn packed_name_kind_keeps_complete_ranges_and_record_kind() {
         #[cfg(target_pointer_width = "64")]
-        assert_eq!(size_of::<StoredEntry>(), 40);
-        let range = NameRange {
-            start: isize::MAX as usize - 1024,
-            len: 1024,
-        };
+        assert_eq!(size_of::<StoredEntry>(), 32);
         for is_directory in [false, true] {
-            let stored = StoredName::new(range, is_directory);
-            assert_eq!(stored.range(), range);
-            assert_eq!(stored.is_directory(), is_directory);
+            let mut names = String::new();
+            for name in [
+                String::new(),
+                "é".repeat(511),
+                "x".repeat(OUT_OF_LINE_LENGTH),
+                "家".repeat(400),
+            ] {
+                let range = append_name(&mut names, &name);
+                let stored = StoredName::new(range, is_directory);
+                assert_eq!(stored.range(&names), range);
+                assert_eq!(read_name(&names, range), name);
+                assert_eq!(stored.is_directory(), is_directory);
+            }
+            let range = NameRange {
+                start: NAME_OFFSET_MASK as usize,
+                len: 1022,
+            };
+            assert_eq!(StoredName::new(range, is_directory).range(""), range);
         }
     }
 

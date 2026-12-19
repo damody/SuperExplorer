@@ -1519,10 +1519,18 @@ fn load_index_from_connection_bounded(
         }
         let name_bytes = usize::try_from(name_bytes)
             .map_err(|_| "MFT SQLite entry name length is invalid".to_owned())?;
-        let name = if file_bytes.saturating_add(name_bytes) <= file_limit_bytes {
+        let arena_bytes = crate::mft_size_map::filename_arena_bytes(name_bytes);
+        let name = if file_bytes.saturating_add(arena_bytes) <= file_limit_bytes {
             let name = snapshot_name(row)?;
-            file_bytes = file_bytes.saturating_add(name.len());
-            name
+            let next =
+                file_bytes.saturating_add(crate::mft_size_map::filename_arena_bytes(name.len()));
+            if next <= file_limit_bytes {
+                file_bytes = next;
+                name
+            } else {
+                file_complete = false;
+                ""
+            }
         } else {
             file_complete = false;
             ""
@@ -2722,6 +2730,33 @@ mod tests {
             .sum::<u64>();
         assert!(retained <= limit);
         drop(store);
+    }
+
+    #[test]
+    fn bounded_load_charges_long_filename_headers_to_the_file_budget() {
+        let connection = Connection::open_in_memory().unwrap();
+        initialize_schema(&connection, identity()).unwrap();
+        let long = "家".repeat(400);
+        connection
+            .execute(
+                "INSERT INTO entries VALUES (5,5,?1,1,0,0), (6,5,'short',0,42,4096)",
+                params![long],
+            )
+            .unwrap();
+
+        let (bounded, complete) =
+            load_index_from_connection_bounded(&connection, 8192, long.len() + 5, never_cancelled)
+                .unwrap();
+        assert!(!complete);
+        assert_eq!(bounded.entry(5).unwrap().name, "");
+        assert_eq!(bounded.entry(6).unwrap().name, "short");
+
+        let exact = crate::mft_size_map::filename_arena_bytes(long.len()) + 5;
+        let (bounded, complete) =
+            load_index_from_connection_bounded(&connection, 8192, exact, never_cancelled).unwrap();
+        assert!(complete);
+        assert_eq!(bounded.entry(5).unwrap().name, long);
+        assert_eq!(bounded.memory_breakdown().file_data_bytes, exact);
     }
 
     #[test]
