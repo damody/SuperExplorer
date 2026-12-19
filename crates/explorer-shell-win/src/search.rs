@@ -571,7 +571,7 @@ fn search_mft_index(
     let volume_root = PathBuf::from(format!("{}:\\", letter));
     let mut batch = Vec::new();
     let mut matched = 0usize;
-    for (ordinal, entry) in index.entries().values().enumerate() {
+    for (ordinal, entry) in index.entries().enumerate() {
         if context.cancellation.is_cancelled() {
             return SearchOutcome::Cancelled(explorer_search::SearchMetrics::default());
         }
@@ -591,7 +591,7 @@ fn search_mft_index(
         };
         let file_entry = explorer_model::FileEntry {
             id,
-            display_name: entry.name.clone(),
+            display_name: entry.name.to_owned(),
             location: LocationDescriptor::FileSystem(path),
             is_container: entry.is_directory,
             metadata: explorer_model::FileEntryMetadata {

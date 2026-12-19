@@ -1136,7 +1136,7 @@ fn install_migration_entries_guarded(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )
             .map_err(|error| error.to_string())?;
-        for entry in index.entries().values() {
+        for entry in index.entries() {
             if !lifecycle_open() {
                 return Err("MFT SQLite lifecycle closed during migration build".to_owned());
             }
@@ -1293,7 +1293,7 @@ fn load_index_from_connection(connection: &Connection) -> Result<MftIndexV1, Str
             Ok(MftEntryV1 {
                 reference: decode_u64(row.get(0)?),
                 parent_reference: decode_u64(row.get(1)?),
-                name: row.get(2)?,
+                name: row.get::<_, String>(2)?,
                 is_directory: row.get::<_, i64>(4)? != 0,
                 logical_bytes: decode_u64(row.get(5)?),
                 allocated_bytes: decode_u64(row.get(6)?),
@@ -1358,7 +1358,7 @@ fn load_index_from_connection_bounded(
             .map_err(|_| "MFT SQLite entry name length is invalid".to_owned())?;
         let name = if file_bytes.saturating_add(name_bytes) <= file_limit_bytes {
             let name = row.get::<_, String>(2).map_err(|error| error.to_string())?;
-            file_bytes = file_bytes.saturating_add(name.capacity());
+            file_bytes = file_bytes.saturating_add(name.len());
             name
         } else {
             file_complete = false;
@@ -1533,7 +1533,7 @@ fn install_snapshot_transaction(
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )
             .map_err(|error| error.to_string())?;
-        for entry in index.entries().values() {
+        for entry in index.entries() {
             insert
                 .execute(params![
                     encode_u64(entry.reference),
@@ -2499,8 +2499,8 @@ mod tests {
             )
             .unwrap();
             assert_eq!(restored_identity.cursor, next(1), "{failure:?}");
-            assert!(restored.entries().contains_key(&20), "{failure:?}");
-            assert!(!restored.entries().contains_key(&99), "{failure:?}");
+            assert!(restored.entry(20).is_some(), "{failure:?}");
+            assert!(restored.entry(99).is_none(), "{failure:?}");
             assert!(
                 !PathBuf::from(format!("{}.replacement-backup", canonical.display())).exists(),
                 "{failure:?} left an unmanaged safety copy"
@@ -2554,7 +2554,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(recovered.identity().cursor, next(1));
-        assert!(recovered.load_index().unwrap().entries().contains_key(&42));
+        assert!(recovered.load_index().unwrap().entry(42).is_some());
         assert!(!backup.exists());
     }
 
@@ -2597,7 +2597,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(admitted.cursor, next(1));
-        assert!(index.entries().contains_key(&43));
+        assert!(index.entry(43).is_some());
     }
 
     #[test]
@@ -3089,7 +3089,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(admitted.cursor, next(1));
-        assert!(index.entries().contains_key(&70));
+        assert!(index.entry(70).is_some());
         let after_names = std::fs::read_dir(root.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())

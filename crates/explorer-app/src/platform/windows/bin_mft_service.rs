@@ -4441,7 +4441,7 @@ mod tests {
             load_legacy_memory_index(temporary.path(), 'C', checkpoint, usize::MAX, usize::MAX)
                 .unwrap();
         assert!(complete);
-        let entry = index.entries().get(&2).unwrap();
+        let entry = index.entry(2).unwrap();
         assert_eq!(entry.name, "after.txt");
         assert_eq!(entry.logical_bytes, 24);
         assert!(mft_journal::read_status(&valid.join("C.semftstatus")).is_ok());
@@ -4756,14 +4756,14 @@ mod tests {
         prefer_live_volume(&budgets, &live, 'D').unwrap();
         {
             let live = live.lock().unwrap();
-            assert!(live[&'C'].index.entries().is_empty());
+            assert!(live[&'C'].index.is_empty());
             assert_eq!(live[&'C'].durable, cursor);
             assert!(live[&'D'].is_exact());
         }
         prefer_live_volume(&budgets, &live, 'C').unwrap();
         {
             let live = live.lock().unwrap();
-            assert!(live[&'D'].index.entries().is_empty());
+            assert!(live[&'D'].index.is_empty());
             assert_eq!(live[&'D'].durable, cursor);
             let used = live.values().fold(
                 mft_size_map::MftIndexMemoryBreakdownV1::default(),
@@ -4811,7 +4811,7 @@ mod tests {
                 budget_epoch: recovery_epoch,
             })
         );
-        assert!(live.lock().unwrap()[&'D'].index.entries().is_empty());
+        assert!(live.lock().unwrap()[&'D'].index.is_empty());
 
         prefer_live_volume(&budgets, &live, 'D').unwrap();
         assert_eq!(budgets.lock().unwrap().epoch, recovery_epoch);
@@ -4844,7 +4844,7 @@ mod tests {
         assert!(error.contains("recovering_volume=D"));
         assert!(error.contains("requested_volume=C"));
         assert_eq!(budgets.lock().unwrap().preferred_volume, Some('D'));
-        assert!(!live.lock().unwrap()[&'C'].index.entries().is_empty());
+        assert!(!live.lock().unwrap()[&'C'].index.is_empty());
     }
 
     #[test]

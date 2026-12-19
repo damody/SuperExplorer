@@ -29,29 +29,78 @@ use windows::{
     core::{HRESULT, PCWSTR},
 };
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MftEntryV1 {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MftEntryV1<N = String> {
     pub reference: u64,
     pub parent_reference: u64,
-    pub name: String,
+    pub name: N,
     pub logical_bytes: u64,
     pub allocated_bytes: u64,
     pub is_directory: bool,
 }
 
+pub type MftEntryViewV1<'a> = MftEntryV1<&'a str>;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct NameRange {
+    start: usize,
+    len: usize,
+}
+
+type StoredEntry = MftEntryV1<NameRange>;
+
+fn append_name(arena: &mut String, name: &str) -> NameRange {
+    if name.is_empty() {
+        return NameRange::default();
+    }
+    if arena.capacity() - arena.len() < name.len() {
+        arena.reserve_exact(
+            name.len()
+                .max((arena.capacity() / 16).clamp(4096, 1024 * 1024)),
+        );
+    }
+    let range = NameRange {
+        start: arena.len(),
+        len: name.len(),
+    };
+    arena.push_str(name);
+    range
+}
+
+fn read_name(arena: &str, name: NameRange) -> &str {
+    &arena[name.start..name.start + name.len]
+}
+
+impl<N> MftEntryV1<N> {
+    fn map_name<T>(self, map: impl FnOnce(N) -> T) -> MftEntryV1<T> {
+        MftEntryV1 {
+            reference: self.reference,
+            parent_reference: self.parent_reference,
+            name: map(self.name),
+            logical_bytes: self.logical_bytes,
+            allocated_bytes: self.allocated_bytes,
+            is_directory: self.is_directory,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct MftIndexV1 {
-    entries: BTreeMap<u64, MftEntryV1>,
+    entries: BTreeMap<u64, StoredEntry>,
     children: BTreeMap<u64, Vec<u64>>,
+    names: String,
+    dead_name_bytes: usize,
     memory_cache: std::sync::OnceLock<MftIndexMemoryBreakdownV1>,
 }
 
 impl Clone for MftIndexV1 {
     fn clone(&self) -> Self {
-        // String/Vec cloning can change capacities, so recompute for the copy.
+        // Arena and child list capacities can differ in the copy.
         Self {
             entries: self.entries.clone(),
             children: self.children.clone(),
+            names: self.names.clone(),
+            dead_name_bytes: self.dead_name_bytes,
             memory_cache: Default::default(),
         }
     }
@@ -239,7 +288,7 @@ fn aggregate_component(
     totals
 }
 
-fn direct_aggregate(entry: &MftEntryV1) -> MftAggregateV1 {
+fn direct_aggregate(entry: &StoredEntry) -> MftAggregateV1 {
     MftAggregateV1 {
         logical_bytes: entry.logical_bytes,
         allocated_bytes: entry.allocated_bytes,
@@ -260,9 +309,22 @@ fn add_aggregate(target: &mut MftAggregateV1, source: MftAggregateV1) {
 }
 
 impl MftIndexV1 {
-    pub fn entries(&self) -> &BTreeMap<u64, MftEntryV1> {
-        &self.entries
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = MftEntryViewV1<'_>> {
+        self.entries
+            .values()
+            .map(|entry| entry.map_name(|name| read_name(&self.names, name)))
     }
+
+    pub fn entry(&self, reference: u64) -> Option<MftEntryViewV1<'_>> {
+        self.entries
+            .get(&reference)
+            .map(|entry| entry.map_name(|name| read_name(&self.names, name)))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub fn from_entries(entries: BTreeMap<u64, MftEntryV1>) -> Self {
         Self::from_entries_cancelled(entries, || false).unwrap_or_else(|error| {
             tracing::error!(%error, "in-memory MFT construction failed");
@@ -270,6 +332,8 @@ impl MftIndexV1 {
                 memory_cache: Default::default(),
                 entries: BTreeMap::new(),
                 children: BTreeMap::new(),
+                names: String::new(),
+                dead_name_bytes: 0,
             }
         })
     }
@@ -279,7 +343,9 @@ impl MftIndexV1 {
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<Self, String> {
         let mut children = BTreeMap::<u64, Vec<u64>>::new();
-        for (ordinal, entry) in entries.values().enumerate() {
+        let mut names = String::with_capacity(entries.values().map(|entry| entry.name.len()).sum());
+        let mut stored = BTreeMap::new();
+        for (ordinal, (key, entry)) in entries.into_iter().enumerate() {
             if ordinal % 4_096 == 0 && cancelled() {
                 return Err("MFT index construction cancelled".to_owned());
             }
@@ -289,10 +355,13 @@ impl MftIndexV1 {
                     .or_default()
                     .push(entry.reference);
             }
+            stored.insert(key, entry.map_name(|name| append_name(&mut names, &name)));
         }
         Ok(Self {
-            entries,
+            entries: stored,
             children,
+            names,
+            dead_name_bytes: 0,
             memory_cache: Default::default(),
         })
     }
@@ -356,7 +425,7 @@ impl MftIndexV1 {
         17_usize.saturating_add(
             self.entries
                 .values()
-                .map(|entry| 37_usize.saturating_add(entry.name.len()))
+                .map(|entry| 37_usize.saturating_add(entry.name.len))
                 .sum::<usize>(),
         )
     }
@@ -374,36 +443,59 @@ impl MftIndexV1 {
             let Some(reference) = self.entries.keys().next_back().copied() else {
                 break;
             };
-            self.entries.remove(&reference);
+            self.remove_entry(reference);
             self.children.remove(&reference);
             for children in self.children.values_mut() {
                 children.retain(|child| *child != reference);
             }
             trimmed = true;
         }
+        self.compact_names_if_needed();
         trimmed
     }
 
     pub fn trim_file_data_to_bytes(&mut self, limit: usize) -> bool {
+        if self.names.capacity() <= limit {
+            return false;
+        }
         self.memory_cache.take();
         let mut trimmed = false;
-        let mut used = self
-            .entries
-            .values()
-            .map(|entry| entry.name.capacity())
-            .sum::<usize>();
+        let mut used = self.names.len() - self.dead_name_bytes;
         for entry in self.entries.values_mut() {
             if used <= limit {
                 break;
             }
-            if !entry.name.is_empty() {
-                used = used.saturating_sub(entry.name.capacity());
-                entry.name.clear();
-                entry.name.shrink_to_fit();
+            if entry.name.len != 0 {
+                used -= entry.name.len;
+                self.dead_name_bytes += entry.name.len;
+                entry.name = NameRange::default();
                 trimmed = true;
             }
         }
+        self.compact_names();
         trimmed
+    }
+
+    fn remove_entry(&mut self, reference: u64) {
+        if let Some(entry) = self.entries.remove(&reference) {
+            self.dead_name_bytes += entry.name.len;
+        }
+    }
+
+    fn compact_names_if_needed(&mut self) {
+        if self.dead_name_bytes >= 1024 * 1024 && self.dead_name_bytes >= self.names.len() / 8 {
+            self.compact_names();
+        }
+    }
+
+    fn compact_names(&mut self) {
+        let mut compacted = String::with_capacity(self.names.len() - self.dead_name_bytes);
+        for entry in self.entries.values_mut() {
+            entry.name = append_name(&mut compacted, read_name(&self.names, entry.name));
+        }
+        self.names = compacted;
+        self.dead_name_bytes = 0;
+        self.memory_cache.take();
     }
 
     pub fn trim_volume_index_to_bytes(&mut self, limit: usize) -> bool {
@@ -417,7 +509,7 @@ impl MftIndexV1 {
         // Retaining references does not shrink Vec capacity. Track the capacity
         // of removed child lists and tree lengths instead of walking the entire
         // index once for every evicted record (quadratic on large volumes).
-        while estimate_btree_bytes::<u64, MftEntryV1>(self.entries.len())
+        while estimate_btree_bytes::<u64, StoredEntry>(self.entries.len())
             .saturating_add(estimate_btree_bytes::<u64, Vec<u64>>(self.children.len()))
             .saturating_add(child_capacity_bytes)
             > limit
@@ -426,7 +518,7 @@ impl MftIndexV1 {
             let Some(reference) = self.entries.keys().next_back().copied() else {
                 break;
             };
-            self.entries.remove(&reference);
+            self.remove_entry(reference);
             if let Some(children) = self.children.remove(&reference) {
                 child_capacity_bytes =
                     child_capacity_bytes.saturating_sub(children.capacity().saturating_mul(8));
@@ -438,6 +530,7 @@ impl MftIndexV1 {
                 children.retain(|child| !removed.contains(child));
             }
         }
+        self.compact_names_if_needed();
         !removed.is_empty()
     }
     pub fn estimated_resident_bytes(&self) -> usize {
@@ -452,12 +545,7 @@ impl MftIndexV1 {
     }
 
     fn measure_memory(&self) -> MftIndexMemoryBreakdownV1 {
-        let entries = estimate_btree_bytes::<u64, MftEntryV1>(self.entries.len());
-        let names = self
-            .entries
-            .values()
-            .map(|entry| entry.name.capacity())
-            .sum::<usize>();
+        let entries = estimate_btree_bytes::<u64, StoredEntry>(self.entries.len());
         let children = estimate_btree_bytes::<u64, Vec<u64>>(self.children.len()).saturating_add(
             self.children
                 .values()
@@ -466,7 +554,7 @@ impl MftIndexV1 {
         );
         MftIndexMemoryBreakdownV1 {
             volume_index_bytes: entries.saturating_add(children),
-            file_data_bytes: names,
+            file_data_bytes: self.names.capacity(),
         }
     }
     pub fn apply_change(
@@ -482,10 +570,6 @@ impl MftIndexV1 {
         let memory_before = self.memory_breakdown();
         let entries_before = self.entries.len();
         let children_before = self.children.len();
-        let name_before = self
-            .entries
-            .get(&change.reference)
-            .map_or(0, |entry| entry.name.capacity());
         let mut touched = vec![change.reference, change.parent_reference];
         if let Some(old) = self.entries.get(&change.reference) {
             touched.push(old.parent_reference);
@@ -498,19 +582,27 @@ impl MftIndexV1 {
             .map(|children| children.capacity() * 8)
             .sum::<usize>();
         let mut affected = self.ancestor_references(change.reference);
-        if let Some(old) = self.entries.get(&change.reference).cloned()
+        let old = self.entries.get(&change.reference).copied();
+        if let Some(old) = old
             && let Some(children) = self.children.get_mut(&old.parent_reference)
         {
             children.retain(|reference| *reference != change.reference);
         }
         match change.kind {
             MftChangeKindV2::Upsert => {
+                let old_name = old.map_or(NameRange::default(), |entry| entry.name);
+                let name = if read_name(&self.names, old_name) == change.name {
+                    old_name
+                } else {
+                    self.dead_name_bytes += old_name.len;
+                    append_name(&mut self.names, &change.name)
+                };
                 self.entries.insert(
                     change.reference,
                     MftEntryV1 {
                         reference: change.reference,
                         parent_reference: change.parent_reference,
-                        name: change.name.clone(),
+                        name,
                         logical_bytes: change.logical_bytes,
                         allocated_bytes: change.allocated_bytes,
                         is_directory: change.is_directory,
@@ -523,7 +615,7 @@ impl MftIndexV1 {
                 affected.extend(self.ancestor_references(change.reference));
             }
             MftChangeKindV2::Delete => {
-                self.entries.remove(&change.reference);
+                self.remove_entry(change.reference);
                 self.children.remove(&change.reference);
             }
             MftChangeKindV2::Invalidate => {
@@ -537,23 +629,17 @@ impl MftIndexV1 {
             .filter_map(|reference| self.children.get(reference))
             .map(|children| children.capacity() * 8)
             .sum::<usize>();
-        let name_after = self
-            .entries
-            .get(&change.reference)
-            .map_or(0, |entry| entry.name.capacity());
+        self.compact_names_if_needed();
         let memory = MftIndexMemoryBreakdownV1 {
             volume_index_bytes: memory_before
                 .volume_index_bytes
-                .saturating_sub(estimate_btree_bytes::<u64, MftEntryV1>(entries_before))
+                .saturating_sub(estimate_btree_bytes::<u64, StoredEntry>(entries_before))
                 .saturating_sub(estimate_btree_bytes::<u64, Vec<u64>>(children_before))
                 .saturating_sub(capacity_before)
-                .saturating_add(estimate_btree_bytes::<u64, MftEntryV1>(self.entries.len()))
+                .saturating_add(estimate_btree_bytes::<u64, StoredEntry>(self.entries.len()))
                 .saturating_add(estimate_btree_bytes::<u64, Vec<u64>>(self.children.len()))
                 .saturating_add(capacity_after),
-            file_data_bytes: memory_before
-                .file_data_bytes
-                .saturating_sub(name_before)
-                .saturating_add(name_after),
+            file_data_bytes: self.names.capacity(),
         };
         self.memory_cache.take();
         let _ = self.memory_cache.set(memory);
@@ -569,14 +655,14 @@ impl MftIndexV1 {
         let mut names = Vec::new();
         let mut current = reference;
         for _ in 0..1_024 {
-            let entry = self.entries.get(&current)?;
+            let entry = self.entry(current)?;
             if entry.reference == entry.parent_reference
                 || !self.entries.contains_key(&entry.parent_reference)
             {
                 break;
             }
             if !entry.name.is_empty() && entry.name != "." {
-                names.push(entry.name.clone());
+                names.push(entry.name);
             }
             current = entry.parent_reference;
         }
@@ -692,13 +778,13 @@ impl MftIndexV1 {
         let mut projected = Vec::with_capacity(visible_limit.min(traversal.len()));
         let mut breadth = VecDeque::from([(root_reference, None)]);
         while let Some((reference, parent_reference)) = breadth.pop_front() {
-            let Some(entry) = self.entries.get(&reference) else {
+            let Some(entry) = self.entry(reference) else {
                 continue;
             };
             projected.push(MftProjectedNodeV1 {
                 reference,
                 parent_reference,
-                name: entry.name.clone(),
+                name: entry.name.to_owned(),
                 logical_bytes: logical_totals.get(&reference).copied().unwrap_or_default(),
                 allocated_bytes: allocated_totals
                     .get(&reference)
@@ -734,7 +820,7 @@ const fn estimate_btree_bytes<K, V>(entries: usize) -> usize {
 /// a substitute for post-load accounting.
 pub const fn maximum_entries_for_volume_budget(bytes: usize) -> usize {
     let entry_bytes =
-        std::mem::size_of::<(u64, MftEntryV1)>().saturating_add(std::mem::size_of::<usize>());
+        std::mem::size_of::<(u64, StoredEntry)>().saturating_add(std::mem::size_of::<usize>());
     let child_map_bytes =
         std::mem::size_of::<(u64, Vec<u64>)>().saturating_add(std::mem::size_of::<usize>());
     let worst_case_bytes = entry_bytes
@@ -775,7 +861,7 @@ fn write_index_record(path: &Path, index: &MftIndexV1) -> Result<(), String> {
     writer
         .write_all(&(index.entries.len() as u64).to_le_bytes())
         .map_err(|error| error.to_string())?;
-    for entry in index.entries.values() {
+    for entry in index.entries() {
         let name = entry.name.as_bytes();
         let name_length = u32::try_from(name.len()).map_err(|_| "MFT name is too long")?;
         writer
@@ -1012,6 +1098,8 @@ pub fn read_volume_index_bounded(
     let mut output = vec![0_u8; 1024 * 1024];
     let mut record_buffer = vec![0_u8; 64 * 1024];
     let mut entries = BTreeMap::new();
+    let mut names = String::new();
+    let mut dead_name_bytes = 0;
     let maximum_entries = maximum_entries_for_volume_budget(volume_limit_bytes);
     let mut estimated_file_bytes = 0_usize;
     let mut diagnostics = MftBoundedReadDiagnosticsV1::default();
@@ -1078,14 +1166,14 @@ pub fn read_volume_index_bounded(
                     let decoded_name = String::from_utf16_lossy(&utf16_name);
                     diagnostics.observed_file_data_bytes = diagnostics
                         .observed_file_data_bytes
-                        .saturating_add(decoded_name.capacity());
-                    let next_file = estimated_file_bytes.saturating_add(decoded_name.capacity());
+                        .saturating_add(decoded_name.len());
+                    let next_file = estimated_file_bytes.saturating_add(decoded_name.len());
                     let name = if next_file <= file_limit_bytes {
                         estimated_file_bytes = next_file;
-                        decoded_name
+                        append_name(&mut names, &decoded_name)
                     } else {
                         diagnostics.file_limit_hit = true;
-                        String::new()
+                        NameRange::default()
                     };
                     let (logical_bytes, allocated_bytes) =
                         if attributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
@@ -1094,7 +1182,7 @@ pub fn read_volume_index_bounded(
                         } else {
                             (0, 0)
                         };
-                    entries.insert(
+                    if let Some(old) = entries.insert(
                         reference,
                         MftEntryV1 {
                             reference,
@@ -1104,7 +1192,9 @@ pub fn read_volume_index_bounded(
                             allocated_bytes,
                             is_directory: attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
                         },
-                    );
+                    ) {
+                        dead_name_bytes += old.name.len;
+                    }
                     diagnostics.scanned_entries = diagnostics.scanned_entries.saturating_add(1);
                 }
             }
@@ -1123,8 +1213,11 @@ pub fn read_volume_index_bounded(
     let mut index = MftIndexV1 {
         entries,
         children,
+        names,
+        dead_name_bytes,
         memory_cache: Default::default(),
     };
+    index.trim_file_data_to_bytes(file_limit_bytes);
     if index.memory_breakdown().volume_index_bytes > volume_limit_bytes {
         diagnostics.volume_limit_hit = true;
         index.trim_volume_index_to_bytes(volume_limit_bytes);
@@ -1381,7 +1474,6 @@ mod tests {
 
     fn budget_fixture(entries: usize) -> MftIndexV1 {
         let mut records = BTreeMap::new();
-        let mut children = BTreeMap::new();
         records.insert(
             1,
             MftEntryV1 {
@@ -1405,13 +1497,23 @@ mod tests {
                     is_directory: false,
                 },
             );
-            children.entry(1).or_insert_with(Vec::new).push(reference);
         }
-        MftIndexV1 {
-            memory_cache: Default::default(),
-            entries: records,
-            children,
-        }
+        MftIndexV1::from_entries(records)
+    }
+
+    #[test]
+    #[ignore = "explicit memory comparison on a fixed 250,000-record index"]
+    fn reports_fixed_index_memory_baseline() {
+        let started = std::time::Instant::now();
+        let index = budget_fixture(250_000);
+        assert_eq!(index.entries().len(), 250_000);
+        let memory = index.memory_breakdown();
+        println!(
+            "records=250000 volume_index_bytes={} file_data_bytes={} build_ms={}",
+            memory.volume_index_bytes,
+            memory.file_data_bytes,
+            started.elapsed().as_millis(),
+        );
     }
 
     #[test]
@@ -1445,6 +1547,38 @@ mod tests {
         assert_eq!(index.memory_breakdown(), index.measure_memory());
         index.trim_persisted_to_bytes(128);
         assert_eq!(index.memory_breakdown(), index.measure_memory());
+    }
+
+    #[test]
+    fn filename_arena_compacts_renames_and_keeps_live_utf8_names() {
+        use crate::mft_journal::{MftChangeKindV2, MftChangeV2};
+        let mut index = budget_fixture(12);
+        let survivor = index.entry(3).unwrap().name.to_owned();
+        let mut change = MftChangeV2 {
+            kind: MftChangeKindV2::Upsert,
+            reference: 2,
+            parent_reference: 1,
+            name: String::new(),
+            logical_bytes: 42,
+            allocated_bytes: 4096,
+            is_directory: false,
+            reason: 0,
+        };
+        let long_name = "檔".repeat(255);
+        for revision in 0..1800 {
+            change.name = format!("{long_name}{revision}");
+            index.apply_change(&change).unwrap();
+        }
+        assert_eq!(index.entry(2).unwrap().name, change.name);
+        assert_eq!(index.entry(3).unwrap().name, survivor);
+        assert!(index.names.len() < 1024 * 1024);
+        let before = index.memory_breakdown();
+        index.apply_change(&change).unwrap();
+        assert_eq!(index.memory_breakdown(), before);
+        let mut cloned = index.clone();
+        assert!(cloned.trim_file_data_to_bytes(64));
+        assert!(cloned.memory_breakdown().file_data_bytes <= 64);
+        assert_eq!(index.entry(2).unwrap().name, change.name);
     }
 
     #[test]
@@ -1558,7 +1692,9 @@ mod tests {
         assert!(MftIndexV1::try_from_entries(cyclic).is_err());
 
         let mut unchecked = MftIndexV1::from_entries(BTreeMap::new());
-        unchecked.entries = budget_fixture(2).entries;
+        let fixture = budget_fixture(2);
+        unchecked.entries = fixture.entries;
+        unchecked.names = fixture.names;
         unchecked.children = BTreeMap::from([(1, vec![2]), (2, vec![1])]);
         assert!(unchecked.project_subtree(1, 10, || false).is_err());
     }
@@ -1675,11 +1811,7 @@ mod tests {
             allocated_bytes: 4096,
             is_directory: false,
         };
-        let index = MftIndexV1 {
-            memory_cache: Default::default(),
-            entries: BTreeMap::from([(entry.reference, entry.clone())]),
-            children: BTreeMap::from([(entry.parent_reference, vec![entry.reference])]),
-        };
+        let index = MftIndexV1::from_entries(BTreeMap::from([(entry.reference, entry.clone())]));
         write_index(&path, &index).unwrap();
         assert!(
             write_index(&path, &index).is_err(),
@@ -1687,7 +1819,10 @@ mod tests {
         );
         let restored = read_index(&path).unwrap();
         std::fs::remove_file(path).unwrap();
-        assert_eq!(restored.entries.get(&42), Some(&entry));
+        assert_eq!(
+            restored.entry(42),
+            Some(entry.clone().map_name(|_| entry.name.as_str()))
+        );
     }
 
     #[test]
@@ -1753,11 +1888,7 @@ mod tests {
             allocated_bytes: 4096,
             is_directory: false,
         };
-        let index = MftIndexV1 {
-            memory_cache: Default::default(),
-            entries: BTreeMap::from([(1, root), (2, file)]),
-            children: BTreeMap::from([(1, vec![2])]),
-        };
+        let index = MftIndexV1::from_entries(BTreeMap::from([(1, root), (2, file)]));
 
         let error = index.project_subtree(1, 1, || false).unwrap_err();
         assert!(error.contains("complete-subtree node limit"));
@@ -1775,7 +1906,6 @@ mod tests {
             is_directory: true,
         };
         entries.insert(1, root);
-        let mut children = BTreeMap::from([(1, Vec::new())]);
         for directory in 2_u64..=17 {
             entries.insert(
                 directory,
@@ -1800,14 +1930,8 @@ mod tests {
                     is_directory: false,
                 },
             );
-            children.get_mut(&1).unwrap().push(directory);
-            children.insert(directory, vec![file]);
         }
-        let index = MftIndexV1 {
-            entries,
-            children,
-            memory_cache: Default::default(),
-        };
+        let index = MftIndexV1::from_entries(entries);
         let aggregates = MftAggregateIndexV1::build(&index, 64).unwrap();
         assert_eq!(aggregates.worker_count(), 8);
         assert_eq!(aggregates.get(2).unwrap().logical_bytes, 2);
@@ -1821,56 +1945,52 @@ mod tests {
 
     #[test]
     fn delta_move_reports_old_and_new_ancestor_chains() {
-        let mut index = MftIndexV1 {
-            memory_cache: Default::default(),
-            entries: BTreeMap::from([
-                (
-                    1,
-                    MftEntryV1 {
-                        reference: 1,
-                        parent_reference: 1,
-                        name: "root".into(),
-                        logical_bytes: 0,
-                        allocated_bytes: 0,
-                        is_directory: true,
-                    },
-                ),
-                (
-                    2,
-                    MftEntryV1 {
-                        reference: 2,
-                        parent_reference: 1,
-                        name: "old".into(),
-                        logical_bytes: 0,
-                        allocated_bytes: 0,
-                        is_directory: true,
-                    },
-                ),
-                (
-                    3,
-                    MftEntryV1 {
-                        reference: 3,
-                        parent_reference: 1,
-                        name: "new".into(),
-                        logical_bytes: 0,
-                        allocated_bytes: 0,
-                        is_directory: true,
-                    },
-                ),
-                (
-                    4,
-                    MftEntryV1 {
-                        reference: 4,
-                        parent_reference: 2,
-                        name: "file".into(),
-                        logical_bytes: 1,
-                        allocated_bytes: 1,
-                        is_directory: false,
-                    },
-                ),
-            ]),
-            children: BTreeMap::from([(1, vec![2, 3]), (2, vec![4])]),
-        };
+        let mut index = MftIndexV1::from_entries(BTreeMap::from([
+            (
+                1,
+                MftEntryV1 {
+                    reference: 1,
+                    parent_reference: 1,
+                    name: "root".into(),
+                    logical_bytes: 0,
+                    allocated_bytes: 0,
+                    is_directory: true,
+                },
+            ),
+            (
+                2,
+                MftEntryV1 {
+                    reference: 2,
+                    parent_reference: 1,
+                    name: "old".into(),
+                    logical_bytes: 0,
+                    allocated_bytes: 0,
+                    is_directory: true,
+                },
+            ),
+            (
+                3,
+                MftEntryV1 {
+                    reference: 3,
+                    parent_reference: 1,
+                    name: "new".into(),
+                    logical_bytes: 0,
+                    allocated_bytes: 0,
+                    is_directory: true,
+                },
+            ),
+            (
+                4,
+                MftEntryV1 {
+                    reference: 4,
+                    parent_reference: 2,
+                    name: "file".into(),
+                    logical_bytes: 1,
+                    allocated_bytes: 1,
+                    is_directory: false,
+                },
+            ),
+        ]));
         let affected = index
             .apply_change(&crate::mft_journal::MftChangeV2 {
                 kind: crate::mft_journal::MftChangeKindV2::Upsert,
@@ -1944,7 +2064,7 @@ mod tests {
         index
             .apply_change(&change(MftChangeKindV2::Upsert, 4, 2, "renamed.bin", 3))
             .unwrap();
-        assert_eq!(index.entries[&4].name, "renamed.bin"); // same-parent rename
+        assert_eq!(index.entry(4).unwrap().name, "renamed.bin"); // same-parent rename
         assert_eq!(totals(&index).get(2).unwrap().logical_bytes, 3);
 
         index

@@ -251,7 +251,7 @@ mod tests {
     fn live_index_advances_while_durable_cursor_waits() {
         let mut runtime = VolumeMemoryRuntimeV1::new(base(), cursor());
         runtime.observe(change(20, "live"), 11).unwrap();
-        assert!(runtime.index.entries().contains_key(&20));
+        assert!(runtime.index.entry(20).is_some());
         assert_eq!(runtime.durable.next_usn, 10);
         assert_eq!(runtime.observed.next_usn, 11);
         assert!(runtime.has_pending());
@@ -350,7 +350,7 @@ mod tests {
 
         runtime.evict_index_for_active_volume_paging();
 
-        assert!(runtime.index.entries().is_empty());
+        assert!(runtime.index.is_empty());
         assert_eq!(runtime.durable, durable);
         assert_eq!(runtime.observed, observed);
         assert!(!runtime.is_exact());
