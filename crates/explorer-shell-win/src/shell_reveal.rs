@@ -725,7 +725,10 @@ impl IShellView_Impl for RevealView_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::{
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
     use windows::Win32::UI::{
         Shell::{SHOpenFolderAndSelectItems, SWFO_NEEDDISPATCH},
         WindowsAndMessaging::{
@@ -768,6 +771,10 @@ mod tests {
     }
 
     fn wait_for_registration(folder: &Path, expected: u64) {
+        wait_for_matching_registration(folder, |hwnd| hwnd == expected);
+    }
+
+    fn wait_for_matching_registration(folder: &Path, matches: impl Fn(u64) -> bool) {
         let shell: IShellWindows =
             unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).unwrap() };
         let pidl = folder_pidl(folder, false).unwrap();
@@ -786,12 +793,12 @@ mod tests {
                     SWFO_NEEDDISPATCH,
                 )
             };
-            if result.is_ok() && hwnd as u64 == expected {
+            if result.is_ok() && matches(hwnd as u64) {
                 return;
             }
             assert!(
                 Instant::now() < deadline,
-                "Shell did not find expected window {expected}; last result {result:?}, hwnd={hwnd}"
+                "Shell did not find the expected window for {folder:?}; last result {result:?}, hwnd={hwnd}"
             );
             std::thread::sleep(Duration::from_millis(30));
         }
@@ -853,6 +860,100 @@ mod tests {
             &second,
             &file,
         ));
+    }
+
+    #[test]
+    #[ignore = "uses a built reveal resident and an isolated reveal launcher fixture"]
+    fn native_resident_launches_cold_selection_and_exits_on_owner_eof() {
+        let executable = std::env::var_os("SUPEREXPLORER_RELEASE_REVEAL_HELPER")
+            .map(PathBuf::from)
+            .expect("path to the built shell reveal helper");
+        let _apartment = crate::sta::ApartmentGuard::initialize().unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let folder = root.join("下載 資料");
+        std::fs::create_dir(&folder).unwrap();
+        let item = folder.join("報告 å.txt");
+        std::fs::write(&item, "fixture").unwrap();
+
+        // Keep the recipient off the interactive desktop while exercising the
+        // shipped helper's executable lookup and actual Windows argument passing.
+        let helper = root.join("superexplorer-shell-reveal.exe");
+        std::fs::copy(executable, &helper).unwrap();
+        let source = root.join("launcher.rs");
+        let capture = root.join("selection.txt");
+        std::fs::write(
+            &source,
+            r#"
+#![windows_subsystem = "windows"]
+fn main() {
+    let output = std::path::PathBuf::from(std::env::var_os("REVEAL_FIXTURE_CAPTURE").unwrap());
+    let temp = output.with_extension("tmp");
+    let arguments: Vec<_> = std::env::args().skip(1).collect();
+    std::fs::write(&temp, arguments.join("\n")).unwrap();
+    std::fs::rename(temp, output).unwrap();
+}
+"#,
+        )
+        .unwrap();
+        let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let compiled = Command::new(compiler)
+            .arg(&source)
+            .arg("-o")
+            .arg(root.join("SuperExplorer.exe"))
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+
+        let mut resident = Command::new(helper)
+            .arg(&folder)
+            .env("REVEAL_FIXTURE_CAPTURE", &capture)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_matching_registration(&folder, |hwnd| {
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(window_handle(hwnd), Some(&mut pid)) };
+            pid == resident.id()
+        });
+        assert!(!capture.exists());
+        let browser_parent = folder_pidl(&folder, true).unwrap();
+        let absolute_item = folder_pidl(&item, false).unwrap();
+        unsafe {
+            SHOpenFolderAndSelectItems(browser_parent.0, Some(&[absolute_item.0.cast_const()]), 0)
+                .unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let arguments = loop {
+            if let Ok(arguments) = std::fs::read_to_string(&capture) {
+                break arguments;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the cold-launch fixture never received the selected file"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        let arguments = arguments.lines().collect::<Vec<_>>();
+        assert_eq!(arguments, ["/select,", item.to_str().unwrap()]);
+
+        drop(resident.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let status = loop {
+            if let Some(status) = resident.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the resident did not exit after its owner closed stdin"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        assert!(status.success());
     }
 
     #[test]
