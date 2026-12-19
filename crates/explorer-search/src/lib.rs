@@ -29,7 +29,8 @@ pub use engine::{
     SearchOutcome, SearchRequest, SearchSource, SearchSourceState, matches_path, search_filesystem,
 };
 pub use local_index::{
-    LazyIndex, LazyIndexConfig, default_index_path, matches_entry, matches_text,
+    LazyIndex, LazyIndexConfig, default_index_path, matches_entry, matches_name_and_size,
+    matches_text,
 };
 pub use parser::{
     BoundQuery, Comparison, DateValue, Expr, ParseError, PropertyKey, QueryParameter, SizeValue,

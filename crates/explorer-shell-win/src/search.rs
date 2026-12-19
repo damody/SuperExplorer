@@ -620,24 +620,11 @@ fn search_mft_entries(
             return Err("MFT search cancelled".to_owned());
         }
         metrics.visited = metrics.visited.saturating_add(1);
-        let path = root.join(entry.relative_path);
-        let fallback = crate::navigation::fallback_filesystem_identity(&path);
-        let Some(id) = explorer_model::ShellItemId::from_provider_bytes(fallback) else {
-            return Ok(());
-        };
-        let mut file_entry = explorer_model::FileEntry {
-            id,
-            display_name: entry.name.to_owned(),
-            location: LocationDescriptor::FileSystem(path.clone()),
-            is_container: entry.is_directory,
-            metadata: explorer_model::FileEntryMetadata {
-                size_bytes: (!entry.is_directory).then_some(entry.logical_bytes),
-                ..Default::default()
-            },
-        };
-        if !explorer_search::matches_entry(expression, &file_entry) {
+        let size_bytes = (!entry.is_directory).then_some(entry.logical_bytes);
+        if !explorer_search::matches_name_and_size(expression, entry.name, size_bytes) {
             return Ok(());
         }
+        let path = root.join(entry.relative_path);
         // The SQLite file can be readable even where the caller cannot list
         // the indexed directory. Check enumeration as this caller before
         // publishing a matching name.
@@ -663,8 +650,16 @@ fn search_mft_entries(
         let Some(id) = explorer_model::ShellItemId::from_provider_bytes(bytes) else {
             return Ok(());
         };
-        file_entry.id = id;
-        batch.push(file_entry);
+        batch.push(explorer_model::FileEntry {
+            id,
+            display_name: entry.name.to_owned(),
+            location: LocationDescriptor::FileSystem(path),
+            is_container: entry.is_directory,
+            metadata: explorer_model::FileEntryMetadata {
+                size_bytes,
+                ..Default::default()
+            },
+        });
         metrics.matched = metrics.matched.saturating_add(1);
         if batch.len() >= 64 {
             if events
@@ -1185,24 +1180,62 @@ mod tests {
     }
 
     #[test]
-    fn mft_search_publishes_only_existing_matches_under_the_root() {
-        use explorer_mft::mft_sqlite::MftSearchEntry;
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("報告.txt"), b"report").unwrap();
-        std::fs::write(root.path().join("other.bin"), b"other").unwrap();
+    #[ignore = "requires a large folder in the installed read-only NTFS search snapshot"]
+    fn benchmark_mft_filename_filter_without_results() {
+        let root = std::env::var_os("SUPEREXPLORER_MFT_SEARCH_BENCH_ROOT")
+            .map(PathBuf::from)
+            .expect("set SUPEREXPLORER_MFT_SEARCH_BENCH_ROOT");
         let context = RequestContext::new(
             explorer_model::TabId::new(),
             explorer_model::Generation::new(1),
         );
         let (events, receiver) = mpsc::sync_channel(8);
-        let expression = parse("報告").unwrap();
+        let expression = parse("type:superexplorerfixtureunmatchedextension").unwrap();
+        let started = std::time::Instant::now();
+        let outcome = search_mft_entries(&context, &root, &expression, &events, |visitor| {
+            visit_mft_candidates(&context, &root, visitor)
+        })
+        .unwrap();
+        let elapsed_us = started.elapsed().as_micros();
+        let SearchOutcome::Finished(metrics) = outcome else {
+            panic!("MFT search did not finish");
+        };
+        assert!(metrics.visited > 100_000);
+        assert_eq!(metrics.matched, 0);
+        assert!(receiver.try_recv().is_err());
+        println!(
+            "mft_filter_us={elapsed_us} visited={} matched={}",
+            metrics.visited, metrics.matched,
+        );
+    }
+
+    #[test]
+    fn mft_search_publishes_only_existing_matches_under_the_root() {
+        use explorer_mft::mft_sqlite::MftSearchEntry;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("報告.txt"), b"report").unwrap();
+        std::fs::write(root.path().join("報告.bin"), b"wrong extension").unwrap();
+        std::fs::write(root.path().join("小報告.txt"), b"small").unwrap();
+        std::fs::create_dir(root.path().join("資料報告.txt")).unwrap();
+        let context = RequestContext::new(
+            explorer_model::TabId::new(),
+            explorer_model::Generation::new(1),
+        );
+        let (events, receiver) = mpsc::sync_channel(8);
+        let expression = parse("報告 AND type:txt AND size:>=8B").unwrap();
         let outcome = search_mft_entries(&context, root.path(), &expression, &events, |visit| {
-            for name in ["報告.txt", "舊報告.txt", "other.bin"] {
+            for (name, is_directory, logical_bytes) in [
+                ("報告.txt", false, 8),
+                ("舊報告.txt", false, 8),
+                ("報告.bin", false, 15),
+                ("小報告.txt", false, 5),
+                ("資料報告.txt", true, 99),
+            ] {
                 visit(MftSearchEntry {
                     name,
                     relative_path: name,
-                    is_directory: false,
-                    logical_bytes: 8,
+                    is_directory,
+                    logical_bytes,
                 })?;
             }
             Ok(())
@@ -1216,7 +1249,10 @@ mod tests {
             } = event
             {
                 assert_eq!(source, SearchBackend::Mft);
-                names.extend(entries.into_iter().map(|entry| entry.display_name));
+                names.extend(entries.into_iter().map(|entry| {
+                    assert_eq!(entry.metadata.size_bytes, Some(8));
+                    entry.display_name
+                }));
             }
         }
         assert_eq!(names, ["報告.txt"]);

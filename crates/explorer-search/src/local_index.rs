@@ -338,32 +338,39 @@ fn canonical_text(path: &Path) -> String {
 /// this predicate before they reach the UI so provider syntax or version differences cannot
 /// broaden the visible result set.
 pub fn matches_entry(expression: &Expr, entry: &FileEntry) -> bool {
+    matches_name_and_size(expression, &entry.display_name, entry.metadata.size_bytes)
+}
+
+/// Applies the entry predicate before an indexed candidate needs a path or identity.
+pub fn matches_name_and_size(expression: &Expr, name: &str, size_bytes: Option<u64>) -> bool {
     match expression {
         Expr::Text {
             value,
             phrase,
             glob,
-        } => matches_text(&entry.display_name, value, *phrase, *glob),
+        } => matches_text(name, value, *phrase, *glob),
         Expr::Filter {
             key,
             comparison,
             value,
         } => match (key, value) {
-            (PropertyKey::Name, Value::Text(v)) => contains(&entry.display_name, v),
-            (PropertyKey::Type, Value::Text(v)) => {
-                Path::new(&entry.display_name).extension().is_some_and(|x| {
-                    x.to_string_lossy()
-                        .eq_ignore_ascii_case(v.trim_start_matches('.'))
-                })
-            }
+            (PropertyKey::Name, Value::Text(v)) => contains(name, v),
+            (PropertyKey::Type, Value::Text(v)) => Path::new(name).extension().is_some_and(|x| {
+                x.to_string_lossy()
+                    .eq_ignore_ascii_case(v.trim_start_matches('.'))
+            }),
             (PropertyKey::Size, Value::Size(v)) => {
-                compare(&entry.metadata.size_bytes.unwrap_or(0), &v.0, *comparison)
+                compare(&size_bytes.unwrap_or(0), &v.0, *comparison)
             }
             _ => false,
         },
-        Expr::Not(v) => !matches_entry(v, entry),
-        Expr::And(a, b) => matches_entry(a, entry) && matches_entry(b, entry),
-        Expr::Or(a, b) => matches_entry(a, entry) || matches_entry(b, entry),
+        Expr::Not(v) => !matches_name_and_size(v, name, size_bytes),
+        Expr::And(a, b) => {
+            matches_name_and_size(a, name, size_bytes) && matches_name_and_size(b, name, size_bytes)
+        }
+        Expr::Or(a, b) => {
+            matches_name_and_size(a, name, size_bytes) || matches_name_and_size(b, name, size_bytes)
+        }
     }
 }
 fn contains(a: &str, b: &str) -> bool {
