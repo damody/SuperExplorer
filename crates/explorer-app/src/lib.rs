@@ -35,6 +35,8 @@ mod brokered_service;
 pub mod explorer_handoff;
 pub mod explorer_import;
 #[cfg(windows)]
+mod tab_drag_preview;
+#[cfg(windows)]
 pub mod tab_transfer;
 #[cfg_attr(not(windows), path = "platform/linux/explorer_intercept.rs")]
 pub mod explorer_intercept;

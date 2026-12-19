@@ -275,6 +275,7 @@ pub enum ExplorerAction {
         before: bool,
     },
     BeginTabWindowDrag { tab_id: explorer_model::TabId },
+    UpdateTabWindowDrag { client_point: Option<(i32, i32)> },
     FinishTabWindowDrag { client_x: i32, client_y: i32 },
     NextTab,
     PreviousTab,
@@ -932,6 +933,7 @@ impl ExplorerAction {
             Self::ReorderTab { .. } => "ReorderTab",
             Self::ReorderTabBeside { .. } => "ReorderTabBeside",
             Self::BeginTabWindowDrag { .. } => "BeginTabWindowDrag",
+            Self::UpdateTabWindowDrag { .. } => "UpdateTabWindowDrag",
             Self::FinishTabWindowDrag { .. } => "FinishTabWindowDrag",
             Self::NextTab => "NextTab",
             Self::PreviousTab => "PreviousTab",
@@ -2199,6 +2201,7 @@ fn action_available(state: &AppViewState, action: &ExplorerAction) -> bool {
         | ExplorerAction::BeginColumnHorizontalScroll { .. }
         | ExplorerAction::UpdateColumnHorizontalScroll { .. }
         | ExplorerAction::EndColumnHorizontalScroll
+        | ExplorerAction::UpdateTabWindowDrag { .. }
         | ExplorerAction::FinishTabWindowDrag { .. } => true,
     }
 }
@@ -2376,9 +2379,9 @@ fn apply_action(state: &mut AppViewState, action: ExplorerAction) -> FocusSurfac
             let _ = state.new_tab();
             FocusSurface::TabStrip
         }
-        ExplorerAction::BeginTabWindowDrag { .. } | ExplorerAction::FinishTabWindowDrag { .. } => {
-            state.focused_surface()
-        }
+        ExplorerAction::BeginTabWindowDrag { .. }
+        | ExplorerAction::UpdateTabWindowDrag { .. }
+        | ExplorerAction::FinishTabWindowDrag { .. } => state.focused_surface(),
         ExplorerAction::ReopenClosed => {
             let _ = state.reopen_closed_tab();
             FocusSurface::TabStrip

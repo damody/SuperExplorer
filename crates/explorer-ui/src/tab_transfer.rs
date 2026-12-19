@@ -19,6 +19,8 @@ pub enum TabTransferEvent {
 }
 
 pub trait TabTransferPort {
+    fn preview(&mut self, title: &str, can_show_content: bool, client_point: (i32, i32));
+    fn clear_preview(&mut self);
     /// The release point is in the source window's physical client pixels.
     fn send(&mut self, tab: &PersistedTab, client_point: (i32, i32)) -> Option<u128>;
     fn drain(&mut self) -> Vec<TabTransferEvent>;
@@ -27,9 +29,15 @@ pub trait TabTransferPort {
 
 pub(crate) struct TabTransferState {
     port: Box<dyn TabTransferPort>,
-    drag: Option<(TabId, Box<dyn PointerCaptureSession>)>,
+    drag: Option<WindowTabDrag>,
     outgoing: HashMap<u128, PersistedTab>,
     pub(crate) retired: bool,
+}
+
+struct WindowTabDrag {
+    tab_id: TabId,
+    capture: Box<dyn PointerCaptureSession>,
+    title: String,
 }
 
 impl ExplorerRoot {
@@ -48,16 +56,46 @@ impl ExplorerRoot {
         }
         self.cancel_window_tab_drag();
         let capture = self.acquire_pointer_capture(window);
+        let title = self
+            .state
+            .tabs()
+            .tabs()
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.history.current())
+            .map(|entry| entry.display_title.clone())
+            .unwrap_or_else(|| self.state.catalog().t("chrome-untitled"));
         if let Some(transfer) = &mut self.tab_transfer {
-            transfer.drag = capture.map(|capture| (tab_id, capture));
+            transfer.drag = capture.map(|capture| WindowTabDrag {
+                tab_id,
+                capture,
+                title,
+            });
+        }
+    }
+
+    pub(crate) fn update_window_tab_drag(&mut self, client_point: Option<(i32, i32)>) {
+        let Some(transfer) = &mut self.tab_transfer else {
+            return;
+        };
+        let Some(drag) = &transfer.drag else { return };
+        if let Some(point) = client_point {
+            transfer.port.preview(
+                &drag.title,
+                drag.tab_id == self.state.tabs().active_tab_id(),
+                point,
+            );
+        } else {
+            transfer.port.clear_preview();
         }
     }
 
     pub(crate) fn cancel_window_tab_drag(&mut self) -> bool {
-        self.tab_transfer
-            .as_mut()
-            .and_then(|transfer| transfer.drag.take())
-            .is_some()
+        let Some(transfer) = &mut self.tab_transfer else {
+            return false;
+        };
+        transfer.port.clear_preview();
+        transfer.drag.take().is_some()
     }
 
     pub(crate) fn finish_window_tab_drag(
@@ -69,9 +107,13 @@ impl ExplorerRoot {
         let Some(transfer) = &mut self.tab_transfer else {
             return;
         };
-        let Some((tab_id, capture)) = transfer.drag.take() else {
+        let Some(WindowTabDrag {
+            tab_id, capture, ..
+        }) = transfer.drag.take()
+        else {
             return;
         };
+        transfer.port.clear_preview();
         drop(capture);
         if transfer.outgoing.values().any(|tab| tab.tab_id == tab_id) {
             return;
@@ -108,9 +150,10 @@ impl ExplorerRoot {
         if transfer
             .drag
             .as_ref()
-            .is_some_and(|(_, capture)| !capture.is_owned())
+            .is_some_and(|drag| !drag.capture.is_owned())
         {
             transfer.drag.take();
+            transfer.port.clear_preview();
         }
         let mut changed = false;
         for event in transfer.port.drain() {
@@ -215,11 +258,20 @@ mod tests {
     struct TransferProbe {
         sent: Vec<(PersistedTab, (i32, i32))>,
         incoming: Vec<TabTransferEvent>,
+        preview: Option<(i32, i32)>,
     }
 
     struct ProbePort(Rc<RefCell<TransferProbe>>);
 
     impl TabTransferPort for ProbePort {
+        fn preview(&mut self, _: &str, _: bool, client_point: (i32, i32)) {
+            self.0.borrow_mut().preview = Some(client_point);
+        }
+
+        fn clear_preview(&mut self) {
+            self.0.borrow_mut().preview = None;
+        }
+
         fn send(&mut self, tab: &PersistedTab, client_point: (i32, i32)) -> Option<u128> {
             self.0.borrow_mut().sent.push((tab.clone(), client_point));
             Some(1)
@@ -272,7 +324,15 @@ mod tests {
                 Some(MouseButton::Left),
                 mods,
             );
+            assert_eq!(
+                probe.borrow().preview,
+                Some((
+                    (-82.0 * scale).round() as i32,
+                    (123.0 * scale).round() as i32
+                ))
+            );
             visual.simulate_mouse_up(outside, MouseButton::Left, mods);
+            assert_eq!(probe.borrow().preview, None);
         };
         let accept = |visual: &mut VisualTestContext| {
             probe

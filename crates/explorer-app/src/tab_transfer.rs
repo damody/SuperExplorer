@@ -39,6 +39,7 @@ use crate::explorer_import::{
     INITIAL_TABS_ENV, INITIAL_TABS_FILE_ENV, RESTORE_TAB_INDEX_ENV, RESTORE_WINDOW_ID_ENV,
     WIN_E_ENV,
 };
+use crate::tab_drag_preview::TabDragPreview;
 
 const LAUNCH_ARGUMENT: &str = "--receive-moved-tab=";
 const WINDOW_PROPERTY: PCWSTR = w!("SuperExplorer.TabTransfer.v1");
@@ -87,6 +88,7 @@ pub struct WindowTabTransfer {
     inbox: PathBuf,
     pending: HashMap<Uuid, PendingMove>,
     next_poll: Instant,
+    preview: Option<TabDragPreview>,
 }
 
 impl WindowTabTransfer {
@@ -104,7 +106,12 @@ impl WindowTabTransfer {
             inbox,
             pending: HashMap::new(),
             next_poll: Instant::now(),
+            preview: None,
         })
+    }
+
+    fn merge_target(&self, target: HWND) -> bool {
+        target != self.hwnd && !unsafe { GetPropW(target, WINDOW_PROPERTY) }.is_invalid()
     }
 
     fn drop_window(&self, (x, y): (i32, i32)) -> Option<(HWND, POINT)> {
@@ -161,11 +168,28 @@ impl WindowTabTransfer {
 }
 
 impl TabTransferPort for WindowTabTransfer {
+    fn preview(&mut self, title: &str, can_show_content: bool, client_point: (i32, i32)) {
+        let Some((target, point)) = self.drop_window(client_point) else {
+            self.clear_preview();
+            return;
+        };
+        let merge = self.merge_target(target);
+        if self.preview.is_none() {
+            self.preview = TabDragPreview::new(self.hwnd, can_show_content);
+        }
+        if let Some(preview) = &mut self.preview {
+            preview.position(point, if merge { target } else { self.hwnd }, title, merge);
+        }
+    }
+
+    fn clear_preview(&mut self) {
+        self.preview.take();
+    }
+
     fn send(&mut self, tab: &PersistedTab, client_point: (i32, i32)) -> Option<u128> {
         let (target, point) = self.drop_window(client_point)?;
         let ticket = Uuid::new_v4();
-        let detach =
-            target == self.hwnd || unsafe { GetPropW(target, WINDOW_PROPERTY) }.is_invalid();
+        let detach = !self.merge_target(target);
         let payload = if detach {
             serde_json::to_vec(&DetachedTab {
                 tab: tab.clone(),

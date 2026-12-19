@@ -8510,6 +8510,10 @@ impl ExplorerRoot {
                 self.begin_window_tab_drag(tab_id, window);
                 return;
             }
+            ExplorerAction::UpdateTabWindowDrag { client_point } => {
+                self.update_window_tab_drag(client_point);
+                return;
+            }
             ExplorerAction::FinishTabWindowDrag { client_x, client_y } => {
                 self.finish_window_tab_drag((client_x, client_y), window, cx);
                 return;

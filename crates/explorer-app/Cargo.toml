@@ -104,7 +104,7 @@ tempfile.workspace = true
 embed-resource.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_System_Environment"] }
+windows = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_System_Environment"] }
 explorer-automation-win = { path = "../explorer-automation-win" }
 explorer-shell-win = { path = "../explorer-shell-win" }
 gpui_windows.workspace = true

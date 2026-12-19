@@ -19733,25 +19733,28 @@ impl RenderOnce for WindowChrome {
             .bg(colors.subtle_surface.to_gpui())
             .when_some(self.on_action.clone(), |element, callback| {
                 let chrome_height = px(layout.title_tab_height.value() + tab_metrics.extra_height);
-                element.on_mouse_up_out(MouseButton::Left, move |event, window, cx| {
-                    let point = event.position;
+                let drag = callback.clone();
+                let drop_point = move |point: gpui::Point<gpui::Pixels>, window: &Window| {
                     let outside_chrome = point.x < px(0.0)
                         || point.x >= window.viewport_size().width
                         || point.y < px(0.0)
                         || point.y >= chrome_height + px(12.0);
-                    if outside_chrome && cx.has_active_drag() {
-                        // Retain the release point from the input event in physical client pixels.
+                    outside_chrome.then(|| {
                         let scale = window.scale_factor();
-                        callback(
-                            &ExplorerAction::FinishTabWindowDrag {
-                                client_x: (f32::from(point.x) * scale).round() as i32,
-                                client_y: (f32::from(point.y) * scale).round() as i32,
-                            },
-                            window,
-                            cx,
-                        );
-                    }
-                })
+                        ((f32::from(point.x) * scale).round() as i32, (f32::from(point.y) * scale).round() as i32)
+                    })
+                };
+                element
+                    .on_drag_move::<TabDrag>(move |event, window, cx| {
+                        drag(&ExplorerAction::UpdateTabWindowDrag { client_point: drop_point(event.event.position, window) }, window, cx);
+                    })
+                    .on_mouse_up_out(MouseButton::Left, move |event, window, cx| {
+                        if cx.has_active_drag()
+                            && let Some((client_x, client_y)) = drop_point(event.position, window)
+                        {
+                            callback(&ExplorerAction::FinishTabWindowDrag { client_x, client_y }, window, cx);
+                        }
+                    })
             })
             .child(region_probe(
                 WINDOW_CHROME_ID,
