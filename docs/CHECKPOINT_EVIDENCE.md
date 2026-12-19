@@ -1,5 +1,12 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-19 瀏覽器下載選檔與釘選即時更新
+
+- Windows 11 build 26300 與 Microsoft Edge 159.0.4402.55 使用隔離的瀏覽器設定檔，從本機 HTTP 測試頁下載純文字檔，再於 `edge://downloads/all` 點該檔的「開啟所屬資料夾」。當時測試資料夾沒有開啟視窗。由 `fc3f941d` 建置的常駐程序啟動隔離的測試接收端，收到分開的 `/select,` 和完整檔案路徑，與下載目的地逐字相符。
+- 本機證據位於 `target/edge-reveal-probe-936e8bfd42ab499e92b1d05e0e4d1a01` 的 `fixture.json`、`fixture.py` 與 `selection.txt`。實測使用獨立資料夾註冊及測試接收端，涵蓋 Edge 到 Windows Shell、常駐程序及啟動參數的交接。
+- `native_pin_change_updates_registrations_without_replacing_known_windows` 驗證 Win32 目錄變更通知後，新增的釘選可在 Shell 找到，取消的釘選已撤銷，既有已知資料夾的視窗控制代碼保持相同。另有選檔常駐程序結束及多視窗選擇的隔離測試。
+- 正式接管後的 Chrome 與 Firefox 操作仍待實測。
+
 ## 2026-07-27 真實 D: 排序與欄寬
 
 - `scripts/smoke_sort_columns.ps1` 直接啟動 production app 至只讀 `D:\`，以 UIA InvokePattern 點四個 details headers 與 command Sort menu，再用實體滑鼠拖曳四個 separator 並在視窗外釋放、雙擊 auto-size。
