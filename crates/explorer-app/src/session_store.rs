@@ -54,27 +54,41 @@ impl WindowsSessionStore {
         }
     }
 
-    /// Reads local Quick Access paths without modifying or quarantining session files.
-    pub fn pinned_local_paths(&self) -> Vec<PathBuf> {
-        let snapshot = [self.current_path(), self.backup_path()]
-            .into_iter()
-            .find_map(|path| self.read_snapshot(&path).ok().flatten());
-        snapshot.map_or_else(Vec::new, |snapshot| {
-            snapshot
-                .envelope
-                .payload
-                .quick_access
-                .into_iter()
-                .filter_map(|pin| match pin.location {
-                    LocationDescriptor::FileSystem(path)
-                        if path.is_absolute() && explorer_model::network_unc_parts(&path).is_none() =>
-                    {
-                        Some(path)
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
+    /// The directory containing the current session and its atomic replacements.
+    pub fn state_directory(&self) -> &Path {
+        &self.root
+    }
+
+    /// Reads Quick Access without modifying session files. `None` indicates
+    /// that an existing snapshot could not be read or validated.
+    pub fn pinned_local_paths(&self) -> Option<Vec<PathBuf>> {
+        let mut unavailable = false;
+        for path in [self.current_path(), self.backup_path()] {
+            match self.read_snapshot(&path) {
+                Ok(Some(snapshot)) => {
+                    return Some(
+                        snapshot
+                            .envelope
+                            .payload
+                            .quick_access
+                            .into_iter()
+                            .filter_map(|pin| match pin.location {
+                                LocationDescriptor::FileSystem(path)
+                                    if path.is_absolute()
+                                        && explorer_model::network_unc_parts(&path).is_none() =>
+                                {
+                                    Some(path)
+                                }
+                                _ => None,
+                            })
+                            .collect(),
+                    );
+                }
+                Ok(None) => {}
+                Err(_) => unavailable = true,
+            }
+        }
+        (!unavailable).then(Vec::new)
     }
 
     fn current_path(&self) -> PathBuf {
@@ -664,13 +678,15 @@ mod tests {
         let pinned =
             PersistedSessionEnvelope::new(1, original.provenance, payload, limits).unwrap();
         store.save(&pinned).unwrap();
-        assert_eq!(store.pinned_local_paths(), [local.clone()]);
+        assert_eq!(store.pinned_local_paths(), Some(vec![local.clone()]));
 
         store.save(&snapshot(2)).unwrap();
-        assert!(store.pinned_local_paths().is_empty());
+        assert_eq!(store.pinned_local_paths(), Some(Vec::new()));
         fs::write(store.current_path(), b"broken current").unwrap();
-        assert_eq!(store.pinned_local_paths(), [local]);
+        assert_eq!(store.pinned_local_paths(), Some(vec![local]));
         assert_eq!(fs::read(store.current_path()).unwrap(), b"broken current");
+        fs::write(store.backup_path(), b"broken backup").unwrap();
+        assert_eq!(store.pinned_local_paths(), None);
     }
 
     #[test]

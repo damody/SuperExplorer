@@ -26,9 +26,13 @@ use windows::{
     Win32::{
         Foundation::{
             E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, HANDLE, HWND, SHANDLE_PTR,
-            VARIANT_BOOL, VARIANT_TRUE, WAIT_FAILED, WAIT_OBJECT_0,
+            VARIANT_BOOL, VARIANT_TRUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
-        Storage::FileSystem::{FILE_TYPE_PIPE, GetDriveTypeW, GetFileType},
+        Storage::FileSystem::{
+            FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_TYPE_PIPE,
+            FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+            GetDriveTypeW, GetFileType,
+        },
         System::{
             Com::{
                 CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IBindCtx, IDispatch, IDispatch_Impl,
@@ -66,7 +70,8 @@ use windows::{
 /// The supervising desktop owns the input pipe.
 pub fn run_download_reveal_resident(
     folders: impl IntoIterator<Item = PathBuf>,
-    pinned_folders: impl FnOnce() -> Vec<PathBuf>,
+    session_directory: Option<&Path>,
+    pinned_folders: impl Fn() -> Option<Vec<PathBuf>>,
 ) -> Result<()> {
     let input = unsafe { GetStdHandle(STD_INPUT_HANDLE)? };
     if unsafe { GetFileType(input) } != FILE_TYPE_PIPE {
@@ -79,12 +84,11 @@ pub fn run_download_reveal_resident(
         return Err(E_INVALIDARG.into());
     }
     let _apartment = crate::sta::ApartmentGuard::initialize().map_err(|_| E_FAIL)?;
-    let folders: Vec<_> = folders.into_iter().collect();
-    let mut folders = folders;
+    let mut folders: Vec<_> = folders.into_iter().collect();
     if folders.is_empty() {
         folders = known_reveal_folders();
-        folders.extend(pinned_folders());
     }
+    let mut watch = session_directory.and_then(SessionDirectoryWatch::open);
 
     let stopped = Arc::new(AtomicBool::new(false));
     let wake = Arc::new(create_wake_event()?);
@@ -116,10 +120,44 @@ pub fn run_download_reveal_resident(
             let _ = signal_wake_event(&monitor_wake);
         })
         .map_err(|_| E_FAIL)?;
-    let _registrations = register_resident_folders(folders, &callback)?;
+    let mut registrations = Vec::new();
+    let initial_pins = pinned_folders().unwrap_or_default();
+    reconcile_resident_folders(&mut registrations, &folders, &initial_pins, &callback);
+    if registrations.is_empty() {
+        return Err(E_FAIL.into());
+    }
     while !stopped.load(Ordering::Acquire) {
         dispatch_pending_messages();
-        wait_for_wake_event_or_messages(&wake)?;
+        let timeout = match (session_directory, watch.is_some()) {
+            (Some(_), true) => 30_000,
+            (Some(_), false) => 1_000,
+            (None, _) => INFINITE,
+        };
+        let mut handles = [HANDLE(wake.as_raw_handle()), HANDLE::default()];
+        let handle_count = match &watch {
+            Some(watch) => {
+                handles[1] = watch.0;
+                2
+            }
+            None => 1,
+        };
+        let outcome = wait_for_handles_or_messages(&handles[..handle_count], timeout)?;
+        if outcome == WAIT_OBJECT_0 {
+            break;
+        }
+        if outcome == WAIT_TIMEOUT {
+            // Recover a missing or replaced session directory.
+            watch = session_directory.and_then(SessionDirectoryWatch::open);
+        } else if handle_count == 2 && outcome.0 == WAIT_OBJECT_0.0 + 1 {
+            if watch.as_ref().is_some_and(|watch| !watch.rearm()) {
+                watch = None;
+            }
+        } else {
+            continue;
+        }
+        if let Some(pins) = pinned_folders() {
+            reconcile_resident_folders(&mut registrations, &folders, &pins, &callback);
+        }
     }
     Ok(())
 }
@@ -174,28 +212,65 @@ impl Drop for ResidentWindow {
     }
 }
 
-fn register_resident_folders(
-    folders: Vec<PathBuf>,
+struct SessionDirectoryWatch(HANDLE);
+
+impl SessionDirectoryWatch {
+    fn open(directory: &Path) -> Option<Self> {
+        let path: Vec<_> = directory.as_os_str().encode_wide().chain([0]).collect();
+        unsafe {
+            FindFirstChangeNotificationW(
+                PCWSTR(path.as_ptr()),
+                false,
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
+            )
+        }
+        .ok()
+        .map(Self)
+    }
+
+    fn rearm(&self) -> bool {
+        unsafe { FindNextChangeNotification(self.0) }.is_ok()
+    }
+}
+
+impl Drop for SessionDirectoryWatch {
+    fn drop(&mut self) {
+        let _ = unsafe { FindCloseChangeNotification(self.0) };
+    }
+}
+
+fn reconcile_resident_folders(
+    registered: &mut Vec<(Registration, ResidentWindow)>,
+    known: &[PathBuf],
+    pinned: &[PathBuf],
     callback: &RevealCallback,
-) -> Result<Vec<(Registration, ResidentWindow)>> {
-    let mut registered: Vec<(Registration, ResidentWindow)> = Vec::new();
-    for folder in folders {
+) {
+    registered.retain(|(registration, _)| {
+        known
+            .iter()
+            .chain(pinned)
+            .any(|folder| windows_path_eq(&registration.target.folder, folder))
+    });
+    for folder in known.iter().chain(pinned) {
         if registered
             .iter()
-            .any(|(registration, _)| windows_path_eq(&registration.target.folder, &folder))
+            .any(|(registration, _)| windows_path_eq(&registration.target.folder, folder))
         {
             continue;
         }
-        let window = ResidentWindow::new()?;
-        match Registration::open(window.0.0 as usize as u64, folder, Arc::clone(callback)) {
-            Ok(registration) => registered.push((registration, window)),
+        let registration = ResidentWindow::new().and_then(|window| {
+            Registration::open(
+                window.0.0 as usize as u64,
+                folder.clone(),
+                Arc::clone(callback),
+            )
+            .map(|registration| (registration, window))
+        });
+        match registration {
+            Ok(registration) => registered.push(registration),
             Err(error) => tracing::debug!(%error, "could not register a resident folder"),
         }
     }
-    if registered.is_empty() {
-        return Err(E_FAIL.into());
-    }
-    Ok(registered)
 }
 
 /// Tries the registered folder of another window running this executable.
@@ -432,15 +507,20 @@ fn signal_wake_event(event: &OwnedHandle) -> Result<()> {
 }
 
 fn wait_for_wake_event_or_messages(event: &OwnedHandle) -> Result<()> {
-    let handles = [HANDLE(event.as_raw_handle())];
+    wait_for_handles_or_messages(&[HANDLE(event.as_raw_handle())], INFINITE).map(|_| ())
+}
+
+fn wait_for_handles_or_messages(
+    handles: &[HANDLE],
+    timeout: u32,
+) -> Result<windows::Win32::Foundation::WAIT_EVENT> {
     let outcome = unsafe {
-        MsgWaitForMultipleObjectsEx(Some(&handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        MsgWaitForMultipleObjectsEx(Some(handles), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
     };
     if outcome == WAIT_FAILED {
         return Err(windows::core::Error::from_win32());
     }
-    debug_assert!(outcome == WAIT_OBJECT_0 || outcome.0 == WAIT_OBJECT_0.0 + 1);
-    Ok(())
+    Ok(outcome)
 }
 
 fn dispatch_pending_messages() {
@@ -1007,6 +1087,51 @@ mod tests {
             Path::new(r"c:\Windows")
         ));
         assert!(!windows_path_eq(Path::new(r"C:\"), Path::new("C:")));
+    }
+
+    #[test]
+    #[ignore = "uses the native Shell registration collection with private fixture directories"]
+    fn native_pin_change_updates_registrations_without_replacing_known_windows() {
+        let _apartment = crate::sta::ApartmentGuard::initialize().unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let known = root.join("known");
+        let first = root.join("釘選一");
+        let second = root.join("釘選二");
+        for folder in [&known, &first, &second] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let marker = root.join("pins");
+        std::fs::write(&marker, "釘選一").unwrap();
+        let watch = SessionDirectoryWatch::open(root).unwrap();
+        let callback: RevealCallback = Arc::new(|_, _| {});
+        let read_pins = || vec![root.join(std::fs::read_to_string(&marker).unwrap())];
+        let mut registered = Vec::new();
+        let known_folders = [known.clone()];
+
+        reconcile_resident_folders(&mut registered, &known_folders, &read_pins(), &callback);
+        assert_eq!(registered.len(), 2);
+        let original_known_window = registered[0].0.target.hwnd;
+        wait_for_registration(&known, original_known_window);
+        wait_for_registration(&first, registered[1].0.target.hwnd);
+
+        std::fs::write(&marker, "釘選二").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let outcome = wait_for_handles_or_messages(&[watch.0], 100).unwrap();
+            if outcome == WAIT_OBJECT_0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "session notification timed out");
+            dispatch_pending_messages();
+        }
+        assert!(watch.rearm());
+        reconcile_resident_folders(&mut registered, &known_folders, &read_pins(), &callback);
+        assert_eq!(registered.len(), 2);
+        assert_eq!(registered[0].0.target.hwnd, original_known_window);
+        wait_for_registration(&second, registered[1].0.target.hwnd);
+        let own_exe = std::env::current_exe().unwrap();
+        assert!(application_folder_browsers(&own_exe, &first).is_empty());
     }
 
     #[test]
