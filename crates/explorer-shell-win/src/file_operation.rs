@@ -656,7 +656,7 @@ impl ProgressSinkState {
             seeds: all_seeds
                 .into_iter()
                 .enumerate()
-                .map(|(index, seed)| (!skipped.contains(&index)).then_some(seed))
+                .map(|(index, seed)| skipped.binary_search(&index).is_err().then_some(seed))
                 .collect(),
             source_items: HashMap::new(),
             transfer_destination: None,
@@ -972,15 +972,21 @@ fn outcome_seeds(kind: &FileOperationKind) -> Vec<OutcomeSeed> {
 }
 
 fn skipped_outcomes(kind: &FileOperationKind, skipped: &[usize]) -> Vec<OperationItemOutcome> {
+    if skipped.is_empty() {
+        return Vec::new();
+    }
     outcome_seeds(kind)
         .into_iter()
         .enumerate()
         .filter_map(|(index, seed)| {
-            skipped.contains(&index).then_some(OperationItemOutcome {
-                item: seed.item,
-                destination: seed.destination,
-                result: OperationItemResult::Skipped,
-            })
+            skipped
+                .binary_search(&index)
+                .is_ok()
+                .then_some(OperationItemOutcome {
+                    item: seed.item,
+                    destination: seed.destination,
+                    result: OperationItemResult::Skipped,
+                })
         })
         .collect()
 }
@@ -1043,7 +1049,7 @@ fn queue_request(
             progress.transfer_destination =
                 crate::navigation::shell_item_name(&destination, SIGDN_DESKTOPABSOLUTEPARSING).ok();
             for (index, item) in items.iter().enumerate() {
-                if skipped.contains(&index) {
+                if skipped.binary_search(&index).is_ok() {
                     continue;
                 }
                 let item = crate::navigation::shell_item(&item.location)?;
@@ -1067,7 +1073,7 @@ fn queue_request(
             progress.transfer_destination =
                 crate::navigation::shell_item_name(&destination, SIGDN_DESKTOPABSOLUTEPARSING).ok();
             for (index, item) in items.iter().enumerate() {
-                if skipped.contains(&index) {
+                if skipped.binary_search(&index).is_ok() {
                     continue;
                 }
                 let item = crate::navigation::shell_item(&item.location)?;
@@ -1081,7 +1087,7 @@ fn queue_request(
         FileOperationKind::RecycleDelete { items }
         | FileOperationKind::PermanentDelete { items, .. } => {
             for (index, item) in items.iter().enumerate() {
-                if skipped.contains(&index) {
+                if skipped.binary_search(&index).is_ok() {
                     continue;
                 }
                 let item = crate::navigation::shell_item(&item.location)?;
@@ -1221,24 +1227,20 @@ fn validate_request(request: &FileOperationRequest) -> Result<(), ExplorerError>
     }
 }
 
+/// Returns conflicting item indices in ascending order for membership lookups.
 fn preflight_conflicts(request: &FileOperationRequest) -> Vec<usize> {
-    let targets = conflict_targets(&request.kind);
-    let conflicts: Vec<usize> = targets
-        .iter()
+    if request.flags.conflict != ConflictDecision::Skip {
+        return Vec::new();
+    }
+    conflict_targets(&request.kind)
+        .into_iter()
         .enumerate()
         .filter_map(|(index, target)| {
             target
-                .as_ref()
                 .filter(|target| target.destination.exists() && !target.is_same_item())
                 .map(|_| index)
         })
-        .collect();
-    match request.flags.conflict {
-        ConflictDecision::Skip => conflicts,
-        ConflictDecision::Prompt | ConflictDecision::Replace | ConflictDecision::KeepBoth => {
-            Vec::new()
-        }
-    }
+        .collect()
 }
 
 #[derive(Clone)]
@@ -1536,10 +1538,13 @@ mod tests {
         std::fs::create_dir_all(&destination).expect("destination");
         let first = source.join("first.txt");
         let second = source.join("second.txt");
+        let third = source.join("third.txt");
         std::fs::write(&first, b"first").expect("first");
         std::fs::write(&second, b"second").expect("second");
-        std::fs::write(destination.join("first.txt"), b"existing").expect("collision");
-        let items = [first, second]
+        std::fs::write(&third, b"third").expect("third");
+        std::fs::write(destination.join("first.txt"), b"existing first").expect("first collision");
+        std::fs::write(destination.join("third.txt"), b"existing third").expect("third collision");
+        let items = [first, second, third]
             .into_iter()
             .enumerate()
             .map(|(index, path)| ItemDescriptor {
@@ -1551,16 +1556,56 @@ mod tests {
         let mut request = FileOperationRequest {
             kind: FileOperationKind::Copy {
                 items,
-                destination: LocationDescriptor::file_system(destination),
+                destination: LocationDescriptor::file_system(&destination),
             },
             flags: FileOperationFlags {
                 conflict: ConflictDecision::Prompt,
+                allow_undo: false,
                 ..FileOperationFlags::default()
             },
         };
         assert!(preflight_conflicts(&request).is_empty());
         request.flags.conflict = ConflictDecision::Skip;
-        assert_eq!(preflight_conflicts(&request), vec![0]);
+        assert_eq!(preflight_conflicts(&request), vec![0, 2]);
+        let _apartment = crate::sta::ApartmentGuard::initialize().expect("STA");
+        let (events, _receiver) = std::sync::mpsc::sync_channel(32);
+        let context = explorer_model::RequestContext::new(
+            explorer_model::TabId::new(),
+            explorer_model::Generation::new(1),
+        );
+        let explorer_model::OperationTerminal::Partial { outcomes } =
+            execute(&context, &request, &events).expect("copy with skipped collisions")
+        else {
+            panic!("expected a partial copy");
+        };
+        let skipped_names: Vec<_> = outcomes
+            .iter()
+            .filter(|outcome| outcome.result == explorer_model::OperationItemResult::Skipped)
+            .map(|outcome| {
+                outcome
+                    .item
+                    .as_ref()
+                    .unwrap()
+                    .location
+                    .path()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(skipped_names, ["first.txt", "third.txt"]);
+        assert_eq!(
+            std::fs::read(destination.join("first.txt")).unwrap(),
+            b"existing first"
+        );
+        assert_eq!(
+            std::fs::read(destination.join("second.txt")).unwrap(),
+            b"second"
+        );
+        assert_eq!(
+            std::fs::read(destination.join("third.txt")).unwrap(),
+            b"existing third"
+        );
         request.flags.conflict = ConflictDecision::Replace;
         assert!(preflight_conflicts(&request).is_empty());
         request.flags.conflict = ConflictDecision::KeepBoth;
@@ -1727,6 +1772,7 @@ mod tests {
                     },
                     flags: FileOperationFlags {
                         conflict: ConflictDecision::Skip,
+                        allow_undo: false,
                         ..FileOperationFlags::default()
                     },
                 };
