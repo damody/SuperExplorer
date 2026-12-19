@@ -2,9 +2,9 @@
 
 ## 2026-12-20 SuperDesktop 試用時保留 Windows 桌面
 
-- 在「工作列設定 → 外觀」新增「試用時保留 Windows 桌面」。預設關閉。重新開啟試用時讀取此設定，開啟後保留 SuperDesktop 工作列及開始選單，桌布與桌面圖示由原生 Windows 桌面提供。設定僅適用試用。隔離 Windows 測試驗證預設、開啟、關閉三次啟動，工作列各一個，SuperDesktop 桌面視窗數依序為 1、0、1。348 項單元測試通過，包含預設值、儲存格式及設定切換。
+- 在「工作列設定 → 外觀」新增「試用時保留 Windows 桌面」。預設關閉。重新開啟試用時讀取此設定，開啟後保留 SuperDesktop 工作列及開始選單，桌布與桌面圖示由原生 Windows 桌面提供。設定僅適用試用。隔離 Windows 測試驗證預設、開啟、關閉三次啟動，工作列各一個，SuperDesktop 桌面視窗數依序為 1、0、1。347 項單元測試通過，包含預設值、儲存格式及設定切換。
 - 修正私有桌面測試器清除環境變數的方式，也修正在無頂層視窗時，Windows 列舉可能回傳 false 卻沿用先前錯誤碼的啟動問題。先前的完整與純工作列比較啟用了合成視窗資料，保留為該測試情境的記錄。這輪以同一個 release 的正常試用設定交錯量測四次，每次暖機 5 秒並取得 18 筆樣本。完整試用的私有記憶體 P95 為 531–532 MiB，保留 Windows 桌面時為 129–130 MiB。四輪均為三個程序。平均 CPU 分別為單一邏輯核心的 8.94–9.87% 與 8.65–9.41%。
-- 上述記憶體是 SuperDesktop 程序樹的數值。Windows Explorer 自身未納入，各輪量測皆在隔離桌面執行。啟動與交錯量測紀錄位於 `SuperDesktop/target/preview-options-5bebcc59e58a40458638eab1403f7248`。 [Windows 視窗列舉](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumwindows)
+- 相同執行檔的隱藏預覽另通過十次開始選單開關，暖開首繪中位數為 13.62 ms，從啟動回呼起算。上述記憶體是 SuperDesktop 程序樹的數值。Windows Explorer 自身未納入，各輪量測皆在隔離桌面執行。啟動與交錯量測紀錄位於 `SuperDesktop/target/preview-options-5bebcc59e58a40458638eab1403f7248`。 [Windows 視窗列舉](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumwindows)
 
 ## 2026-12-20 SuperDesktop 桌布與工作列記憶體拆解
 
