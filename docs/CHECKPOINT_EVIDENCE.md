@@ -1,5 +1,10 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 SuperDesktop 外觀跟隨系統
+
+- Windows 隔離預覽分三種設定檔測試。跟隨系統解析為當時的深色，另外兩個設定檔分別解析為淺色與高對比。三次皆繪製開始選單、完成操作流程並正常退出。日誌位於 `SuperDesktop/target/appearance-verified-5672364a5fdf4a5b88210efbcc810ddd`。Win32 測試另送出合成的系統色彩事件，確認會觸發一次外觀更新。
+- 實測期間曾在讀取高對比後錯誤釋放 Windows 保留的色彩配置指標，導致預覽偶發異常退出。修正後只讀取高對比旗標，三種預覽均完成驗證。[Microsoft System.Private.Windows.Core 的 Win32 實作](https://source.dot.net/System.Private.Windows.Core/Windows/Win32/PInvokeCore.SystemParametersInfo.cs.html)
+
 ## 2026-12-20 SuperDesktop 全螢幕工作列
 
 - Windows 隔離預覽搭配另一個測試程序。一般含標題列的視窗最大化時，工作列維持顯示。切入無邊框全螢幕後，預覽只記錄一次工作列隱藏，按 Escape 退出時只記錄一次恢復。Win32 測試另確認其他螢幕的識別值不會隱藏該工作列，隱藏與恢復保留原有尺寸和位置，期間更新幾何也不會提早顯示。實機預覽涵蓋單一螢幕及測試程式的無邊框模式。紀錄與測試程式位於 `SuperDesktop/target/fullscreen-fixture-fdad714ee64f41378a7febc8f869b35d`。
