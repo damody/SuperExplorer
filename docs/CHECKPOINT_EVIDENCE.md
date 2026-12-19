@@ -1,5 +1,10 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 SuperDesktop 程序記憶體
+
+- 「系統效能」新增「程序記憶體」，分欄顯示 PID、私有配置與工作集，依私有配置排序。預設顯示 SuperDesktop、SuperExplorer 及相關程序，可切換至所有程序。進入分頁或按重新整理才在背景查詢一次，無法讀取的程序仍顯示名稱及 PID。 [Windows 程序記憶體計數器](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex)
+- 192 項 Windows 測試通過。隔離 release 實際讀到了測試程序的私有配置與工作集，驗證重新開啟仍共用同一個視窗，紀錄位於 `SuperDesktop/target/process-memory-7c2df48e4ff44b3892e886f9d6aa758d`。同一 release 完成十次開始選單開關，暖開首幀中位數 14.63 ms，紀錄位於 `SuperDesktop/target/start-after-process-memory-7c2df48e4ff44b3892e886f9d6aa758d`。
+
 ## 2026-12-20 SuperDesktop 唯讀系統效能
 
 - 工作列右鍵新增「系統效能」，顯示 CPU、實體記憶體用量和程序數。視窗開啟後才開始背景取樣，間隔一秒。多個工作列共用一個檢視，關閉視窗即停止取樣。Windows 有多個處理器群組時，CPU 欄位會標示取樣的群組。 [Windows GetSystemTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getsystemtimes)
