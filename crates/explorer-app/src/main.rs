@@ -150,6 +150,10 @@ fn run(
     let repeated_launch = launch_session
         .as_ref()
         .is_some_and(LaunchSession::is_repeated);
+    #[cfg(windows)]
+    let detached_tab_launch = explorer_app::tab_transfer::launch_ticket().is_some();
+    #[cfg(not(windows))]
+    let detached_tab_launch = false;
     if launch_session.is_some()
         && let Some(target) = &open_in_tab_target
     {
@@ -181,20 +185,32 @@ fn run(
         diagnostics.record_event("startup_forwarded_win_e_tab", &[])?;
         return Ok(());
     }
+    let has_import_target = [
+        explorer_import::WIN_E_ENV,
+        explorer_import::INITIAL_TABS_ENV,
+        explorer_import::INITIAL_TABS_FILE_ENV,
+        explorer_import::RESTORE_WINDOW_ID_ENV,
+    ]
+    .into_iter()
+    .any(|name| std::env::var_os(name).is_some());
     #[cfg(windows)]
-    let detached_tab_launch = explorer_app::tab_transfer::launch_ticket().is_some();
-    #[cfg(not(windows))]
-    let detached_tab_launch = false;
-    let explicit_target = detached_tab_launch || open_in_tab_target.is_some()
-        || [
-            "EXPLORER_INITIAL_PATH",
-            explorer_import::WIN_E_ENV,
-            explorer_import::INITIAL_TABS_ENV,
-            explorer_import::INITIAL_TABS_FILE_ENV,
-            explorer_import::RESTORE_WINDOW_ID_ENV,
-        ]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some());
+    if repeated_launch
+        && !detached_tab_launch
+        && open_in_tab_target.is_none()
+        && !has_import_target
+        && let Some(location) = reusable_initial_folder(
+            std::env::var_os(explorer_import::REUSE_INITIAL_FOLDER_ENV).as_deref(),
+            std::env::var_os("EXPLORER_INITIAL_PATH"),
+        )
+        && explorer_intercept::forward_tab_to_running_instance(location, None)
+    {
+        diagnostics.record_event("startup_forwarded_initial_folder", &[])?;
+        return Ok(());
+    }
+    let explicit_target = detached_tab_launch
+        || open_in_tab_target.is_some()
+        || has_import_target
+        || std::env::var_os("EXPLORER_INITIAL_PATH").is_some();
     let reuse_window = explorer_app::launch_coordination::should_activate_existing_window(
         repeated_launch,
         explicit_target,
@@ -274,6 +290,19 @@ fn run(
     win_e_hotkey::stop_win_e_hotkey();
     lifecycle.shutdown()?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn reusable_initial_folder(
+    option: Option<&std::ffi::OsStr>,
+    path: Option<std::ffi::OsString>,
+) -> Option<explorer_model::LocationDescriptor> {
+    if option != Some(std::ffi::OsStr::new("1")) {
+        return None;
+    }
+    let path = std::path::PathBuf::from(path?);
+    (path.is_absolute() && path.is_dir())
+        .then(|| explorer_model::LocationDescriptor::file_system(path))
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -356,6 +385,37 @@ fn diagnostics_console_requested() -> bool {
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[cfg(windows)]
+    #[test]
+    fn folder_reuse_requires_explicit_opt_in_and_an_absolute_directory() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("下載資料 & 1");
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join("file.txt");
+        std::fs::write(&file, "").unwrap();
+        let enabled = Some(std::ffi::OsStr::new("1"));
+        assert_eq!(
+            reusable_initial_folder(enabled, Some(path.clone().into_os_string())),
+            Some(explorer_model::LocationDescriptor::file_system(
+                path.clone()
+            ))
+        );
+        assert_eq!(
+            reusable_initial_folder(None, Some(path.into_os_string())),
+            None
+        );
+        for invalid in [
+            file,
+            std::path::PathBuf::from("relative"),
+            fixture.path().join("missing"),
+        ] {
+            assert_eq!(
+                reusable_initial_folder(enabled, Some(invalid.into_os_string())),
+                None
+            );
+        }
+    }
 
     #[test]
     fn explicit_selection_and_directory_verb_are_distinct_launches() {
