@@ -1,5 +1,10 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 獨立 SuperDesktop 解析已安裝的 SuperExplorer
+
+- 檔案總管啟動、定位檔案、索引查詢、正式 Shell 的下載定位程序與桌面圖示共用 SuperExplorer 路徑解析。既有候選都找不到時，會讀取 Windows 64 位元及 32 位元登錄檢視中的 SuperExplorer 安裝目錄，沿用原有的可執行檔驗證。 [Windows 登錄讀取介面](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-reggetvaluew)
+- 從與兩套程式安裝位置分離的目錄啟動隔離試用，未設定檔案總管執行檔。舊版找不到桌面捷徑的圖示，新版從安裝登錄選到 SuperExplorer 並顯示圖示。237 項單元測試通過，包含本機旁置執行檔優先、略過失效安裝目錄及產生帶有繁中、空格與符號的資料夾啟動路徑。隔離試用紀錄位於 `target/registered-explorer-691421985617464aad901adfa8ef1db9`。
+
 ## 2026-12-20 SuperDesktop 獨立索引查詢程式與安裝封裝
 
 - 修正 SuperExplorer 測試安裝器的查詢程式漏包，也在獨立 SuperDesktop 安裝器加入自己的查詢程式。開始搜尋優先使用相鄰於所選 SuperExplorer 的查詢程式。找不到時會使用與 SuperDesktop 一同安裝的副本。查詢仍使用現有磁碟索引與原有本機備援流程。
