@@ -501,8 +501,24 @@ impl RevealTarget {
 
 fn windows_path_eq(a: &Path, b: &Path) -> bool {
     use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
-    let a: Vec<_> = a.as_os_str().encode_wide().collect();
-    let b: Vec<_> = b.as_os_str().encode_wide().collect();
+    if a == b {
+        return true;
+    }
+    if a.is_absolute() != b.is_absolute() {
+        return false;
+    }
+    let without_trailing_separators = |path: &Path| {
+        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+        while units
+            .last()
+            .is_some_and(|&unit| unit == u16::from(b'\\') || unit == u16::from(b'/'))
+        {
+            units.pop();
+        }
+        units
+    };
+    let a = without_trailing_separators(a);
+    let b = without_trailing_separators(b);
     unsafe { CompareStringOrdinal(&a, &b, true) == CSTR_EQUAL }
 }
 
@@ -850,6 +866,41 @@ mod tests {
     }
 
     #[test]
+    fn reveal_accepts_a_registered_folder_with_a_trailing_separator() {
+        let _apartment = crate::sta::ApartmentGuard::initialize().unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let folder = temporary.path().join("下載 資料");
+        let other = temporary.path().join("other");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let item = folder.join("報告 å.txt");
+        let unrelated = other.join("報告 å.txt");
+        std::fs::write(&item, "fixture").unwrap();
+        std::fs::write(&unrelated, "unrelated fixture").unwrap();
+        let window = TestWindow::new();
+        let (sender, receiver) = mpsc::channel();
+        let target = RevealTarget {
+            hwnd: window.id(),
+            folder: PathBuf::from(format!("{}\\", folder.display())),
+            callback: Arc::new(move |_, item| sender.send(item).unwrap()),
+            active: AtomicBool::new(true),
+        };
+        let item_pidl = folder_pidl(&item, false).unwrap();
+        let unrelated_pidl = folder_pidl(&unrelated, false).unwrap();
+        assert!(target.select(unrelated_pidl.0).is_err());
+        target
+            .select(item_pidl.0)
+            .expect("same folder with trailing separator");
+        assert_eq!(receiver.try_recv().unwrap(), item);
+        assert!(receiver.try_recv().is_err());
+        assert!(windows_path_eq(
+            Path::new(r"C:\WINDOWS\"),
+            Path::new(r"c:\Windows")
+        ));
+        assert!(!windows_path_eq(Path::new(r"C:\"), Path::new("C:")));
+    }
+
+    #[test]
     #[ignore = "runs the native desktop Shell reveal API on two scoped test windows"]
     fn native_reveal_resolves_two_registered_windows_by_folder() {
         let _apartment = crate::sta::ApartmentGuard::initialize().unwrap();
@@ -876,7 +927,8 @@ mod tests {
                 let _ = send.send((2, folder, item));
             });
         first_registration.set_folder(Some(&first));
-        second_registration.set_folder(Some(&second));
+        let second_with_separator = PathBuf::from(format!("{}\\", second.display()));
+        second_registration.set_folder(Some(&second_with_separator));
         wait_for_registration(&first, first_window.id());
         wait_for_registration(&second, second_window.id());
         let absolute_item = folder_pidl(&file, false).unwrap();
@@ -912,7 +964,11 @@ mod tests {
 
         first_registration.set_folder(Some(&navigated));
         wait_for_registration(&navigated, first_window.id());
-        assert!(!reveal_in_open_application(&executable, &first, &first_file));
+        assert!(!reveal_in_open_application(
+            &executable,
+            &first,
+            &first_file
+        ));
         wait_for_registration(&second, second_window.id());
     }
 
@@ -964,7 +1020,7 @@ fn main() {
         );
 
         let mut resident = Command::new(helper)
-            .arg(&folder)
+            .arg(format!("{}\\", folder.display()))
             .env("REVEAL_FIXTURE_CAPTURE", &capture)
             .stdin(Stdio::piped())
             .spawn()
