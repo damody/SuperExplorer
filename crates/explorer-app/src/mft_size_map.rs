@@ -106,6 +106,57 @@ impl Clone for MftIndexV1 {
     }
 }
 
+/// Builds one index directly from a snapshot, without retaining owned
+/// names and a second set of entries while reading the snapshot.
+#[derive(Default)]
+pub(crate) struct MftIndexBuilder {
+    entries: BTreeMap<u64, StoredEntry>,
+    names: String,
+}
+
+impl MftIndexBuilder {
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn push(&mut self, entry: MftEntryViewV1<'_>) -> Result<(), String> {
+        let std::collections::btree_map::Entry::Vacant(slot) = self.entries.entry(entry.reference)
+        else {
+            return Err("MFT snapshot contains duplicate references".to_owned());
+        };
+        slot.insert(entry.map_name(|name| append_name(&mut self.names, name)));
+        Ok(())
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<MftIndexV1, String> {
+        self.names.shrink_to_fit();
+        let mut children = BTreeMap::<u64, Vec<u64>>::new();
+        for (ordinal, entry) in self.entries.values().enumerate() {
+            if ordinal % 4096 == 0 && cancelled() {
+                return Err("MFT index construction cancelled".to_owned());
+            }
+            if entry.reference != entry.parent_reference {
+                children
+                    .entry(entry.parent_reference)
+                    .or_default()
+                    .push(entry.reference);
+            }
+        }
+        let index = MftIndexV1 {
+            entries: self.entries,
+            children,
+            names: self.names,
+            dead_name_bytes: 0,
+            memory_cache: Default::default(),
+        };
+        index.validate_topology_cancelled(cancelled)?;
+        Ok(index)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MftProjectedNodeV1 {
     pub reference: u64,

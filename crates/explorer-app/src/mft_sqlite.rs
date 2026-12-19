@@ -14,7 +14,7 @@ use rusqlite::{
 use crate::{
     mft_journal::{MftChangeKindV2, MftChangeV2, PENDING_CHANGE_LIMIT, VolumeIdentityV2},
     mft_persistence::{JournalCursorV1, LifecycleBarrierV1},
-    mft_size_map::{MftAggregateV1, MftEntryV1, MftIndexV1},
+    mft_size_map::{MftAggregateV1, MftEntryViewV1, MftIndexBuilder, MftIndexV1},
 };
 
 const SCHEMA_VERSION: i64 = 1;
@@ -1271,6 +1271,27 @@ fn atomic_replace_file(
     std::fs::rename(source, destination).map_err(|error| error.to_string())
 }
 
+fn snapshot_name<'a>(row: &'a rusqlite::Row<'_>) -> Result<&'a str, String> {
+    row.get_ref(2)
+        .map_err(|error| error.to_string())?
+        .as_str()
+        .map_err(|error| error.to_string())
+}
+
+fn snapshot_entry<'a>(
+    row: &rusqlite::Row<'_>,
+    name: &'a str,
+) -> Result<MftEntryViewV1<'a>, String> {
+    Ok(MftEntryViewV1 {
+        reference: decode_u64(row.get(0).map_err(|error| error.to_string())?),
+        parent_reference: decode_u64(row.get(1).map_err(|error| error.to_string())?),
+        name,
+        is_directory: row.get::<_, i64>(4).map_err(|error| error.to_string())? != 0,
+        logical_bytes: decode_u64(row.get(5).map_err(|error| error.to_string())?),
+        allocated_bytes: decode_u64(row.get(6).map_err(|error| error.to_string())?),
+    })
+}
+
 fn load_index_from_connection(connection: &Connection) -> Result<MftIndexV1, String> {
     connection.set_limit(Limit::SQLITE_LIMIT_LENGTH, SQLITE_LENGTH_LIMIT_BYTES);
     let mut statement = connection
@@ -1280,45 +1301,26 @@ fn load_index_from_connection(connection: &Connection) -> Result<MftIndexV1, Str
                  FROM entries ORDER BY reference",
         )
         .map_err(|error| error.to_string())?;
-    let rows = statement
-        .query_map([], |row| {
-            let name_bytes = row.get::<_, i64>(3)?;
-            if !(0..=MAX_ENTRY_NAME_BYTES as i64).contains(&name_bytes) {
-                return Err(rusqlite::Error::FromSqlConversionFailure(
-                    2,
-                    rusqlite::types::Type::Text,
-                    "MFT SQLite entry name exceeds the admission bound".into(),
-                ));
-            }
-            Ok(MftEntryV1 {
-                reference: decode_u64(row.get(0)?),
-                parent_reference: decode_u64(row.get(1)?),
-                name: row.get::<_, String>(2)?,
-                is_directory: row.get::<_, i64>(4)? != 0,
-                logical_bytes: decode_u64(row.get(5)?),
-                allocated_bytes: decode_u64(row.get(6)?),
-            })
-        })
-        .map_err(|error| error.to_string())?;
-    let mut entries = std::collections::BTreeMap::new();
+    let mut rows = statement.query([]).map_err(|error| error.to_string())?;
+    let mut entries = MftIndexBuilder::default();
     let mut decoded_bytes = 0_usize;
-    for row in rows {
-        let entry = row.map_err(|error| error.to_string())?;
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
         if entries.len() >= MAX_INDEX_ENTRIES {
             return Err("MFT SQLite entry count exceeds the admission bound".to_owned());
         }
-        if entry.name.len() > MAX_ENTRY_NAME_BYTES {
+        let name = snapshot_name(row)?;
+        if name.len() > MAX_ENTRY_NAME_BYTES {
             return Err("MFT SQLite entry name exceeds the admission bound".to_owned());
         }
         decoded_bytes = decoded_bytes
-            .checked_add(49_usize.saturating_add(entry.name.len()))
+            .checked_add(49_usize.saturating_add(name.len()))
             .ok_or_else(|| "MFT SQLite decoded size overflow".to_owned())?;
         if decoded_bytes > MAX_INDEX_DECODED_BYTES {
             return Err("MFT SQLite decoded size exceeds the admission bound".to_owned());
         }
-        entries.insert(entry.reference, entry);
+        entries.push(snapshot_entry(row, name)?)?;
     }
-    MftIndexV1::try_from_entries(entries)
+    entries.finish(|| false)
 }
 
 fn load_index_from_connection_bounded(
@@ -1338,7 +1340,7 @@ fn load_index_from_connection_bounded(
     let mut rows = statement.query([]).map_err(|error| error.to_string())?;
     let maximum_entries =
         crate::mft_size_map::maximum_entries_for_volume_budget(volume_limit_bytes);
-    let mut entries = std::collections::BTreeMap::new();
+    let mut entries = MftIndexBuilder::default();
     let mut file_bytes = 0_usize;
     let mut volume_complete = true;
     let mut file_complete = true;
@@ -1357,26 +1359,16 @@ fn load_index_from_connection_bounded(
         let name_bytes = usize::try_from(name_bytes)
             .map_err(|_| "MFT SQLite entry name length is invalid".to_owned())?;
         let name = if file_bytes.saturating_add(name_bytes) <= file_limit_bytes {
-            let name = row.get::<_, String>(2).map_err(|error| error.to_string())?;
+            let name = snapshot_name(row)?;
             file_bytes = file_bytes.saturating_add(name.len());
             name
         } else {
             file_complete = false;
-            String::new()
+            ""
         };
-        entries.insert(
-            decode_u64(row.get(0).map_err(|error| error.to_string())?),
-            MftEntryV1 {
-                reference: decode_u64(row.get(0).map_err(|error| error.to_string())?),
-                parent_reference: decode_u64(row.get(1).map_err(|error| error.to_string())?),
-                name,
-                is_directory: row.get::<_, i64>(4).map_err(|error| error.to_string())? != 0,
-                logical_bytes: decode_u64(row.get(5).map_err(|error| error.to_string())?),
-                allocated_bytes: decode_u64(row.get(6).map_err(|error| error.to_string())?),
-            },
-        );
+        entries.push(snapshot_entry(row, name)?)?;
     }
-    let mut index = MftIndexV1::try_from_entries_cancelled(entries, cancelled)?;
+    let mut index = entries.finish(cancelled)?;
     let memory = index.memory_breakdown();
     if memory.volume_index_bytes > volume_limit_bytes {
         volume_complete = false;
