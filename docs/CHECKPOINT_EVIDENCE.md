@@ -1,5 +1,10 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 依套件識別碼分類應用程式
+
+- Windows 內建封裝應用程式依套件識別碼分類。小算盤與記事本進入公用程式與工具，相機與小畫家進入創意，終端機進入開發人員工具。開始搜尋也接受這些已知套件的英文名稱，釘選與近期項目沿用系統語言名稱。 [Windows 應用程式識別碼](https://learn.microsoft.com/en-us/windows/configuration/store/find-aumid)
+- 336 項單元測試通過。兩輪隔離 release 使用「小算盤」及 `Calculator` 搜尋同一個 Windows 套件，結果分別於 345 ms 與 347 ms 出現。傳統捷徑在 77–80 ms 出現，磁碟索引在 804 ms 回傳。實際開始按鈕暖開首繪中位數為 15 ms。紀錄位於 `SuperDesktop/target/localized-start-apps-fa15a0ed235742088784bb67eabdf0fd`。
+
 ## 2026-12-20 開始選單列出 Windows 封裝應用程式
 
 - 已安裝的 Windows 封裝應用程式會從系統的應用程式資料夾加入分類和搜尋。傳統捷徑會先顯示，封裝清單及圖示在背景載入。可保存釘選和歷史，開啟指令使用 Windows 的應用程式啟用介面。 [Windows 應用程式識別碼](https://learn.microsoft.com/en-us/windows/configuration/store/find-aumid) [Windows 應用程式啟用介面](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-iapplicationactivationmanager-activateapplication)
