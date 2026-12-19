@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [string]$Executable = '',
     [switch]$SkipBuild,
-    [switch]$Warm
+    [switch]$Warm,
+    [switch]$SplitSelect
 )
 
 Set-StrictMode -Version Latest
@@ -12,6 +13,7 @@ Import-Module (Join-Path $PSScriptRoot 'UitestHeadful.psm1') -Force
 $output = [IO.Path]::GetFullPath($OutputDirectory)
 $folder = Join-Path $output '下載 測試'
 $target = Join-Path $folder '報告 å.txt'
+$revealArguments = if ($SplitSelect) { @('/select,', $target) } else { @("/select,$target") }
 $null = New-Item -ItemType Directory -Path $folder -Force
 Set-Content -LiteralPath $target -Value 'Target fixture'
 Set-Content -LiteralPath (Join-Path $folder '同資料夾.txt') -Value 'Control fixture'
@@ -42,7 +44,7 @@ try {
         # The isolated primary skips the ordinary launch marker and shell hooks.
         $sessionMarker = [Threading.Mutex]::new($false, 'Local\SuperExplorer.LaunchSession.v1')
     } else {
-        $params.Arguments = @("/select,$target")
+        $params.Arguments = @($revealArguments)
     }
     $context = Start-UitestExplorer @params
     if ($Warm) {
@@ -55,7 +57,7 @@ try {
         foreach ($name in 'EXPLORER_AUTO_CLOSE_MS', 'EXPLORER_VISUAL_FIXTURE', 'SUPEREXPLORER_DISABLE_REPEATED_LAUNCH_DETECTION') {
             [void]$request.Environment.Remove($name)
         }
-        [void]$request.ArgumentList.Add("/select,$target")
+        foreach ($argument in $revealArguments) { [void]$request.ArgumentList.Add($argument) }
         $secondary = [Diagnostics.Process]::Start($request)
         if (-not $secondary.WaitForExit(6000) -or $secondary.ExitCode -ne 0) {
             throw 'The warm selection invocation did not exit successfully.'
@@ -77,6 +79,7 @@ try {
     if ($selected -ne 1) { throw "expected one selected item, found $selected" }
     [ordered]@{
         scenario = if ($Warm) { 'warm /select launch' } else { 'cold /select launch' }
+        split_select = [bool]$SplitSelect
         target = $target
         selected_count = $selected
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'report.json') -Encoding utf8

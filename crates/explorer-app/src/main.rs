@@ -304,12 +304,19 @@ fn parse_cli_arguments(
             continue;
         }
         let arg_lossy = argument.to_string_lossy();
-        if arg_lossy.len() > 8
-            && arg_lossy.get(..8).is_some_and(|head| {
-                head.eq_ignore_ascii_case("/select,") || head.eq_ignore_ascii_case("-select,")
-            })
-        {
-            open_in_tab = Some(OpenTarget::Reveal(arg_lossy.into_owned()));
+        if let Some(prefix) = arg_lossy.get(..8).filter(|head| {
+            head.eq_ignore_ascii_case("/select,") || head.eq_ignore_ascii_case("-select,")
+        }) {
+            let target = if arg_lossy.len() == prefix.len() {
+                let path = arguments
+                    .next()
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("/select, requires a target path"))?;
+                format!("{prefix}{}", path.to_string_lossy())
+            } else {
+                arg_lossy.into_owned()
+            };
+            open_in_tab = Some(OpenTarget::Reveal(target));
             continue;
         }
         // Linux file managers take the folder (or `file://` URI from a `.desktop` `%U`) directly.
@@ -348,6 +355,17 @@ mod tests {
         let (_, target) =
             parse_cli_arguments(["--open-in-tab", folder].map(OsString::from)).unwrap();
         assert_eq!(target, Some(OpenTarget::DirectoryVerb(folder.to_owned())));
+    }
+
+    #[test]
+    fn explicit_selection_accepts_a_separate_path_argument() {
+        let path = r"D:\下載 資料\報告, 新版.txt";
+        for prefix in ["/SELECT,", "-select,"] {
+            let (_, target) = parse_cli_arguments([prefix, path].map(OsString::from)).unwrap();
+            assert_eq!(target, Some(OpenTarget::Reveal(format!("{prefix}{path}"))));
+            assert!(parse_cli_arguments([OsString::from(prefix)]).is_err());
+            assert!(parse_cli_arguments([prefix, ""].map(OsString::from)).is_err());
+        }
     }
 
     #[test]
