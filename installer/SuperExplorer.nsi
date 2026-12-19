@@ -124,6 +124,9 @@ VIAddVersionKey /LANG=1033 "OriginalFilename" "${OUTPUT_BASENAME}"
 
 Section "SuperExplorer" SEC_MAIN
     SetShellVarContext current
+    !ifdef INCLUDE_SUPERDESKTOP
+        !insertmacro QuiesceSuperDesktopFiles "$INSTDIR"
+    !endif
 
     InitPluginsDir
     SetOutPath "$PLUGINSDIR"
@@ -227,9 +230,6 @@ service_stop_timeout_final:
 
 service_ready_for_files:
     DetailPrint "SuperExplorer MFT Windows Service is absent or STOPPED; installing files."
-    !ifdef INCLUDE_SUPERDESKTOP
-        !insertmacro QuiesceSuperDesktopFiles "$INSTDIR"
-    !endif
     SetOutPath "$INSTDIR"
     SetOverwrite on
 
@@ -313,6 +313,9 @@ SectionEnd
 
 Section "Uninstall"
     SetShellVarContext current
+    !ifdef INCLUDE_SUPERDESKTOP
+        !insertmacro QuiesceSuperDesktopUninstall "$INSTDIR"
+    !endif
 
     InitPluginsDir
     SetOutPath "$PLUGINSDIR"

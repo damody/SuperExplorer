@@ -68,6 +68,7 @@ SectionEnd
 
 Section "Uninstall"
     SetShellVarContext current
+    !insertmacro QuiesceSuperDesktopUninstall "$INSTDIR"
     !insertmacro UninstallSuperDesktopFiles "$INSTDIR"
     Delete "$INSTDIR\Uninstall.exe"
     RMDir "$INSTDIR"

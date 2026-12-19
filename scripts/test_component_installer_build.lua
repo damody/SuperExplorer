@@ -233,7 +233,13 @@ assert_contains(explorer_nsis, 'SetCompressor lzma', "non-solid LZMA for Defende
 assert_not_contains(explorer_nsis, 'ExecutionPolicy Bypass', "installer must not drop PowerShell Bypass")
 assert_not_contains(explorer_nsis, 'SetCompressor /SOLID', "installer must not use SOLID compression")
 assert_contains(desktop_include, 'superdesktop-process-closer.exe', "embedded process closer")
-assert_contains(desktop_include, 'quiesce --install-dir "${TARGET}"', "exact install root quiescence")
+assert_contains(desktop_include, '${COMMAND} --install-dir "${TARGET}"', "exact install root quiescence")
+assert_contains(desktop_include, 'CheckSuperDesktopProcesses "${TARGET}" quiesce-uninstall',
+    "uninstall preflight verifies shell registration before removing files")
+assert_contains(desktop_nsis, '!insertmacro QuiesceSuperDesktopUninstall "$INSTDIR"',
+    "desktop uninstall preflight")
+assert_contains(explorer_nsis, '!insertmacro QuiesceSuperDesktopUninstall "$INSTDIR"',
+    "combined uninstall preflight")
 assert_contains(desktop_nsis, '!define MUI_FINISHPAGE_RUN "$INSTDIR\\superdesktop-app.exe"',
     "desktop installer finish launch")
 assert_contains(desktop_nsis, '!define MUI_FINISHPAGE_RUN_PARAMETERS "--preview"',

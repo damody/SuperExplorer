@@ -44,19 +44,28 @@
     LangString SuperDesktopShellDescription ${LANG_SIMPCHINESE} "让 SuperDesktop 接管 Windows 桌面"
 !macroend
 
-!macro QuiesceSuperDesktopFiles TARGET
+!macro CheckSuperDesktopProcesses TARGET COMMAND
     InitPluginsDir
     SetOutPath "$PLUGINSDIR"
     File /oname=superdesktop-process-closer.exe "${SD_INSTALLER_EXE}"
-    nsExec::ExecToStack '"$PLUGINSDIR\superdesktop-process-closer.exe" quiesce --install-dir "${TARGET}"'
+    nsExec::ExecToStack '"$PLUGINSDIR\superdesktop-process-closer.exe" ${COMMAND} --install-dir "${TARGET}"'
     Pop $0
     Pop $1
     ${If} $0 != 0
         DetailPrint "Unable to close running SuperExplorer/SuperDesktop processes: exit=$0 $1"
-        MessageBox MB_ICONSTOP|MB_OK "無法自動關閉執行中的 SuperExplorer 或 SuperDesktop：$1"
+        SetErrorLevel 1603
+        MessageBox MB_ICONSTOP|MB_OK "無法安全更新或移除 SuperDesktop。請關閉試用，或在工作列選擇回到預設 Explorer，然後再試一次。$\r$\n$\r$\n$1" /SD IDOK
         Abort
     ${EndIf}
     DetailPrint "Running SuperExplorer/SuperDesktop processes closed and verified: $1"
+!macroend
+
+!macro QuiesceSuperDesktopFiles TARGET
+    !insertmacro CheckSuperDesktopProcesses "${TARGET}" quiesce
+!macroend
+
+!macro QuiesceSuperDesktopUninstall TARGET
+    !insertmacro CheckSuperDesktopProcesses "${TARGET}" quiesce-uninstall
 !macroend
 
 !macro InstallSuperDesktopFiles TARGET
