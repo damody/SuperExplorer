@@ -297,6 +297,41 @@ fn persistent_client_clones_reuse_one_broker_and_shutdown_is_idempotent() {
 }
 
 #[test]
+fn idle_general_broker_retires_and_context_menu_lane_stays_warm() {
+    let _process_boundary = isolate_real_process_boundary();
+    let general = client(Duration::from_secs(5));
+    let menus = general.independent_context_menu_lane();
+    assert!(!general.shutdown_if_idle(Duration::ZERO));
+    menus.verify().expect("prewarm the context-menu broker");
+    let menu_pid = menus
+        .lifecycle_snapshot()
+        .broker_pid
+        .expect("context broker pid");
+
+    let response = general
+        .invoke(MessageKind::Start, controlled("normal"))
+        .expect("first general request");
+    assert_eq!(response.payload, b"success");
+    assert!(!general.shutdown_if_idle(Duration::from_secs(90)));
+    assert!(general.shutdown_if_idle(Duration::ZERO));
+    let stopped = general.lifecycle_snapshot();
+    assert!(!stopped.active);
+    assert_eq!(stopped.shutdowns, 1);
+    assert!(!menus.shutdown_if_idle(Duration::ZERO));
+    assert_eq!(menus.lifecycle_snapshot().broker_pid, Some(menu_pid));
+
+    let response = general
+        .invoke(MessageKind::Start, controlled("normal"))
+        .expect("request after idle retirement");
+    assert_eq!(response.payload, b"success");
+    let reopened = general.lifecycle_snapshot();
+    assert_eq!(reopened.broker_launches, 2);
+    assert_eq!(reopened.handshakes, 2);
+    assert_eq!(reopened.restarts, 0);
+    assert_eq!(menus.lifecycle_snapshot().broker_pid, Some(menu_pid));
+}
+
+#[test]
 fn context_menu_concurrent_async_clients_share_one_supervisor_and_serialize_disposable_workers() {
     let _process_boundary = isolate_real_process_boundary();
     let client = client(Duration::from_secs(5));
@@ -392,6 +427,7 @@ fn persistent_broker_and_active_worker_never_create_visible_top_level_windows() 
     };
     assert_eq!(visible_top_level_window_count(broker_pid), 0);
     assert_eq!(visible_top_level_window_count(worker_pid), 0);
+    assert!(!client.shutdown_if_idle(Duration::ZERO));
 
     client.shutdown();
     assert!(request.join().expect("request thread").is_err());
@@ -646,6 +682,7 @@ fn persistent_preview_session_attaches_resizes_focuses_and_unloads_by_generation
             | explorer_model::PreviewInitializationMode::Stream
             | explorer_model::PreviewInitializationMode::ShellItem
     ));
+    assert!(!broker.shutdown_if_idle(Duration::ZERO));
     broker
         .preview_session_command(&PreviewMessage::SetBounds {
             generation: generation.value(),
@@ -685,7 +722,7 @@ fn persistent_preview_session_attaches_resizes_focuses_and_unloads_by_generation
             .is_err(),
         "unloaded session must not accept another worker command"
     );
-    broker.shutdown();
+    assert!(broker.shutdown_if_idle(Duration::ZERO));
     let _ = unsafe {
         PostMessageW(
             Some(windows::Win32::Foundation::HWND(parent as *mut _)),

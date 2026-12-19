@@ -9,12 +9,17 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
-        mpsc::{Receiver, SyncSender, TryRecvError, TrySendError},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
     },
 };
 
 use abi_stable::std_types::RVec;
 use explorer_model::{ExplorerCommand, ExplorerEvent, ExplorerService, ExplorerServiceError};
+
+#[cfg(windows)]
+const GENERAL_BROKER_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+#[cfg(windows)]
+const GENERAL_BROKER_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn is_host_owned_context_verb(verb: Option<&str>) -> bool {
@@ -608,7 +613,21 @@ impl BrokeredExplorerService {
         let preview_events = sender.clone();
         let preview_broker = broker.clone();
         std::thread::spawn(move || {
-            while let Ok((context, command)) = preview_receiver.recv() {
+            loop {
+                #[cfg(windows)]
+                let next = preview_receiver.recv_timeout(GENERAL_BROKER_SWEEP_INTERVAL);
+                #[cfg(not(windows))]
+                let next = preview_receiver.recv().map_err(|_| RecvTimeoutError::Disconnected);
+                let (context, command) = match next {
+                    Ok(next) => next,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        // Keep the session through the broker's 60-second preview quarantine.
+                        #[cfg(windows)]
+                        preview_broker.shutdown_if_idle(GENERAL_BROKER_IDLE_TIMEOUT);
+                        continue;
+                    }
+                };
                 let generation = command.generation();
                 let result = match &command {
                     explorer_model::PreviewHostCommand::Start {
@@ -2668,6 +2687,54 @@ fn mft_missing_telemetry_availability(
 #[cfg(test)]
 mod tests {
     use super::{decode_trusted_raster, is_host_owned_context_verb, virtual_container_record};
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "waits for the production idle interval using a built broker and worker"]
+    fn app_service_retires_the_idle_general_broker_and_keeps_context_menus_warm() {
+        use std::{
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+
+        let executable = std::env::var_os("SUPEREXPLORER_TEST_IDLE_BROKER")
+            .expect("path to the built broker executable");
+        let broker = explorer_extension_broker::BrokerClient::new(
+            std::path::PathBuf::from(executable),
+            explorer_extension_broker::BrokerPolicy::default(),
+        );
+        let shell = Arc::new(crate::shell::ShellStaHandle::start().expect("Shell STA"));
+        let service = super::BrokeredExplorerService::new(shell.clone(), broker.clone(), None);
+        let menus = service.context_menu_broker();
+        menus.verify().expect("context broker ready");
+        let menu_pid = menus
+            .lifecycle_snapshot()
+            .broker_pid
+            .expect("context broker pid");
+        broker.verify().expect("general broker ready");
+        let first = broker.lifecycle_snapshot();
+        println!("general={:?} context={menu_pid}", first.broker_pid);
+        let deadline = Instant::now()
+            + super::GENERAL_BROKER_IDLE_TIMEOUT
+            + super::GENERAL_BROKER_SWEEP_INTERVAL
+            + Duration::from_secs(10);
+        while broker.lifecycle_snapshot().active && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        assert!(!broker.lifecycle_snapshot().active);
+        assert_eq!(menus.lifecycle_snapshot().broker_pid, Some(menu_pid));
+        broker.verify().expect("general broker restarts on demand");
+        assert_eq!(
+            broker.lifecycle_snapshot().broker_launches,
+            first.broker_launches + 1
+        );
+        drop(service);
+        broker.shutdown();
+        menus.shutdown();
+        shell
+            .shutdown_and_join(Duration::from_secs(5))
+            .expect("Shell STA stops");
+    }
 
     #[test]
     fn virtual_container_identity_survives_content_change_while_generation_advances() {

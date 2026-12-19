@@ -238,6 +238,15 @@ struct BrokerSession {
     responses: mpsc::Receiver<Result<Frame, BrokerClientError>>,
     reader: Option<thread::JoinHandle<()>>,
     nonce: SessionNonce,
+    last_activity: Instant,
+    preview_active: bool,
+}
+
+#[derive(Clone, Copy)]
+enum PreviewSessionChange {
+    Unchanged,
+    Start,
+    Unload,
 }
 
 /// Privacy-safe lifecycle counters used by diagnostics and process-boundary tests.
@@ -370,7 +379,11 @@ impl BrokerClient {
             .runtime
             .lock()
             .map_err(|_| BrokerClientError::Protocol)?;
-        self.inner.ensure_session(&mut runtime)
+        self.inner.ensure_session(&mut runtime)?;
+        if let Some(session) = runtime.session.as_mut() {
+            session.last_activity = Instant::now();
+        }
+        Ok(())
     }
 
     /// Returns whether the configured adjacent executable exists without starting it.
@@ -409,7 +422,13 @@ impl BrokerClient {
     /// # Errors
     /// Returns typed process, timeout, disconnect, or protocol failures.
     pub fn invoke(&self, kind: MessageKind, payload: Vec<u8>) -> Result<Frame, BrokerClientError> {
-        self.invoke_with_timeout(kind, payload, self.inner.policy.operation_timeout, None)
+        self.invoke_with_timeout(
+            kind,
+            payload,
+            self.inner.policy.operation_timeout,
+            None,
+            PreviewSessionChange::Unchanged,
+        )
     }
 
     fn invoke_with_timeout(
@@ -418,6 +437,7 @@ impl BrokerClient {
         payload: Vec<u8>,
         timeout: Duration,
         cancellation: Option<&explorer_model::CancellationToken>,
+        preview_change: PreviewSessionChange,
     ) -> Result<Frame, BrokerClientError> {
         let mut runtime = self
             .inner
@@ -430,7 +450,7 @@ impl BrokerClient {
         runtime.requests = runtime.requests.saturating_add(1);
         let response = {
             let session = runtime.session.as_mut().ok_or(BrokerClientError::Start)?;
-            exchange(
+            let response = exchange(
                 session,
                 kind,
                 request_id,
@@ -438,7 +458,18 @@ impl BrokerClient {
                 timeout,
                 Some(&self.inner.active_worker_pid),
                 cancellation,
-            )
+            );
+            session.last_activity = Instant::now();
+            if let Ok(response) = &response {
+                match preview_change {
+                    PreviewSessionChange::Start if response.payload != b"preview-quarantined" => {
+                        session.preview_active = response.payload.starts_with(b"preview-ready:");
+                    }
+                    PreviewSessionChange::Unload => session.preview_active = false,
+                    _ => {}
+                }
+            }
+            response
         };
         match response {
             Ok(response) => {
@@ -462,6 +493,24 @@ impl BrokerClient {
     /// The persistent broker remains available for the next request.
     pub fn cancel_active_worker(&self) {
         terminate_process_by_id(self.inner.active_worker_pid.load(Ordering::Acquire));
+    }
+
+    /// Closes an unused general broker between requests. An open preview and the prewarmed
+    /// context-menu lane stay available.
+    pub fn shutdown_if_idle(&self, minimum_idle: Duration) -> bool {
+        if self.inner.prewarm_context_menu {
+            return false;
+        }
+        let Ok(mut runtime) = self.inner.runtime.try_lock() else {
+            return false;
+        };
+        if runtime.session.as_ref().is_none_or(|session| {
+            session.preview_active || session.last_activity.elapsed() < minimum_idle
+        }) {
+            return false;
+        }
+        self.inner.shutdown_locked(&mut runtime);
+        true
     }
 
     /// Gracefully closes and reaps the shared broker generation. Repeated calls are harmless.
@@ -559,6 +608,7 @@ impl BrokerClient {
             start,
             self.inner.policy.interactive_timeout,
             Some(cancellation),
+            PreviewSessionChange::Unchanged,
         )?;
         let text =
             std::str::from_utf8(&response.payload).map_err(|_| BrokerClientError::Protocol)?;
@@ -683,6 +733,7 @@ impl BrokerClient {
             start,
             self.inner.policy.interactive_timeout,
             Some(cancellation),
+            PreviewSessionChange::Start,
         )?;
         let text =
             std::str::from_utf8(&response.payload).map_err(|_| BrokerClientError::Protocol)?;
@@ -722,6 +773,11 @@ impl BrokerClient {
             start,
             self.inner.policy.operation_timeout,
             None,
+            if matches!(message, PreviewMessage::Unload { .. }) {
+                PreviewSessionChange::Unload
+            } else {
+                PreviewSessionChange::Unchanged
+            },
         )?;
         match response.payload.as_slice() {
             b"preview-ok" => Ok(()),
@@ -865,6 +921,8 @@ impl BrokerClientInner {
             responses,
             reader: Some(reader),
             nonce,
+            last_activity: Instant::now(),
+            preview_active: false,
         });
         let handshake = {
             let session = runtime.session.as_mut().ok_or(BrokerClientError::Start)?;
