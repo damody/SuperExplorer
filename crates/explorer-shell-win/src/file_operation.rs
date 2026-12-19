@@ -1495,6 +1495,110 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "explicit same-volume and optional cross-volume copy comparison"]
+    fn benchmark_native_and_parallel_local_copy() {
+        use std::{
+            io::Write as _,
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Instant,
+        };
+
+        let source_root = std::env::var_os("SUPEREXPLORER_COPY_BENCH_SOURCE")
+            .map(std::path::PathBuf::from)
+            .expect("set SUPEREXPLORER_COPY_BENCH_SOURCE to a directory for temporary fixtures");
+        let destination_root = std::env::var_os("SUPEREXPLORER_COPY_BENCH_DESTINATION")
+            .map_or_else(|| source_root.clone(), std::path::PathBuf::from);
+        let source = tempfile::tempdir_in(source_root).expect("source fixture");
+        let output = tempfile::tempdir_in(destination_root).expect("destination fixture");
+        let shard = [0xa5_u8; 32 * 1024];
+        let _apartment = crate::sta::ApartmentGuard::initialize().expect("STA");
+        let (events, _receiver) = std::sync::mpsc::sync_channel(32);
+        for (workload, items, blocks) in [("small", 5000, 1), ("large", 1, 4096)] {
+            let sources: Vec<_> = (0..items)
+                .map(|index| {
+                    let path = source.path().join(format!("{workload}-{index:04}.bin"));
+                    let mut file = std::fs::File::create(&path).expect("fixture file");
+                    for _ in 0..blocks {
+                        file.write_all(&shard).expect("populate fixture");
+                    }
+                    path
+                })
+                .collect();
+            for (index, mode) in ["shell", "serial", "parallel", "parallel", "serial", "shell"]
+                .into_iter()
+                .enumerate()
+            {
+                let destination = output.path().join(format!("{workload}-{index}"));
+                std::fs::create_dir(&destination).expect("benchmark destination");
+                let request = FileOperationRequest {
+                    kind: FileOperationKind::Copy {
+                        items: sources
+                            .iter()
+                            .enumerate()
+                            .map(|(ordinal, path)| ItemDescriptor {
+                                id: ShellItemId::from_provider_bytes(ordinal.to_le_bytes())
+                                    .expect("source identity"),
+                                location: LocationDescriptor::file_system(path),
+                            })
+                            .collect(),
+                        destination: LocationDescriptor::file_system(&destination),
+                    },
+                    flags: FileOperationFlags {
+                        conflict: ConflictDecision::Skip,
+                        ..FileOperationFlags::default()
+                    },
+                };
+                let context = explorer_model::RequestContext::new(
+                    explorer_model::TabId::new(),
+                    explorer_model::Generation::new(1),
+                );
+                let started = Instant::now();
+                if mode == "shell" {
+                    assert!(matches!(
+                        execute(&context, &request, &events).expect("native copy"),
+                        explorer_model::OperationTerminal::Finished
+                    ));
+                } else {
+                    let next = AtomicUsize::new(0);
+                    let workers = if mode == "serial" { 1 } else { 4 };
+                    std::thread::scope(|scope| {
+                        for _ in 0..workers {
+                            scope.spawn(|| {
+                                while let Some(path) =
+                                    sources.get(next.fetch_add(1, Ordering::Relaxed))
+                                {
+                                    std::fs::copy(
+                                        path,
+                                        destination.join(path.file_name().unwrap()),
+                                    )
+                                    .expect("candidate copy");
+                                }
+                            });
+                        }
+                    });
+                }
+                let elapsed = started.elapsed();
+                assert_eq!(
+                    std::fs::read_dir(&destination).unwrap().count(),
+                    sources.len()
+                );
+                for path in &sources {
+                    let copied = destination.join(path.file_name().unwrap());
+                    assert_eq!(
+                        std::fs::metadata(copied).unwrap().len(),
+                        (shard.len() * blocks) as u64
+                    );
+                }
+                println!(
+                    "workload={workload} mode={mode} files={items} bytes={} elapsed_ms={}",
+                    items * blocks * shard.len(),
+                    elapsed.as_millis()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn repeated_keep_both_copy_creates_file_1_then_file_2_without_overwrite() {
         let _apartment = crate::sta::ApartmentGuard::initialize().expect("STA");
         let fixture = tempfile::tempdir().expect("fixture");
