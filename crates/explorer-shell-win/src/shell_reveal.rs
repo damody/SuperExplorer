@@ -9,7 +9,10 @@ use std::{
     collections::HashMap,
     ffi::c_void,
     io::Read as _,
-    os::windows::ffi::{OsStrExt, OsStringExt},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
+    },
     path::{Path, PathBuf},
     ptr,
     sync::{
@@ -22,8 +25,8 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, HWND, SHANDLE_PTR,
-            VARIANT_BOOL, VARIANT_TRUE,
+            E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, HANDLE, HWND, SHANDLE_PTR,
+            VARIANT_BOOL, VARIANT_TRUE, WAIT_FAILED, WAIT_OBJECT_0,
         },
         Storage::FileSystem::{FILE_TYPE_PIPE, GetDriveTypeW, GetFileType},
         System::{
@@ -34,8 +37,8 @@ use windows::{
             Console::{GetStdHandle, STD_INPUT_HANDLE},
             Ole::IOleWindow_Impl,
             Threading::{
-                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-                QueryFullProcessImageNameW,
+                CreateEventW, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
+                PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent,
             },
             Variant::{InitVariantFromBuffer, VARIANT},
         },
@@ -99,11 +102,14 @@ pub fn run_download_reveal_resident(folder: Option<PathBuf>) -> Result<()> {
     let result = (|| {
         let stopped = Arc::new(AtomicBool::new(false));
         let monitor = Arc::clone(&stopped);
+        let wake = Arc::new(create_wake_event()?);
+        let monitor_wake = Arc::clone(&wake);
         std::thread::Builder::new()
             .name("superexplorer-reveal-lifecycle".into())
             .spawn(move || {
                 let _ = std::io::stdin().read(&mut [0_u8]);
                 monitor.store(true, Ordering::Release);
+                let _ = signal_wake_event(&monitor_wake);
             })
             .map_err(|_| E_FAIL)?;
         let callback_lifecycle = Arc::clone(&stopped);
@@ -127,8 +133,7 @@ pub fn run_download_reveal_resident(folder: Option<PathBuf>) -> Result<()> {
         let _registration = Registration::open(window.0 as usize as u64, folder, callback)?;
         while !stopped.load(Ordering::Acquire) {
             dispatch_pending_messages();
-            let _ =
-                unsafe { MsgWaitForMultipleObjectsEx(None, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+            wait_for_wake_event_or_messages(&wake)?;
         }
         Ok(())
     })();
@@ -221,8 +226,8 @@ impl ShellRevealWindow {
             return;
         }
         *current = folder.clone();
-        if let Some(sender) = registrar() {
-            let _ = sender.send(Update {
+        if let Some(registrar) = registrar() {
+            registrar.update(Update {
                 hwnd: self.hwnd,
                 folder,
                 callback: Arc::clone(&self.callback),
@@ -243,22 +248,37 @@ struct Update {
     callback: RevealCallback,
 }
 
-static REGISTRAR: OnceLock<Option<mpsc::Sender<Update>>> = OnceLock::new();
+struct Registrar {
+    sender: mpsc::Sender<Update>,
+    wake: Arc<OwnedHandle>,
+}
 
-fn registrar() -> Option<&'static mpsc::Sender<Update>> {
+impl Registrar {
+    fn update(&self, update: Update) {
+        if self.sender.send(update).is_ok() {
+            let _ = signal_wake_event(&self.wake);
+        }
+    }
+}
+
+static REGISTRAR: OnceLock<Option<Registrar>> = OnceLock::new();
+
+fn registrar() -> Option<&'static Registrar> {
     REGISTRAR
         .get_or_init(|| {
             let (sender, receiver) = mpsc::channel();
+            let wake = Arc::new(create_wake_event().ok()?);
+            let registrar_wake = Arc::clone(&wake);
             std::thread::Builder::new()
                 .name("superexplorer-shell-reveal".into())
-                .spawn(move || run_registrar(receiver))
+                .spawn(move || run_registrar(receiver, &registrar_wake))
                 .ok()?;
-            Some(sender)
+            Some(Registrar { sender, wake })
         })
         .as_ref()
 }
 
-fn run_registrar(receiver: mpsc::Receiver<Update>) {
+fn run_registrar(receiver: mpsc::Receiver<Update>, wake: &OwnedHandle) {
     let Ok(_apartment) = crate::sta::ApartmentGuard::initialize() else {
         return;
     };
@@ -285,8 +305,33 @@ fn run_registrar(receiver: mpsc::Receiver<Update>) {
             }
         }
         registrations.retain(|hwnd, _| unsafe { IsWindow(Some(window_handle(*hwnd))) }.as_bool());
-        let _ = unsafe { MsgWaitForMultipleObjectsEx(None, 25, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+        if let Err(error) = wait_for_wake_event_or_messages(wake) {
+            tracing::debug!(%error, "Shell reveal registrar could not wait for updates");
+            return;
+        }
     }
+}
+
+fn create_wake_event() -> Result<OwnedHandle> {
+    // A signal sent before the consumer waits stays pending until its next wake.
+    let handle = unsafe { CreateEventW(None, false, false, None)? };
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
+}
+
+fn signal_wake_event(event: &OwnedHandle) -> Result<()> {
+    unsafe { SetEvent(HANDLE(event.as_raw_handle())) }
+}
+
+fn wait_for_wake_event_or_messages(event: &OwnedHandle) -> Result<()> {
+    let handles = [HANDLE(event.as_raw_handle())];
+    let outcome = unsafe {
+        MsgWaitForMultipleObjectsEx(Some(&handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+    };
+    if outcome == WAIT_FAILED {
+        return Err(windows::core::Error::from_win32());
+    }
+    debug_assert!(outcome == WAIT_OBJECT_0 || outcome.0 == WAIT_OBJECT_0.0 + 1);
+    Ok(())
 }
 
 fn dispatch_pending_messages() {
@@ -811,8 +856,12 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let first = temporary.path().join("first");
         let second = temporary.path().join("下載 資料");
+        let navigated = temporary.path().join("navigated");
         std::fs::create_dir(&first).unwrap();
         std::fs::create_dir(&second).unwrap();
+        std::fs::create_dir(&navigated).unwrap();
+        let first_file = first.join("previous.txt");
+        std::fs::write(&first_file, "previous folder fixture").unwrap();
         let file = second.join("報告 å.txt");
         std::fs::write(&file, "fixture").unwrap();
         let first_window = TestWindow::new();
@@ -860,6 +909,11 @@ mod tests {
             &second,
             &file,
         ));
+
+        first_registration.set_folder(Some(&navigated));
+        wait_for_registration(&navigated, first_window.id());
+        assert!(!reveal_in_open_application(&executable, &first, &first_file));
+        wait_for_registration(&second, second_window.id());
     }
 
     #[test]
