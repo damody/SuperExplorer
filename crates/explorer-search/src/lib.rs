@@ -15,6 +15,7 @@
 )]
 
 mod address;
+mod content;
 mod engine;
 mod listing;
 mod local_index;
@@ -22,6 +23,7 @@ pub use listing::{ListingEntry, execute_listing_search, search_listing};
 mod parser;
 
 pub use address::{AddressParseError, parse_address};
+pub use content::{ContentMatch, ContentQuery};
 pub use engine::{
     BackendDiagnostic, DedupeStore, FallbackConfig, SearchBatch, SearchHit, SearchMetrics,
     SearchOutcome, SearchRequest, SearchSource, SearchSourceState, matches_path, search_filesystem,

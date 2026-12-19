@@ -29,6 +29,8 @@ use windows::{
     core::HSTRING,
 };
 
+mod content;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[allow(dead_code, reason = "retained as a WindowsIndex compatibility oracle")]
 pub(crate) enum IndexAvailability {
@@ -72,26 +74,11 @@ fn indexable_volume_letter(
 }
 
 fn indexable_drive_letter(path: &Path) -> Option<char> {
-    use std::os::windows::ffi::OsStrExt as _;
-    use windows::{
-        Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW},
-        core::PCWSTR,
-    };
+    use windows::{Win32::Storage::FileSystem::GetVolumeInformationW, core::PCWSTR};
     let requested = explorer_mft::volume_drive_letter(path)?;
-    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut volume = vec![0_u16; 32_768];
+    let (volume, drive_type) = local_volume_root(path)?;
     let mut filesystem = [0_u16; 32];
-    // SAFETY: the input is NUL-terminated and both output buffers remain live for each call.
-    unsafe {
-        GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut volume).ok()?;
-    }
-    // Reject redirected/offline drives before asking their server for volume metadata.
-    // SAFETY: the successful call above wrote a NUL-terminated root into this live buffer.
-    let drive_type = unsafe { GetDriveTypeW(PCWSTR(volume.as_ptr())) };
-    if !matches!(drive_type, 2 | 3) {
-        return None;
-    }
-    // SAFETY: the root and writable filesystem-name buffer remain live for the call.
+    // SAFETY: the root spans a NUL-terminated buffer and the filesystem buffer is writable.
     unsafe {
         GetVolumeInformationW(
             PCWSTR(volume.as_ptr()),
@@ -103,19 +90,41 @@ fn indexable_drive_letter(path: &Path) -> Option<char> {
         )
         .ok()?;
     }
-    let decode = |value: &[u16]| {
-        String::from_utf16_lossy(
-            &value[..value
-                .iter()
-                .position(|unit| *unit == 0)
-                .unwrap_or(value.len())],
-        )
-    };
     indexable_volume_letter(
         requested,
-        &decode(&volume),
-        &decode(&filesystem),
+        &decode_wide(&volume),
+        &decode_wide(&filesystem),
         drive_type,
+    )
+}
+
+fn local_volume_root(path: &Path) -> Option<(Vec<u16>, u32)> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::{
+        Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW},
+        core::PCWSTR,
+    };
+    if explorer_model::network_unc_parts(path).is_some() {
+        return None;
+    }
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut volume = vec![0_u16; 32_768];
+    // SAFETY: the input is NUL-terminated and the output remains live for the call.
+    unsafe {
+        GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut volume).ok()?;
+    }
+    // Reject redirected/offline drives before asking their server for volume metadata.
+    // SAFETY: the successful call above wrote a NUL-terminated root into this live buffer.
+    let drive_type = unsafe { GetDriveTypeW(PCWSTR(volume.as_ptr())) };
+    matches!(drive_type, 2 | 3).then_some((volume, drive_type))
+}
+
+fn decode_wide(value: &[u16]) -> String {
+    String::from_utf16_lossy(
+        &value[..value
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(value.len())],
     )
 }
 
@@ -127,7 +136,7 @@ pub(crate) fn execute_with_terminals<P: RequiredTerminalPublisher>(
     events: &SyncSender<ExplorerEvent>,
     terminals: &P,
 ) -> Result<(), ExplorerError> {
-    let expression = parse(input.as_str()).map_err(|error| {
+    let query_error = |error: explorer_search::ParseError| {
         ExplorerError::new(
             ExplorerErrorKind::Input,
             "parse search query",
@@ -135,10 +144,24 @@ pub(crate) fn execute_with_terminals<P: RequiredTerminalPublisher>(
             format!("搜尋條件有誤：{}", error.message),
             error.to_string(),
         )
-    })?;
+    };
+    enum Query {
+        Names(Expr),
+        Content(explorer_search::ContentQuery),
+    }
+    let query = match explorer_search::ContentQuery::parse(input.as_str()).map_err(query_error)? {
+        Some(query) => Query::Content(query),
+        None => Query::Names(parse(input.as_str()).map_err(query_error)?),
+    };
     let Some(root) = location.path() else {
+        let Query::Names(expression) = query else {
+            return Err(content::local_scope_error());
+        };
         return execute_namespace_search(context, location, expression, events, terminals);
     };
+    if matches!(&query, Query::Content(_)) && local_volume_root(root).is_none() {
+        return Err(content::local_scope_error());
+    }
     let availability = probe_search_engine_availability(location);
     let engine = availability.resolve(engine);
     if !availability.support(engine).is_available() {
@@ -160,6 +183,12 @@ pub(crate) fn execute_with_terminals<P: RequiredTerminalPublisher>(
         });
         return Ok(());
     }
+    let expression = match query {
+        Query::Names(expression) => expression,
+        Query::Content(query) => {
+            return content::execute(context, root, engine, &query, events, terminals);
+        }
+    };
 
     match engine {
         SearchEnginePreference::Everything => {
@@ -456,23 +485,7 @@ fn execute_mft_only<P: RequiredTerminalPublisher>(
         None,
     )?;
     let outcome = match search_mft_entries(context, root, expression, events, |visitor| {
-        let letter = indexable_drive_letter(root)
-            .ok_or_else(|| "MFT search requires a local drive-letter path".to_owned())?;
-        let volume_root = PathBuf::from(format!("{letter}:\\"));
-        let serial = explorer_mft::mft_size_map::volume_serial_number(root)?;
-        if serial != explorer_mft::mft_size_map::volume_serial_number(&volume_root)? {
-            return Err("MFT search root resolves to a different volume".to_owned());
-        }
-        let reference = explorer_mft::mft_size_map::file_reference_number(root)?;
-        let cancellation = context.cancellation.clone();
-        explorer_mft::mft_sqlite::MftSqliteStoreV1::visit_search_subtree(
-            &explorer_mft::mft_sqlite_path(letter),
-            &explorer_mft::mft_index_cache_root(),
-            serial,
-            reference,
-            move || cancellation.is_cancelled(),
-            visitor,
-        )
+        visit_mft_candidates(context, root, visitor)
     }) {
         Ok(outcome) => outcome,
         Err(detail) => {
@@ -558,6 +571,30 @@ fn execute_mft_only<P: RequiredTerminalPublisher>(
                 "terminal result could not be delivered",
             )
         })
+}
+
+fn visit_mft_candidates(
+    context: &RequestContext,
+    root: &Path,
+    visitor: impl FnMut(explorer_mft::mft_sqlite::MftSearchEntry<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let letter = indexable_drive_letter(root)
+        .ok_or_else(|| "MFT search requires a local drive-letter path".to_owned())?;
+    let volume_root = PathBuf::from(format!("{letter}:\\"));
+    let serial = explorer_mft::mft_size_map::volume_serial_number(root)?;
+    if serial != explorer_mft::mft_size_map::volume_serial_number(&volume_root)? {
+        return Err("MFT search root resolves to a different volume".to_owned());
+    }
+    let reference = explorer_mft::mft_size_map::file_reference_number(root)?;
+    let cancellation = context.cancellation.clone();
+    explorer_mft::mft_sqlite::MftSqliteStoreV1::visit_search_subtree(
+        &explorer_mft::mft_sqlite_path(letter),
+        &explorer_mft::mft_index_cache_root(),
+        serial,
+        reference,
+        move || cancellation.is_cancelled(),
+        visitor,
+    )
 }
 
 fn search_mft_entries(
@@ -693,11 +730,39 @@ enum EverythingWorkerEvent {
 }
 
 fn run_everything_bounded(
-    mut provider: crate::everything::EverythingProvider,
+    provider: crate::everything::EverythingProvider,
     root: &Path,
     expression: &Expr,
     context: &RequestContext,
     events: &SyncSender<ExplorerEvent>,
+) -> Result<usize, String> {
+    visit_everything_candidates(provider, root, expression, context, false, |mut entries| {
+        for entry in &mut entries {
+            if let Some(path) = entry.location.path() {
+                let bytes = crate::navigation::filesystem_identity(path, entry.is_container)
+                    .unwrap_or_else(|_| crate::navigation::fallback_filesystem_identity(path));
+                if let Some(id) = explorer_model::ShellItemId::from_provider_bytes(bytes) {
+                    entry.id = id;
+                }
+            }
+        }
+        events
+            .send(ExplorerEvent::SearchBatch {
+                context: context.clone(),
+                source: SearchBackend::Everything,
+                entries,
+            })
+            .map_err(|_| "result channel closed".to_owned())
+    })
+}
+
+fn visit_everything_candidates(
+    mut provider: crate::everything::EverythingProvider,
+    root: &Path,
+    expression: &Expr,
+    context: &RequestContext,
+    pause_deadline_while_delivering: bool,
+    mut visit: impl FnMut(Vec<explorer_model::FileEntry>) -> Result<(), String>,
 ) -> Result<usize, String> {
     const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
     const POLL: Duration = Duration::from_millis(50);
@@ -718,7 +783,7 @@ fn run_everything_bounded(
             let _ = sender.send(EverythingWorkerEvent::Finished(result));
         })
         .map_err(|error| format!("Everything worker unavailable: {error}"))?;
-    let deadline = Instant::now() + QUERY_TIMEOUT;
+    let mut deadline = Instant::now() + QUERY_TIMEOUT;
     let mut delivered = 0usize;
     loop {
         if cancellation.is_cancelled() {
@@ -729,30 +794,16 @@ fn run_everything_bounded(
             return Err("Everything IPC query timed out".to_owned());
         }
         match receiver.recv_timeout(POLL.min(deadline.saturating_duration_since(now))) {
-            Ok(EverythingWorkerEvent::Batch(mut entries)) => {
+            Ok(EverythingWorkerEvent::Batch(entries)) => {
                 if cancellation.is_cancelled() {
                     return Err("cancelled".to_owned());
                 }
                 delivered = delivered.saturating_add(entries.len());
-                for entry in &mut entries {
-                    if let Some(path) = entry.location.path() {
-                        let bytes =
-                            crate::navigation::filesystem_identity(path, entry.is_container)
-                                .unwrap_or_else(|_| {
-                                    crate::navigation::fallback_filesystem_identity(path)
-                                });
-                        if let Some(id) = explorer_model::ShellItemId::from_provider_bytes(bytes) {
-                            entry.id = id;
-                        }
-                    }
+                let delivery_started = Instant::now();
+                visit(entries)?;
+                if pause_deadline_while_delivering {
+                    deadline += delivery_started.elapsed();
                 }
-                events
-                    .send(ExplorerEvent::SearchBatch {
-                        context: context.clone(),
-                        source: SearchBackend::Everything,
-                        entries,
-                    })
-                    .map_err(|_| "result channel closed".to_owned())?;
             }
             Ok(EverythingWorkerEvent::Finished(result)) => {
                 return result.map(|()| delivered);
@@ -1169,6 +1220,48 @@ mod tests {
             }
         }
         assert_eq!(names, ["報告.txt"]);
+    }
+
+    #[test]
+    fn text_search_reads_contents_through_the_normal_search_entry_point() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("other.txt");
+        std::fs::write(&target, "包含 Café 會議的檔案").unwrap();
+        std::fs::write(root.path().join("café 會議.txt"), "different text").unwrap();
+        let oversized = std::fs::File::create(root.path().join("large.txt")).unwrap();
+        oversized.set_len(9 * 1024 * 1024).unwrap();
+        let context = RequestContext::new(
+            explorer_model::TabId::new(),
+            explorer_model::Generation::new(1),
+        );
+        let (events, receiver) = mpsc::sync_channel(16);
+        execute_with_terminals(
+            &context,
+            &LocationDescriptor::FileSystem(root.path().to_path_buf()),
+            &SearchInput::new(r#"text:"CAFÉ 會議""#),
+            SearchEnginePreference::FileEnumeration,
+            &events,
+            &events,
+        )
+        .unwrap();
+        let results: Vec<_> = receiver.try_iter().collect();
+        let entries: Vec<_> = results
+            .iter()
+            .filter_map(|event| match event {
+                ExplorerEvent::SearchBatch { entries, .. } => Some(entries),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].location.path(), Some(target.as_path()));
+        assert!(matches!(
+            results.last(),
+            Some(ExplorerEvent::SearchFinished {
+                outcome: SearchTerminal::Partial(_),
+                ..
+            })
+        ));
     }
 
     #[test]
