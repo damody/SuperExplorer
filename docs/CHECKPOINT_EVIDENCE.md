@@ -1,5 +1,11 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 安裝失敗時回復新增的通知套件憑證信任
+
+- SuperDesktop 安裝或升級失敗後，已成功回復套件登錄時，會撤除本次新增的通知套件憑證信任。安裝之前已存在的信任會保留。套件登錄回復失敗時會保留信任與可用的檔案備份，供後續復原。 [Windows PowerShell 憑證提供者](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/about/about_certificate_provider)
+- Windows PowerShell 5.1 與 PowerShell 7 各通過 14 項隔離案例，包括簽章驗證失敗、檔案被鎖定、首次部署失敗、升級回復及信任撤除失敗。套件部署與憑證存放區使用替身，安裝檔案的備份與還原使用實際檔案。另有 12 項 NSIS 元件選擇案例與 22 項 Shell 安裝器和 Guardian 測試通過。
+- 獨立與合併安裝器均以 NSIS `/WX` 封裝，取出的回復腳本 SHA-256 與原始碼一致。用合併安裝器取出的程式執行 Shell 接管預檢及 Guardian 探測，確認未修改目前使用者的 Shell 值或建立回復檔。實際的 MSIX 部署、憑證存放區回復與重啟接管仍待在隔離 Windows 實測。紀錄位於 `SuperDesktop/target/installer-trust-rollback-f103b1dea6b84d9abdfc732c5fa686ca`。
+
 ## 2026-12-20 移除螢幕時關閉工作列的浮動面板
 
 - 工作列與螢幕解除連結時，會關閉該工作列開啟的開始選單、視窗預覽、跳躍清單、工作檢視、通知溢出及系統浮動面板。開始選單關閉前仍會儲存已調整的尺寸。集中設定視窗可繼續操作。
