@@ -1,5 +1,12 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 共用捷徑資料的開始選單資源量測
+
+- `measure-start-preview-footprint.ps1` 可用 `-FixtureShortcutCount` 為每輪預覽建立相同數量的傳統捷徑，分放在隔離的使用者及共用目錄。SuperDesktop 的報告會列出開始選單關閉、開啟、再關閉三個階段，以及後兩個階段相對於第一階段的私有記憶體 P95 差值。各輪若遇到錯誤會保存已取得的資料，報告會標記測試未完成。
+- WinRust v0.8.7 的 `topbar --preview start` 只開啟開始面板。內建試用會啟動一般工作列流程，會變更 Windows 工作列的顯示和桌面工作區。完整工作列的同模式量測仍須在獨立 Windows 工作階段執行。 [WinRust v0.8.7 工作列啟動路徑](https://github.com/Lemxy/WinRust/blob/v0.8.7/plugins/topbar/src/main.rs) [WinRust 試用流程](https://github.com/Lemxy/WinRust/blob/v0.8.7/src/install/trial.rs)
+- Windows 11 私有桌面以 24 個測試捷徑交錯比較，每階段暖機後取樣 6 次。SuperDesktop 三個程序的私有記憶體 P95 開啟前為 106.40–106.57 MiB，開啟後為 127.22–127.76 MiB。WinRust 的獨立開始面板兩輪為一個程序、15.52 與 16.62 MiB，取樣間未量到 CPU 增量。其中一輪首次啟動的結束碼為 `0xC0000005`，重試成功。原始資料位於 `target/shared-start-footprint-1797776542136/final`。
+- SuperDesktop 開啟後增加 20.64–21.36 MiB，再關閉後比開啟前多 18.04–18.41 MiB。三階段都只觀察到桌面介面、通知區主機和系統狀態主機，測試未發出檔案搜尋。最終四輪均完成，Windows Shell 登錄值和 Explorer 程序比對通過。較早的 12 次取樣測試曾超出測試程序的生命週期，該報告保留已完成的取樣和錯誤。
+
 ## 2026-12-20 開始選單重用分類卡片的預覽索引
 
 - 開始選單只在應用程式目錄換新時整理各分類的總數和排序最前的三個預覽。重繪時直接讀取這些索引，分類清單仍能開啟全部項目。圖示查詢借用畫面已有的搜尋結果，首頁及清單共用本次繪製的圖示查詢結果，減少複製。
