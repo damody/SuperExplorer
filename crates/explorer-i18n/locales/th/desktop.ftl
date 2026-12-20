@@ -1,4 +1,6 @@
 # SuperDesktop flyouts and taskbar settings.
+desktop-network-settings = การตั้งค่าเครือข่าย
+desktop-power-settings = การตั้งค่าพลังงาน
 
 desktop-input-languages = ภาษาป้อนเข้า
 

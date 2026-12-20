@@ -1,4 +1,6 @@
 # SuperDesktop flyouts and taskbar settings.
+desktop-network-settings = Hálózati beállítások
+desktop-power-settings = Energiagazdálkodási beállítások
 
 desktop-input-languages = Beviteli nyelvek
 

@@ -1,4 +1,6 @@
 # SuperDesktop flyouts and taskbar settings.
+desktop-network-settings = 網路設定
+desktop-power-settings = 電源設定
 
 desktop-input-languages = 輸入法與鍵盤配置
 desktop-volume = 音量

@@ -1,4 +1,6 @@
 # SuperDesktop flyouts and taskbar settings.
+desktop-network-settings = Netzwerkeinstellungen
+desktop-power-settings = Energieeinstellungen
 
 desktop-input-languages = Eingabesprachen
 

@@ -198,6 +198,20 @@ fn process_memory_summary_resolves_in_each_locale() {
     }
 }
 
+#[test]
+fn network_and_power_settings_have_distinct_names_in_each_locale() {
+    for locale in AppLocale::ALL {
+        let path = locales_root().join(locale.bcp47()).join("desktop.ftl");
+        let source = fs::read_to_string(path).expect("desktop catalog");
+        let ids = message_ids(&source);
+        let catalog = Catalog::new(locale);
+        let network = "desktop-network-settings";
+        let power = "desktop-power-settings";
+        assert!(ids.contains(network) && ids.contains(power), "{}", locale.bcp47());
+        assert_ne!(catalog.t(network), catalog.t(power), "{}", locale.bcp47());
+    }
+}
+
 fn copy_items(locale: AppLocale, count: i64) -> String {
     let catalog = Catalog::new(locale);
     let mut args = FluentArgs::new();

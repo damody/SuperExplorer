@@ -1,4 +1,6 @@
 # SuperDesktop flyouts and taskbar settings.
+desktop-network-settings = Ağ ayarları
+desktop-power-settings = Güç ayarları
 
 desktop-input-languages = Giriş dilleri
 
