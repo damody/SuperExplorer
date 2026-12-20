@@ -1,5 +1,10 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 從磁碟用量在 SuperExplorer 開啟根目錄
+
+- Windows 11 私有桌面從工作列右鍵開啟「系統效能」，進入「磁碟用量」後分別點擊 C 槽和 D 槽的開啟按鈕。隔離的 SuperExplorer 子程序各自顯示預期的根目錄項目，結束後的工作階段記錄也逐一確認為所選根目錄。驗證只讀取兩個磁碟的根目錄，測試設定與記錄皆寫入獨立目錄。
+- `SuperDesktop/scripts/verify-disk-usage-handoff.ps1` 可用指定的 SuperExplorer 執行檔及磁碟重跑這條流程。Explorer bridge、Windows 平台、工作列介面與桌面程式共 374 項測試通過。兩次實測使用相同的 SuperExplorer release 產物，雜湊與紀錄位於 `SuperDesktop/target/disk-usage-handoff-b170258bbc52480abb462b9c695f29c6`。
+
 ## 2026-12-20 程序記憶體顯示私有配置合計
 
 - 「程序記憶體」依目前選取的範圍顯示私有配置合計及成功讀取的程序數。相關程序沿用執行檔名稱篩選，會包含各個正在執行的實例。無法讀取的程序仍列出，只有已讀取的私有配置計入合計。各列仍分別顯示私有配置及工作集。 [Windows 程序記憶體計數器](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex)
