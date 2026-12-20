@@ -1,5 +1,10 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 CPU 量測納入新程序首次取樣前的時間
+
+- 程序樹取樣器若確認新程序在上一筆取樣後啟動，會將該程序第一次讀到的 CPU 時間計入本期。隔離測試在建立基準後啟動耗用 CPU 的子程序。舊版第一筆子程序 CPU 是 0 ms，新版記錄 671.875 ms。兩筆取樣間已結束的程序仍無法取得終止前的 CPU 計數。驗證結果位於 `SuperDesktop/target/process-tree-first-sample-1797763416866`。
+- 重新交錯量測 SuperDesktop 和 WinRust v0.8.7 的隔離預覽。SuperDesktop 兩輪皆完成，開始選單關閉與開啟的私有記憶體 P95 分別為 106.77–107.03 MiB 及 127.94–130.53 MiB，皆為三個程序。同兩階段的平均 CPU 分別為單一邏輯核心的 5.28–6.01% 及 5.45–6.15%。WinRust 的獨立開始選單完成一輪，私有記憶體 P95 為 21.74 MiB，只有一個程序，取樣期間未量到 CPU 增量。另一輪三次皆以 `0xC0000005` 結束，完整工作列的同模式比較仍待實機驗收。紀錄位於 `SuperDesktop/target/paired-start-current-sampler-1797763433871`。
+
 ## 2026-12-20 自訂 Cargo 輸出目錄與安裝器唯讀預檢
 
 - SuperDesktop 封裝腳本向 Cargo 取得工作區的實際輸出目錄，避免使用自訂 `CARGO_TARGET_DIR` 時打包到預設路徑的舊執行檔。從 SuperExplorer 根目錄傳入相對 `CARGO_TARGET_DIR` 重建 release。封裝清單的 12 個執行檔均與各自來源的 SHA-256 一致。
