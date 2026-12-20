@@ -1,5 +1,11 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 從開始搜尋定位並選取檔案
+
+- `verify-start-folder-handoff.ps1 -VerifyReveal` 加測開始搜尋結果的右鍵「開啟檔案路徑」。Windows 11 私有桌面使用 SuperExplorer 工作樹的 debug 建置，驗證啟動橋接開啟包含中文、重音字母、空格、括號與表情符號的目標。檔案清單同時顯示對照檔，UI Automation 驗證只選取指定的檔案。
+- 這輪使用獨立設定及冷啟動程序，並複驗從開始搜尋直接開啟兩個資料夾。已開啟視窗的瀏覽器下載定位另有先前的原生測試紀錄。
+- 啟動橋接的 Unicode 路徑參數測試與 SuperExplorer 的兩項選檔命令解析測試通過。隔離結果及執行檔 SHA-256 位於 `SuperDesktop/target/start-file-reveal-5260a6209e184a49b8d6d51f1645489c`。
+
 ## 2026-12-20 從開始搜尋開啟真實 SuperExplorer 視窗
 
 - Windows 11 私有桌面透過開始按鈕輸入並選擇「下載」及「專案 å & [文件]」。正式啟動橋接各自啟動一個 SuperExplorer 測試程序，實際看到兩個資料夾內不同的測試檔案列，包含中文、重音字母和表情符號。測試確認視窗屬於橋接啟動的程序。
