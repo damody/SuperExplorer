@@ -1,5 +1,11 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 顯示器與睡眠恢復通知直接喚醒工作列
+
+- Windows 的顯示器、工作區、校時和睡眠恢復通知會直接喚醒工作列。重複通知合併處理。睡眠恢復會重新列舉顯示器及視窗、重新取樣時鐘，並要求通知和系統狀態主機更新。
+- Windows 11 私有桌面只向測試工作列送出恢復訊息，依舊、新、新、舊各六次。舊版收到訊息至處理的中位數為 46 ms，最長 139 ms。新版中位數低於 1 ms 的量測解析度，最長 31 ms。新版 12 次都完成顯示器列舉、時鐘重新取樣，並於 28–60 ms 收到新的系統狀態回覆。
+- 238 項單元測試、release 建置、視窗遮蔽與關閉，以及模擬第二螢幕移除和重接均通過。記錄位於 `SuperDesktop/target/taskbar-resume-wake-1797752746450-*`。實體睡眠恢復與顯示器熱插拔仍待互動桌面驗收。
+
 ## 2026-12-20 瀏覽器下載交接的 SuperExplorer 冷啟動驗證
 
 - `scripts/verify-browser-download-reveal.py --explorer <SuperExplorer.exe> --cold-window` 會在按下「在資料夾中顯示」之前確認專用的 SuperExplorer 執行檔尚未啟動。交接後以執行檔路徑找到新程序，確認視窗顯示本次下載資料夾，並透過 Windows UI Automation 確認選中 Unicode 下載檔。
