@@ -1,5 +1,11 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 開始選單在同一輪圖示載入期間沿用 Windows Shell apartment
+
+- 開始選單背景載入一批圖示時，用一個同步範圍保留該執行緒的 COM apartment。各項圖示仍由原有的 Windows Shell 查詢取得，沿用個別捷徑的圖示、覆疊及封裝應用程式圖示。批次結束時會釋出該範圍的 COM 參照。 [Microsoft 的 CoInitializeEx 文件](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex) [Windows Shell 的圖示查詢](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shgetfileinfow)
+- Windows 11 私有桌面使用相同背景主機與 24 個測試捷徑，以只載入圖示的診斷模式依舊、新、新、舊量測。從排入第一批到 28 個顯示項目的圖示備妥，舊版為 1,195、700 ms，新版為 951、681 ms。兩版區間有交集。關閉五秒後的私有記憶體 P95 分別為 111.23–111.32 MiB 與 111.53–111.71 MiB。原始資料位於 `target/start-shell-icon-apartment-1797780143082`。
+- 開始選單兩輪暖開首繪中位數從舊版的 15、21 ms 到新版的 20、19 ms。384 項 Windows 平台、桌面程式及工作列測試和 release 建置通過，5 項既有測試略過。另以相同目標、不同圖示位置的兩個 Unicode 捷徑確認個別與批次取得的 32×32 RGBA 像素相同。96 個捷徑的實際捲軸複驗中，首屏請求 11 個圖示，拖曳後追加 31 個。
+
 ## 2026-12-20 DirectX 為小圖示配置較小的第一張彩色貼圖頁
 
 - 彩色圖示的第一張 DirectX atlas 在第一個項目放得下時使用 512×512。後續頁面及較大的圖像沿用原有配置。四位元組像素的 512×512 表面需要 1 MiB，原先的 1024×1024 表面需要 4 MiB。 [Microsoft 的 Direct3D 11 資源限制](https://learn.microsoft.com/en-us/windows/win32/direct3d11/overviews-direct3d-11-resources-limits)
