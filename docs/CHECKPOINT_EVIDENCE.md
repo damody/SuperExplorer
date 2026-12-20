@@ -1,5 +1,11 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 開始選單的圖示批次重用 GDI 暫存點陣圖
+
+- 同一批、同尺寸的 Windows 圖示共用一張 GDI 暫存點陣圖和裝置內容。每次繪製前清除舊像素，等待 GDI 完成後再取出獨立的 RGBA 資料，批次結束即釋出資源。 [Microsoft 的 CreateDIBSection 文件](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-createdibsection)
+- Windows 11 私有桌面沿用相同背景主機及 24 個測試捷徑，以只載入圖示的模式依舊、新、新、舊交錯測試。28 個圖示備妥時間由舊版的 806、802 ms 到新版的 714、724 ms。開啟時的私有記憶體 P95 舊版為 117.89–118.20 MiB，新版為 117.36–118.01 MiB。關閉五秒後分別為 110.87–111.59 MiB 與 110.71–110.79 MiB。本輪主要觀察到圖示備妥時間縮短。原始紀錄位於 `target/start-icon-dib-batch-1797780743428`。
+- 開始按鈕另以同樣順序各量測十次。暖開首繪中位數舊版為 24、24 ms，新版為 22、23 ms。各輪最慢分別為 31、29 ms 與 33、33 ms。385 項 Windows 測試及 release 建置通過，5 項既有測試略過。像素測試交錯繪製兩個不同的圖示，確認與各自獨立繪製的結果一致，並核對換尺寸及批次後的 GDI 物件數。96 個捷徑的捲軸複驗中，首屏請求 11 個圖示，拖曳後追加 31 個。
+
 ## 2026-12-20 開始選單在同一輪圖示載入期間沿用 Windows Shell apartment
 
 - 開始選單背景載入一批圖示時，用一個同步範圍保留該執行緒的 COM apartment。各項圖示仍由原有的 Windows Shell 查詢取得，沿用個別捷徑的圖示、覆疊及封裝應用程式圖示。批次結束時會釋出該範圍的 COM 參照。 [Microsoft 的 CoInitializeEx 文件](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex) [Windows Shell 的圖示查詢](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shgetfileinfow)
