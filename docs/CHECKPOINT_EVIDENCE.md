@@ -1,5 +1,10 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 從工作列右鍵開啟集中設定
+
+- Windows 11 私有桌面右鍵點擊實際工作列空白區，從選單開啟「工作列設定」。在設定頁將搜尋從隱藏改為圖示，並關閉開始選單應用程式分類。新出現的搜尋圖示可立即開啟開始選單，原先顯示的「開發工具」分類已隱藏。
+- 使用同一隔離設定檔重開預覽，右鍵仍可開啟設定頁，兩項設定保留且繼續生效。137 項工作列介面與設定儲存單元測試通過。驗證腳本為 `SuperDesktop/scripts/verify-taskbar-settings-entry.ps1`，證據位於 `SuperDesktop/target/taskbar-settings-entry-405c081796d747bca5f0a22b74009158`。
+
 ## 2026-12-20 從開始搜尋定位並選取檔案
 
 - `verify-start-folder-handoff.ps1 -VerifyReveal` 加測開始搜尋結果的右鍵「開啟檔案路徑」。Windows 11 私有桌面使用 SuperExplorer 工作樹的 debug 建置，驗證啟動橋接開啟包含中文、重音字母、空格、括號與表情符號的目標。檔案清單同時顯示對照檔，UI Automation 驗證只選取指定的檔案。
