@@ -1,5 +1,11 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 開始搜尋交接可切回已有的 SuperExplorer 分頁
+
+- Windows 11 私有桌面從開始搜尋開啟下載資料夾，在同一 SuperExplorer 視窗開啟帶中文字、空格及符號的專案資料夾，再回到下載資料夾。最初一個分頁，開啟專案後為兩個，切回下載後仍為兩個。從開始搜尋對檔案使用「開啟檔案路徑」也在原視窗、原分頁選中檔案。UI Automation 核對視窗控制代碼、分頁數和選取項目，啟動記錄另核對實際的資料夾及選檔轉送。
+- `verify-start-folder-handoff.ps1 -VerifyReuse -VerifyReveal` 可重跑。帶 `uitest-support` 的自動關閉執行檔使用各輪各自的啟動及視窗存在標記，配合私有桌面和獨立設定檔驗證應用程式之間的實際交接。SuperExplorer 測試組建含原有工作樹編輯。此輪驗證開始選單交接，正式 Shell 接管仍有獨立驗收項目。
+- 一般冷啟動的下載、專案資料夾和檔案選取也通過複驗。Explorer bridge 有 16 項單元測試通過，一項需現有索引的測試保持略過。冷啟動與第一輪分頁重用紀錄位於 `SuperDesktop/target/start-warm-folder-handoff-1797761254313`，最終的資料夾及選檔複驗位於 `SuperDesktop/target/start-warm-folder-handoff-final-1797761326102`。
+
 ## 2026-12-20 隔離比較工作列兩種閒置備援間隔
 
 - 以同一份 SuperDesktop 原始碼建置兩個版本，只變更閒置預覽的間隔。兩版都使用相同的系統狀態、通知與工作列主機，並保留外觀、設定和視窗的事件喚醒。依 125、250、250、125 ms 的順序，在同一台 Windows 11 私有桌面交錯測試。

@@ -12,6 +12,26 @@ use windows::{
 
 const SESSION_MUTEX_NAME: &str = r"Local\SuperExplorer.LaunchSession.v1";
 
+// Auto-close fixtures can exercise repeated launches with separate markers.
+fn fixture_launch_scope() -> Option<String> {
+    #[cfg(feature = "uitest-support")]
+    {
+        std::env::var_os("EXPLORER_AUTO_CLOSE_MS")?;
+        let scope = std::env::var("SUPEREXPLORER_UITEST_LAUNCH_SCOPE").ok()?;
+        (scope.len() == 32 && scope.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(scope)
+    }
+    #[cfg(not(feature = "uitest-support"))]
+    None
+}
+
+fn scoped_mutex_name(base: &str) -> Vec<u16> {
+    let scoped = fixture_launch_scope().map(|scope| format!("{base}.{scope}"));
+    OsStr::new(scoped.as_deref().unwrap_or(base))
+        .encode_wide()
+        .chain(Some(0))
+        .collect()
+}
+
 /// Explicit navigation, Win+E and History requests must create their requested window.
 pub const fn should_activate_existing_window(repeated: bool, explicit_target: bool) -> bool {
     repeated && !explicit_target
@@ -149,7 +169,8 @@ impl LaunchKind {
         if diagnostics_console
             || plugin_dlls_present
             || std::env::var_os("EXPLORER_VISUAL_FIXTURE").is_some()
-            || std::env::var_os("EXPLORER_AUTO_CLOSE_MS").is_some()
+            || (std::env::var_os("EXPLORER_AUTO_CLOSE_MS").is_some()
+                && fixture_launch_scope().is_none())
             || std::env::var_os("SUPEREXPLORER_DISABLE_REPEATED_LAUNCH_DETECTION").is_some()
         {
             Self::Isolated
@@ -173,10 +194,7 @@ impl LaunchSession {
     /// Returns the Windows error reported when the named mutex cannot be opened
     /// or created.
     pub fn acquire() -> windows::core::Result<Self> {
-        let name = OsStr::new(SESSION_MUTEX_NAME)
-            .encode_wide()
-            .chain(Some(0))
-            .collect::<Vec<_>>();
+        let name = scoped_mutex_name(SESSION_MUTEX_NAME);
         // SAFETY: `name` is a live, NUL-terminated UTF-16 buffer for the duration
         // of the call. The default security descriptor and non-owning mutex mode
         // require no additional pointer lifetimes.
@@ -264,10 +282,7 @@ pub fn window_presence_held(window_id: u64) -> bool {
 }
 
 fn window_presence_name(window_id: u64) -> Vec<u16> {
-    OsStr::new(&format!(r"Local\SuperExplorer.Window.{window_id}"))
-        .encode_wide()
-        .chain(Some(0))
-        .collect()
+    scoped_mutex_name(&format!(r"Local\SuperExplorer.Window.{window_id}"))
 }
 
 impl Drop for LaunchSession {
