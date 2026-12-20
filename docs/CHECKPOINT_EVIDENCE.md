@@ -1,5 +1,11 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 自訂 Cargo 輸出目錄與安裝器唯讀預檢
+
+- SuperDesktop 封裝腳本向 Cargo 取得工作區的實際輸出目錄，避免使用自訂 `CARGO_TARGET_DIR` 時打包到預設路徑的舊執行檔。從 SuperExplorer 根目錄傳入相對 `CARGO_TARGET_DIR` 重建 release。封裝清單的 12 個執行檔均與各自來源的 SHA-256 一致。
+- 以該封裝的執行檔編譯獨立及合併 NSIS 測試安裝器。從每個安裝器取出的 7 個 SuperDesktop 執行檔和索引查詢程式均與封裝一致。SuperExplorer 使用已有且含本機編輯的測試組建；安裝器只用於封裝驗證。
+- Guardian 復原預檢通過。接管與解除接管均回傳 `dry_run`。預檢前後的 Winlogon Shell 值、型別及 Explorer 程序相同，隔離復原檔雜湊相同，且沒有建立鎖檔。正式安裝、升級、MSIX 部署及失敗後實際復原仍待驗收。紀錄位於 `target/installer-current-payload-1797762797269`。
+
 ## 2026-12-20 多視窗都沒有目的地時只新增一個分頁
 
 - Windows 11 私有桌面先開啟兩個 SuperExplorer 視窗，再從開始搜尋開啟兩邊都沒有的 Unicode 資料夾。既有的交接佇列先讓可能已開啟目的地的視窗領取，等候結束後才由其中一個視窗新增分頁。測試確認兩個原視窗都保留、合計只增加一個分頁，另一個視窗沒有收到重複的目的地。
