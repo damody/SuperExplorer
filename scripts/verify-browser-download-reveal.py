@@ -122,11 +122,11 @@ def close_fixture(process, window=None):
     process.wait(timeout=5)
 
 
-def start_window(executable, root, folder, background_tab=None):
+def start_window(executable, root, folder, background_tab=None, shared_state=None):
     profile = root / "profile"
     profile.mkdir(parents=True)
-    extension_state = root / "extension-state"
-    extension_state.mkdir()
+    extension_state = shared_state if shared_state is not None else root / "extension-state"
+    extension_state.mkdir(exist_ok=True)
     env = dict(
         os.environ,
         LOCALAPPDATA=str(profile),
@@ -212,6 +212,7 @@ def run(args):
     with ExitStack() as cleanup, ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
         target = other = initial = None
         hwnds = {}
+        shared_state = root / "shared-extension-state" if args.shared_extension_state else None
         if args.explorer:
             ctypes.windll.user32.GetForegroundWindow.restype = ctypes.c_void_p
             original_foreground = ctypes.windll.user32.GetForegroundWindow()
@@ -224,21 +225,32 @@ def run(args):
                 foreground_folder = root / "active Fixture"
                 foreground_folder.mkdir()
                 (foreground_folder / "active-window.txt").write_text("active tab", encoding="utf-8")
-                target = start_window(explorer, root / "target-window", foreground_folder, downloads)
+                target = start_window(explorer, root / "target-window", foreground_folder, downloads, shared_state)
             else:
-                target = start_window(explorer, root / "target-window", downloads)
+                target = start_window(explorer, root / "target-window", downloads, shared_state=shared_state)
             cleanup.callback(lambda: close_fixture(target, hwnds.get("targetWindow")))
-            other = start_window(explorer, root / "other-window", decoy)
+            other = start_window(explorer, root / "other-window", decoy, shared_state=shared_state)
             cleanup.callback(lambda: close_fixture(other, hwnds.get("otherWindow")))
             cleanup.callback(
                 lambda: restore_foreground(original_foreground, (hwnds.get("targetWindow"), hwnds.get("otherWindow")))
             )
             initial = inspect_windows(target, other, background_tab=args.background_tab)
             hwnds.update(initial)
-            for window in ("target-window", "other-window"):
-                probe = root / window / "extension-state" / "safe-mode-probe-v1.json"
+            state_roots = [shared_state] if shared_state else [
+                root / window / "extension-state" for window in ("target-window", "other-window")
+            ]
+            for state_root in state_roots:
+                probe = state_root / "safe-mode-probe-v1.json"
                 if not probe.is_file():
-                    raise RuntimeError(f"{window} did not report its isolated extension state")
+                    raise RuntimeError(f"Missing isolated extension state probe in {state_root}")
+            if shared_state:
+                leases = list(shared_state.glob("state/native-call-markers-v1/*/owner.lease"))
+                if len(leases) != 2:
+                    raise RuntimeError(f"Expected two launches in the shared extension state, found {len(leases)}")
+                for window in ("target-window", "other-window"):
+                    log = root / window / "logs" / "explorer.log"
+                    if 'event="extension_safe_mode_offer_ready"' in log.read_text(encoding="utf-8"):
+                        raise RuntimeError(f"{window} entered Safe Mode with fresh shared extension state")
         Thread(target=server.serve_forever, daemon=True).start()
         try:
             with subprocess.Popen([helper, downloads], stdin=subprocess.PIPE, env=environment) as resident:
@@ -315,6 +327,7 @@ def run(args):
                             "browserVersion": browser.capabilities["browserVersion"],
                             "headless": True,
                             "mode": "background-tab" if args.background_tab else "warm" if target is not None else "cold",
+                            "sharedExtensionState": args.shared_extension_state,
                             "control": control,
                             "selection": selection,
                             "actionToVerifiedMs": action_to_verified_ms,
@@ -339,9 +352,12 @@ def main():
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.add_argument("--explorer", type=Path, help="Test reuse of two real SuperExplorer windows built with uitest-support")
     parser.add_argument("--background-tab", action="store_true", help="Start with the download folder in an inactive tab")
+    parser.add_argument("--shared-extension-state", action="store_true", help="Start both windows with the same isolated extension state")
     args = parser.parse_args()
     if args.background_tab and not args.explorer:
         parser.error("--background-tab requires --explorer")
+    if args.shared_extension_state and not args.explorer:
+        parser.error("--shared-extension-state requires --explorer")
     try:
         result = run(args)
         (args.output / "results.json").write_text(json.dumps(result, indent=2), encoding="utf-8")

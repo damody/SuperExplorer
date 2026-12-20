@@ -3940,15 +3940,21 @@ fn write_uitest_safe_mode_probe_v1(
     state_root: &std::path::Path,
     recovered_callback_denied: bool,
 ) -> Result<(), Error> {
+    use std::io::Write as _;
+
     let bytes = if recovered_callback_denied {
         b"{\"schema_version\":1,\"recovered_callback_denied\":true}".as_slice()
     } else {
         b"{\"schema_version\":1,\"recovered_callback_denied\":false}".as_slice()
     };
-    let temporary = state_root.join("safe-mode-probe-v1.tmp");
+    let mut temporary = tempfile::NamedTempFile::new_in(state_root)
+        .context("failed to create UITEST Safe Mode probe")?;
     let destination = state_root.join(UITEST_SAFE_MODE_PROBE_FILE_V1);
-    std::fs::write(&temporary, bytes).context("failed to write UITEST Safe Mode probe")?;
-    std::fs::rename(&temporary, &destination)
+    temporary
+        .write_all(bytes)
+        .context("failed to write UITEST Safe Mode probe")?;
+    temporary
+        .persist(destination)
         .context("failed to publish UITEST Safe Mode probe")?;
     Ok(())
 }
