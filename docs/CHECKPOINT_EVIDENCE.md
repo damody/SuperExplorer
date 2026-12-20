@@ -1,5 +1,12 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 降低 Windows 通知已同步時的完整備援查詢頻率
+
+- Windows 通知清單已同步時，完整備援查詢由每 5 秒改為每 15 秒。初始同步和錯誤後仍每 5 秒重試。通知新增或移除的回呼仍在下一次既有的通知請求處理，主動清除和移除通知也會立即核對。 [Microsoft 的 NotificationChanged 文件](https://learn.microsoft.com/en-us/uwp/api/windows.ui.notifications.management.usernotificationlistener.notificationchanged)
+- Windows 11 私有桌面沿用相同介面程式與其他背景主機，依舊、新、新、舊交錯量測。各輪暖機 7 秒後取樣 56 次，約 28 秒。通知主機平均 CPU 以單一邏輯核心計，舊版為 0.83–1.28%，新版為 0.56–0.67%。整棵程序樹平均 CPU 舊版為 4.32–4.49%，新版為 4.33–5.16%。私有記憶體 P95 分別為 102.93–103.00 MiB 及 102.07–102.34 MiB。四輪都讀到三個程序。原始紀錄位於 `target/notification-idle-wake-1797781343566`。
+- 初版試驗以套件識別判斷通知權限，但 Windows 程序測試中通知主機回報已允許存取，因而撤回該判斷。最終的 258 項 Windows 測試及通知主機 release 建置通過，5 項既有測試略過。
+- 私有桌面通過圖示增刪、擁有視窗關閉後清理和條件快照。停止測試通知主機後，工作列在 43 ms 清除舊快照、709 ms 收到替換主機的快照。新版開始按鈕十次操作的暖開首繪中位數為 20 ms，最慢 24 ms。此輪未送出真實應用程式的 Windows 通知。
+
 ## 2026-12-20 開始選單的圖示批次重用 GDI 暫存點陣圖
 
 - 同一批、同尺寸的 Windows 圖示共用一張 GDI 暫存點陣圖和裝置內容。每次繪製前清除舊像素，等待 GDI 完成後再取出獨立的 RGBA 資料，批次結束即釋出資源。 [Microsoft 的 CreateDIBSection 文件](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-createdibsection)
