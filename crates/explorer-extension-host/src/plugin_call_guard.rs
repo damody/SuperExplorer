@@ -23,6 +23,8 @@ const MAX_MARKER_BYTES_V1: usize = 4 * 1024;
 const MAX_MARKER_ENTRIES_V1: usize = 128;
 const MAX_LAUNCH_NAMESPACES_V1: usize = 128;
 const MAX_STARTUP_SCAN_DURATION_V1: Duration = Duration::from_secs(1);
+const MAX_NAMESPACE_LOCK_WAIT_V1: Duration = Duration::from_secs(2);
+const NAMESPACE_LOCK_NAME_V1: &str = "native-call-namespace-coordination-v1.lock";
 const GLOBAL_INCIDENT_ID_V1: NativeSafeModeIncidentIdV1 = NativeSafeModeIncidentIdV1(0);
 pub(crate) const MAX_NATIVE_CALL_TIMINGS_V1: usize = 128;
 
@@ -260,6 +262,7 @@ impl PluginCallGuardStoreV1 {
             .ok_or(NativeLifecycleErrorV1::MarkerStateUnavailable)?;
         let application_state_lease = acquire_directory_lease(application_state)?;
         let marker_root_lease = acquire_directory_lease(&root)?;
+        let coordination = lock_launch_namespaces(&root)?;
         let (launch, launch_directory_lease, launch_lease) = create_launch_namespace(&root)?;
         let store = Arc::new(Self {
             root,
@@ -274,7 +277,10 @@ impl PluginCallGuardStoreV1 {
             timings: Mutex::new(VecDeque::new()),
             slow_threshold,
         });
-        store.scan()?;
+        let scan = store.scan();
+        // Drop must be able to acquire the lock if scanning failed.
+        drop(coordination);
+        scan?;
         Ok(store)
     }
 
@@ -367,6 +373,7 @@ impl PluginCallGuardStoreV1 {
             .io
             .lock()
             .map_err(|_| NativeLifecycleErrorV1::MarkerStateUnavailable)?;
+        let _coordination = lock_launch_namespaces(&self.root)?;
         let mut overlay = self
             .overlay
             .lock()
@@ -460,6 +467,7 @@ impl PluginCallGuardStoreV1 {
     }
 
     fn scan(&self) -> Result<(), NativeLifecycleErrorV1> {
+        // The caller holds the namespace lock during startup or confirmation.
         self.scan_until(Instant::now() + MAX_STARTUP_SCAN_DURATION_V1)
     }
 
@@ -647,6 +655,10 @@ impl PluginCallGuardStoreV1 {
 
 impl Drop for PluginCallGuardStoreV1 {
     fn drop(&mut self) {
+        let Ok(_coordination) = lock_launch_namespaces(&self.root) else {
+            // A subsequent coordinated scan can remove an empty namespace.
+            return;
+        };
         // A retained marker is deliberate crash evidence.  Only a namespace
         // containing its validated owner and nothing else is normal cleanup.
         let Ok(entries) = fs::read_dir(&self.launch) else {
@@ -829,6 +841,60 @@ fn valid_identity_component(value: &str) -> bool {
             .bytes()
             .next()
             .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+}
+
+fn lock_launch_namespaces(root: &Path) -> Result<File, NativeLifecycleErrorV1> {
+    let unavailable = || NativeLifecycleErrorV1::MarkerStateUnavailable;
+    let parent = root.parent().ok_or_else(unavailable)?;
+    // Keep the coordination file beside the marker root. Scanners from earlier
+    // builds still see the same namespace layout inside the marker root.
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        const FILE_SHARE_READ_WRITE: u32 = 0x0000_0003;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(parent.join(NAMESPACE_LOCK_NAME_V1))
+        .map_err(|_| unavailable())?;
+    let metadata = file.metadata().map_err(|_| unavailable())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(unavailable());
+        }
+    }
+    if !metadata.is_file() || metadata.len() != 0 {
+        return Err(unavailable());
+    }
+
+    let deadline = Instant::now() + MAX_NAMESPACE_LOCK_WAIT_V1;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return Err(unavailable()),
+        }
+    }
 }
 
 fn create_launch_namespace(
@@ -1846,6 +1912,64 @@ mod tests {
             .clear()
             .expect("clear");
         first_guard.clear().expect("first clear");
+    }
+
+    #[test]
+    fn simultaneous_launches_can_admit_calls_in_the_same_state_directory() {
+        let temporary = tempfile::tempdir().expect("state directory");
+        let root = temporary.path().join("markers");
+        const WORKERS: usize = 8;
+        let start = std::sync::Barrier::new(WORKERS);
+        let outcomes = std::thread::scope(|scope| {
+            let workers = (0..WORKERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut failures = Vec::new();
+                        for _ in 0..8 {
+                            start.wait();
+                            let result = PluginCallGuardStoreV1::open(root.clone(), Duration::ZERO)
+                                .map_err(|error| format!("open: {error}"))
+                                .and_then(|store| {
+                                    store
+                                        .begin(&marker_one())
+                                        .and_then(PluginCallGuardV1::clear)
+                                        .map_err(|error| format!("admit or clear: {error:?}"))
+                                });
+                            if let Err(error) = result {
+                                failures.push(error);
+                            }
+                        }
+                        failures
+                    })
+                })
+                .collect::<Vec<_>>();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().expect("launch worker"))
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            outcomes.is_empty(),
+            "concurrent launch failures: {outcomes:?}"
+        );
+    }
+
+    #[test]
+    fn unexpected_namespace_coordination_file_is_left_intact() {
+        let temporary = tempfile::tempdir().expect("state directory");
+        let root = temporary.path().join("markers");
+        let coordination = temporary.path().join(NAMESPACE_LOCK_NAME_V1);
+        fs::write(&coordination, b"unexpected").expect("fixture file");
+
+        assert!(matches!(
+            PluginCallGuardStoreV1::open(root.clone(), Duration::ZERO),
+            Err(NativeLifecycleErrorV1::MarkerStateUnavailable)
+        ));
+        assert_eq!(
+            fs::read(&coordination).expect("unchanged file"),
+            b"unexpected"
+        );
+        assert_eq!(fs::read_dir(root).expect("empty namespace").count(), 0);
     }
 
     #[cfg(windows)]
