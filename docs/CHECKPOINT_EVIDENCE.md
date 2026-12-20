@@ -1,5 +1,11 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 音訊取樣比較與裝置識別碼清理
+
+- Windows 11 交錯執行原版及試驗版各兩輪，每輪以 500 ms 間隔取得 36 份狀態快照。試驗版重用 MMDevice 列舉器，每次仍重新查詢預設輸出裝置。原版的回應 P95 為 28.23–35.84 ms，試驗版為 31.32–40.83 ms。CPU 分別為單一邏輯核心的 1.04–1.21% 和 0.61–1.39%，私有記憶體峰值分別為 2.62–2.68 MiB 和 2.67–2.70 MiB。兩組結果區間重疊，因此維持原本的列舉器生命週期。原始量測及試驗差異位於 `target/status-audio-enumerator-1797774741851`。
+- 修正音訊裝置識別碼在 UTF-16 轉換失敗時跳過記憶體釋放的路徑。Windows 要求呼叫端用 `CoTaskMemFree` 釋放 `IMMDevice::GetId` 回傳的緩衝區。 [Microsoft 的 GetId 文件](https://learn.microsoft.com/en-us/windows/win32/api/mmdeviceapi/nf-mmdeviceapi-immdevice-getid)
+- 最終組建通過 154 項 Windows 平台及狀態主機測試，2 項既有測試略過。release 主機用管線連續讀取 12 份快照，音訊狀態均可用。測試未切換實體音訊裝置。
+
 ## 2026-12-20 系統狀態主機重用 Windows 網路查詢介面
 
 - 系統狀態主機在同一個 COM apartment 內重用 Windows Network List Manager 介面。每次取樣仍重新讀取連線狀態和 Wi-Fi 資料。網路狀態讀取失敗後會釋出介面，下一次取樣重新建立。主機離開 COM apartment 前先釋出介面。
