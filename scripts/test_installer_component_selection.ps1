@@ -34,6 +34,17 @@ if ($owner -match 'ReadRegStr') { throw 'The isolated fixture has an unexpected 
 
 $fixtureScript = Join-Path $work 'selection.nsi'
 $fixtureExe = Join-Path $work 'selection.exe'
+$identityFixture = Join-Path $work 'identity-fixture.ps1'
+@'
+param([switch]$Unregister, [string]$InstallDirectory)
+$ErrorActionPreference = 'Stop'
+if (!$Unregister -or !(Test-Path -LiteralPath (Join-Path $InstallDirectory 'desktop.txt'))) {
+    throw 'Unregistration did not target the installed desktop fixture.'
+}
+if ($env:SUPERDESKTOP_FIXTURE_UNREGISTER_FAIL -eq 'yes') { throw 'Injected notification removal failure.' }
+'package removed' | Set-Content -LiteralPath (Join-Path $InstallDirectory 'identity-removed.txt')
+'@ | Set-Content -LiteralPath $identityFixture -Encoding utf8BOM
+$unregister = Read-SourceBlock $shared '!macro UnregisterSuperDesktopIdentity' '!macroend'
 $init = Read-SourceBlock $configuration 'Function .onInit' 'FunctionEnd'
 $validate = Read-SourceBlock $configuration 'Function ValidateSuperDesktopSelection' 'FunctionEnd'
 $validateUninstall = Read-SourceBlock $configuration 'Function un.ValidateSuperDesktopOwnership' 'FunctionEnd'
@@ -52,8 +63,11 @@ OutFile "$fixtureExe"
 InstallDir "$work\default"
 Var BundledDesktopInstalled
 LangString SuperDesktopInstallConflict 1033 "Component conflict"
+LangString SuperDesktopUnregisterFailed 1033 "Notification package removal failed"
+!define SD_IDENTITY_REGISTER_PS1 "$identityFixture"
 $normalize
 $owner
+$unregister
 Section "SuperExplorer" SEC_MAIN
     SectionIn RO
     Call ValidateSuperDesktopSelection
@@ -74,6 +88,7 @@ $validateUninstall
 Section "Uninstall"
     Call un.ValidateSuperDesktopOwnership
     `${If} `$BundledDesktopInstalled == 1
+        !insertmacro UnregisterSuperDesktopIdentity "`$INSTDIR"
         Delete "`$INSTDIR\desktop.txt"
     `${EndIf}
     Delete "`$INSTDIR\explorer.txt"
@@ -139,6 +154,24 @@ $reports = @(foreach ($case in $scenarios) {
         }
         $launch.FilePath = Join-Path $target 'uninstall.exe'
         $launch.ArgumentList = @('/S', "_?=$target")
+        $removedMarker = Join-Path $target 'identity-removed.txt'
+        if ($case.id -eq 'bundled-upgrade') {
+            $environment.SUPERDESKTOP_FIXTURE_UNREGISTER_FAIL = 'yes'
+            $failedRemoval = Start-Process @launch
+            try {
+                if (!$failedRemoval.WaitForExit(6000) -or $failedRemoval.ExitCode -ne 1603 -or
+                    !(Test-Path -LiteralPath (Join-Path $target 'desktop.txt')) -or
+                    !(Test-Path -LiteralPath (Join-Path $target 'explorer.txt')) -or
+                    (Test-Path -LiteralPath $removedMarker)) {
+                    throw "Failed identity removal did not leave the installation intact. See $work."
+                }
+                [ordered]@{ scenario = 'notification-removal-failure'; exit = $failedRemoval.ExitCode; explorer = $true; desktop = $true }
+            } finally {
+                if (!$failedRemoval.HasExited) { $failedRemoval.Kill() }
+                $failedRemoval.Dispose()
+                $environment.SUPERDESKTOP_FIXTURE_UNREGISTER_FAIL = $null
+            }
+        }
         $uninstaller = Start-Process @launch
         try {
             if (!$uninstaller.WaitForExit(6000) -or $uninstaller.ExitCode -ne 0) {
@@ -148,6 +181,9 @@ $reports = @(foreach ($case in $scenarios) {
                 if (Test-Path -LiteralPath (Join-Path $target $marker)) {
                     throw "Isolated uninstall for $($case.id) left $marker. See $work."
                 }
+            }
+            if ((Test-Path -LiteralPath $removedMarker) -ne $case.desktop) {
+                throw "Uninstall for $($case.id) did not respect notification package ownership. See $work."
             }
             [ordered]@{ scenario = "$($case.id)-uninstall"; exit = $uninstaller.ExitCode; explorer = $false; desktop = $false }
         } finally {

@@ -1,5 +1,11 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 解除安裝前確認通知套件的歸屬與移除結果
+
+- 獨立與合併解除安裝器先核對目前 Windows 使用者的通知套件外部安裝路徑，再以完整套件名稱移除。套件不存在時可繼續解除安裝。若套件屬於其他目錄、查詢或移除失敗、或移除後仍有登錄，解除安裝會停止並保留安裝檔案。合併版在停止或移除 MFT 服務前完成這項檢查。 [Microsoft Remove-AppxPackage](https://learn.microsoft.com/en-us/powershell/module/appx/remove-appxpackage)
+- Windows PowerShell 5.1 與 PowerShell 7 各通過 6 項解除登錄和 14 項安裝回復案例。13 項 NSIS 元件案例通過，包含移除失敗時保留兩個元件檔案，以及修復故障後重新執行解除安裝。MFT 服務生命週期契約通過。唯讀探測亦確認目前有一筆真實通知套件登錄，且它拒絕無關安裝目錄。
+- 獨立與合併安裝器的 NSIS `/WX` 建置通過，取出的通知套件腳本與原始碼雜湊相符。實際解除登錄使用替身驗證，整套 MSIX 解除安裝仍待隔離 Windows 實測。紀錄位於 `target/installer-unregister-1797738191228`。
+
 ## 2026-12-20 安裝失敗時回復新增的通知套件憑證信任
 
 - SuperDesktop 安裝或升級失敗後，已成功回復套件登錄時，會撤除本次新增的通知套件憑證信任。安裝之前已存在的信任會保留。套件登錄回復失敗時會保留信任與可用的檔案備份，供後續復原。 [Windows PowerShell 憑證提供者](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/about/about_certificate_provider)

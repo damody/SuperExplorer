@@ -45,6 +45,9 @@
     LangString SuperDesktopInstallConflict ${LANG_ENGLISH} "SuperDesktop already belongs to another installation. Use that installer to update it, or uninstall it before selecting a different installation."
     LangString SuperDesktopInstallConflict ${LANG_TRADCHINESE} "SuperDesktop 已屬於另一套安裝。請使用原安裝程式更新，或解除安裝後再選擇其他安裝方式。"
     LangString SuperDesktopInstallConflict ${LANG_SIMPCHINESE} "SuperDesktop 已属于另一套安装。请使用原安装程序更新，或卸载后再选择其他安装方式。"
+    LangString SuperDesktopUnregisterFailed ${LANG_ENGLISH} "Could not remove the SuperDesktop notification package. The installation files have been kept."
+    LangString SuperDesktopUnregisterFailed ${LANG_TRADCHINESE} "無法移除 SuperDesktop 通知套件，已保留安裝檔案。"
+    LangString SuperDesktopUnregisterFailed ${LANG_SIMPCHINESE} "无法移除 SuperDesktop 通知套件，已保留安装文件。"
 !macroend
 
 !macro CheckSuperDesktopProcesses TARGET COMMAND
@@ -157,8 +160,22 @@
     !endif
 !macroend
 
+!macro UnregisterSuperDesktopIdentity TARGET
+    InitPluginsDir
+    SetOutPath "$PLUGINSDIR"
+    File /oname=register-windows-identity-package.ps1 "${SD_IDENTITY_REGISTER_PS1}"
+    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\register-windows-identity-package.ps1" -Unregister -InstallDirectory "${TARGET}"'
+    Pop $0
+    Pop $1
+    ${If} $0 != 0
+        DetailPrint "SuperDesktop notification identity removal failed: exit=$0 $1"
+        SetErrorLevel 1603
+        MessageBox MB_ICONSTOP|MB_OK "$(SuperDesktopUnregisterFailed)$\r$\n$\r$\n$1" /SD IDOK
+        Abort
+    ${EndIf}
+!macroend
+
 !macro UninstallSuperDesktopFiles TARGET
-    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Get-AppxPackage -Name SuperDesktop.WindowsShell -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue"'
     Delete "$DESKTOP\SuperDesktop.lnk"
     Delete "$SMPROGRAMS\SuperDesktop\SuperDesktop.lnk"
     Delete "$SMPROGRAMS\SuperDesktop\SuperDesktop Shell.lnk"

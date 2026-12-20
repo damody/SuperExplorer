@@ -87,6 +87,7 @@ Section "Uninstall"
     SetShellVarContext current
     !insertmacro ValidateStandaloneSuperDesktopOwnership
     !insertmacro QuiesceSuperDesktopUninstall "$INSTDIR"
+    !insertmacro UnregisterSuperDesktopIdentity "$INSTDIR"
     !insertmacro UninstallSuperDesktopFiles "$INSTDIR"
     Delete "$INSTDIR\Uninstall.exe"
     RMDir "$INSTDIR"

@@ -434,6 +434,12 @@ Section "Uninstall"
         Abort
     ${EndIf}
 
+    !ifdef INCLUDE_SUPERDESKTOP
+        ${If} $BundledDesktopInstalled == 1
+            !insertmacro UnregisterSuperDesktopIdentity "$INSTDIR"
+        ${EndIf}
+    !endif
+
     DetailPrint "Waiting for SuperExplorer MFT Windows Service to stop before uninstall."
     nsExec::ExecToStack '"$SYSDIR\sc.exe" query SuperExplorerMft'
     Pop $0
