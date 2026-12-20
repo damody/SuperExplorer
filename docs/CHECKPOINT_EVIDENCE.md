@@ -1,5 +1,10 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 開始選單的私有記憶體與 WinRust 預覽
+
+- 同一台 Windows 11 build 26300 以 SuperDesktop、WinRust、WinRust、SuperDesktop 的順序執行隔離預覽。SuperDesktop 工作列的私有記憶體 P95 為 118.46–118.95 MiB，開啟開始選單後兩輪均為 176.44 MiB，增加 57.49–57.98 MiB。額外配置集中在介面主程序。全程有三個程序，未發出檔案搜尋，也未啟動 MFT 索引查詢程序。開啟前的平均 CPU 為單一邏輯核心的 7.06–7.89%，開啟後為 6.50–6.92%。
+- WinRust 從 v0.8.7 原始碼建置，使用其 `topbar --preview start`，只啟動開始面板。兩輪量得單一程序、17.76–18.15 MiB 私有記憶體 P95，取樣期間未量到 CPU 增量。有一輪首次啟動以 `0xC0000005` 結束，重試成功。兩套預覽涵蓋的功能不同，完整工作列與 Shell 仍需同模式比較。原始資料與執行檔雜湊位於 `SuperDesktop/target/paired-start-1797742737277`。 [WinRust v0.8.7](https://github.com/Lemxy/WinRust/releases/tag/v0.8.7)
+
 ## 2026-12-20 開始搜尋選取與退格
 
 - 搜尋框有焦點時可用 Ctrl+A 選取整段查詢，之後直接輸入或刪除。退格以完整字素為單位處理組合字元與表情符號。文字替換與選取刪除包含 UTF-16 範圍測試。
