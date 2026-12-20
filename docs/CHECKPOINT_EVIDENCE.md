@@ -1,5 +1,11 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 把檔案拖到 Windows 工作列的程式按鈕即可開啟
+
+- Windows 工作列上的桌面程式可收到拖放的檔案路徑，每個路徑各自傳給同一個程式。拖到檔案總管按鈕上的資料夾會沿用 SuperExplorer 的資料夾交接。工作列只接受可回報 Copy 的拖放，保留來源。 [WinRust v0.8.7 的拖放行為](https://github.com/Lemxy/WinRust/blob/v0.8.7/plugins/topbar/src/dropopen.rs) [Rust 的程式引數介面](https://doc.rust-lang.org/std/process/struct.Command.html#method.args)
+- Windows 11 私有桌面向 GPUI 送入外部拖放事件。拖到程式按鈕時回報 Copy，測試程式按順序收到含繁中、空格與 `&` 的兩個完整路徑。拖到工作列空白處及只允許 Move 的拖放都被拒絕，兩個原始檔案內容保持原樣。此測試從 GPUI 的輸入入口進入，實體滑鼠與 Windows 檔案總管之間的 OLE 拖放仍待驗收。
+- Windows 平台、桌面程式及工作列合計 387 項測試通過，5 項既有測試略過。範例編譯及 release 建置通過。從開始搜尋複驗共用的資料夾交接，下載和 Unicode 專案路徑均沿用同一個視窗，再次開啟下載時重用原分頁。一般點擊的四種視窗狀態位置檢查也通過。測試資料位於 `target/taskbar-file-drop-1797778342788`。
+
 ## 2026-12-20 加快 Windows 程序樹取樣並維持取樣間隔
 
 - 每輪用 Windows Toolhelp 快照取得程序的父子關係，再讀取目標程序和可辨識子程序的啟動時間、CPU、私有記憶體及工作集。量測依指定的時間間隔排程，超過期限時重新安排下一次取樣。啟動時間早於父程序或晚於快照起點的子程序會略過，以免把重用的 PID 歸到舊樹。 [Microsoft 的 Toolhelp 程序快照文件](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/nf-tlhelp32-createtoolhelp32snapshot)
