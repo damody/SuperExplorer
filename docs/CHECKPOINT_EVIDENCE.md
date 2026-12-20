@@ -1,5 +1,11 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 Chrome 與 Firefox 重用現有視窗選取下載檔
+
+- Chrome 159.0.8154.108 與 Firefox 162.0.1 在 Windows 11 的登入工作階段用獨立瀏覽器設定檔下載 `下載 β.txt`，再從無視窗瀏覽器的下載清單發出「在資料夾中顯示」。兩輪各有兩個實際的 SuperExplorer 視窗。Windows UI Automation 確認已有下載資料夾的視窗選取一個項目，另一個有同名檔案的視窗維持零選取。兩個原視窗的控制代碼及程序編號都保留，也沒有出現備援啟動記錄。原始報告位於 `target/browser-reveal-warm-1797745106701`。
+- 由 WebDriver 按下按鈕到 UI Automation 確認選取，兩輪分別為 844 ms 和 1,094 ms，包含瀏覽器操作與 UI Automation 程序啟動。原有的兩個冷啟動參數測試也重跑通過，記錄位於 `target/browser-reveal-cold-recheck-1797745106701`。
+- 初次並行啟動遇到一般組建的共用外掛標記狀態拒絕。通過的測試用 `cargo build --locked --offline --release -p explorer-app --bin SuperExplorer --features uitest-support` 建置 GUI，並核對每個視窗都使用各自的測試外掛狀態目錄。重跑時為 `scripts/verify-browser-download-reveal.py` 加上 `--explorer target/release/SuperExplorer.exe`。本輪沿用 Windows Shell 和獨立的測試資料夾，正式 Shell 接管後的流程仍待實機複驗。
+
 ## 2026-12-20 Chrome 與 Firefox 下載後交接選檔
 
 - Windows 11 build 26300 上的 Chrome 159.0.8154.108 與 Firefox 162.0.1 各用獨立設定檔及無視窗模式，從本機 HTTP 測試頁下載 `下載 β.txt`。在兩套瀏覽器的下載清單點選「在資料夾中顯示」後，目前工作樹建置的 `superexplorer-shell-reveal.exe` 各交給測試接收端兩個引數，分別為 `/select,` 和包含中文資料夾及 Unicode 檔名的完整路徑。兩筆都逐字比對通過。原始資料位於 `target/browser-shell-reveal-1797744171988/chrome-verified` 與 `target/browser-shell-reveal-1797744171988/firefox-verified`。

@@ -1,7 +1,8 @@
 """Exercise a browser's real download and Show in folder command in a disposable profile."""
 
 import argparse
-from contextlib import suppress
+from contextlib import ExitStack, suppress
+import ctypes
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ from pathlib import Path
 import shutil
 import subprocess
 from threading import Thread
+from time import monotonic
 import traceback
 from urllib.parse import quote
 
@@ -105,6 +107,68 @@ def open_browser(args, root, downloads):
     return webdriver.Firefox(service=service, options=options)
 
 
+def close_fixture(process, window=None):
+    if process.poll() is not None:
+        return
+    if window:
+        owner = ctypes.c_ulong()
+        ctypes.windll.user32.GetWindowThreadProcessId(ctypes.c_void_p(window), ctypes.byref(owner))
+        if owner.value == process.pid:
+            ctypes.windll.user32.PostMessageW(ctypes.c_void_p(window), 0x0010, 0, 0)
+            with suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=5)
+                return
+    process.terminate()
+    process.wait(timeout=5)
+
+
+def start_window(executable, root, folder):
+    profile = root / "profile"
+    profile.mkdir(parents=True)
+    extension_state = root / "extension-state"
+    extension_state.mkdir()
+    env = dict(
+        os.environ,
+        LOCALAPPDATA=str(profile),
+        APPDATA=str(profile),
+        EXPLORER_INITIAL_PATH=str(folder),
+        EXPLORER_LOG_DIR=str(root / "logs"),
+        EXPLORER_AUTO_CLOSE_MS="85000",
+        EXPLORER_UITEST_EXTENSION_STATE_ROOT=str(extension_state),
+        SUPEREXPLORER_BACKGROUND="1",
+        SUPEREXPLORER_DISABLE_REPEATED_LAUNCH_DETECTION="1",
+    )
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = 4  # SW_SHOWNOACTIVATE
+    with (root / "console.log").open("wb") as console:
+        return subprocess.Popen(
+            [executable], env=env, startupinfo=startup, stdout=console, stderr=subprocess.STDOUT
+        )
+
+
+def inspect_windows(target, other, require_selection=False):
+    script = Path(__file__).with_name("verify-browser-download-reveal-windows.ps1")
+    cmd = [
+        "pwsh", "-NoProfile", "-File", str(script),
+        "-TargetProcessId", str(target.pid), "-OtherProcessId", str(other.pid),
+        "-FileName", FILENAME,
+    ]
+    if require_selection:
+        cmd.append("-RequireSelection")
+    result = subprocess.run(cmd, capture_output=True, encoding="utf-8", timeout=28)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip())
+    return json.loads(result.stdout)
+
+
+def restore_foreground(original, windows):
+    user = ctypes.windll.user32
+    current = user.GetForegroundWindow()
+    if original and current and current in windows:
+        user.SetForegroundWindow(ctypes.c_void_p(original))
+
+
 def run(args):
     root = args.output.resolve()
     root.mkdir()
@@ -113,14 +177,48 @@ def run(args):
     path = downloads / FILENAME
     capture = root / "selection.txt"
 
-    source = root / "receiver.rs"
-    source.write_text(RECEIVER, encoding="utf-8")
-    subprocess.run(["rustc", str(source), "-o", str(root / "SuperExplorer.exe")], check=True)
+    explorer = root / "SuperExplorer.exe"
+    if args.explorer:
+        if b"EXPLORER_UITEST_EXTENSION_STATE_ROOT" not in args.explorer.read_bytes():
+            raise ValueError("Build SuperExplorer with --features uitest-support for the warm fixture")
+        shutil.copyfile(args.explorer, explorer)
+    else:
+        source = root / "receiver.rs"
+        source.write_text(RECEIVER, encoding="utf-8")
+        subprocess.run(["rustc", str(source), "-o", str(explorer)], check=True)
     helper = root / "superexplorer-shell-reveal.exe"
     shutil.copyfile(args.reveal, helper)
-    environment = dict(os.environ, REVEAL_FIXTURE_CAPTURE=str(capture), LOCALAPPDATA=str(root))
+    fallback_log = root / "fallback-logs"
+    environment = dict(
+        os.environ, REVEAL_FIXTURE_CAPTURE=str(capture), LOCALAPPDATA=str(root), APPDATA=str(root),
+        EXPLORER_LOG_DIR=str(fallback_log), EXPLORER_AUTO_CLOSE_MS="10000",
+        SUPEREXPLORER_DISABLE_REPEATED_LAUNCH_DETECTION="1",
+    )
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
+    with ExitStack() as cleanup, ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
+        target = other = initial = None
+        hwnds = {}
+        if args.explorer:
+            ctypes.windll.user32.GetForegroundWindow.restype = ctypes.c_void_p
+            original_foreground = ctypes.windll.user32.GetForegroundWindow()
+            (downloads / "target-window.txt").write_text("target", encoding="utf-8")
+            decoy = root / "其他 Fixture"
+            decoy.mkdir()
+            (decoy / "other-window.txt").write_text("decoy", encoding="utf-8")
+            (decoy / FILENAME).write_text("same name in another directory", encoding="utf-8")
+            target = start_window(explorer, root / "target-window", downloads)
+            cleanup.callback(lambda: close_fixture(target, hwnds.get("targetWindow")))
+            other = start_window(explorer, root / "other-window", decoy)
+            cleanup.callback(lambda: close_fixture(other, hwnds.get("otherWindow")))
+            cleanup.callback(
+                lambda: restore_foreground(original_foreground, (hwnds.get("targetWindow"), hwnds.get("otherWindow")))
+            )
+            initial = inspect_windows(target, other)
+            hwnds.update(initial)
+            for window in ("target-window", "other-window"):
+                probe = root / window / "extension-state" / "safe-mode-probe-v1.json"
+                if not probe.is_file():
+                    raise RuntimeError(f"{window} did not report its isolated extension state")
         Thread(target=server.serve_forever, daemon=True).start()
         try:
             with subprocess.Popen([helper, downloads], stdin=subprocess.PIPE, env=environment) as resident:
@@ -162,29 +260,44 @@ def run(args):
                                 or button.get_attribute("tooltiptext")
                                 or button.get_attribute("id")
                             )
+                            clicked = monotonic()
                             button.click()
-                            wait.until(
-                                lambda _: capture.is_file(),
-                                "The browser did not send a Shell selection to the resident",
-                            )
+                            if target is None:
+                                wait.until(
+                                    lambda _: capture.is_file(),
+                                    "The browser did not send a Shell selection to the resident",
+                                )
                         except Exception:
                             with suppress(WebDriverException):
                                 (root / "downloads-page.html").write_text(
                                     browser.page_source, encoding="utf-8"
                                 )
                             raise
-                        selection = capture.read_text(encoding="utf-8").splitlines()
-                        if selection != ["/select,", str(path)]:
-                            raise RuntimeError(f"Unexpected Shell selection: {selection!r}")
+                        if target is not None:
+                            selection = inspect_windows(target, other, require_selection=True)
+                            if any(fallback_log.glob("*.log")):
+                                raise RuntimeError("Shell reveal launched a fallback SuperExplorer process")
+                            if any(selection[key] != initial[key] for key in ("targetWindow", "otherWindow")):
+                                raise RuntimeError("Shell reveal replaced an existing window")
+                        else:
+                            selection = capture.read_text(encoding="utf-8").splitlines()
+                            if selection != ["/select,", str(path)]:
+                                raise RuntimeError(f"Unexpected Shell selection: {selection!r}")
+                        action_to_verified_ms = round((monotonic() - clicked) * 1000)
                         with helper.open("rb") as executable:
                             helper_hash = hashlib.file_digest(executable, "sha256").hexdigest()
+                        with explorer.open("rb") as executable:
+                            explorer_hash = hashlib.file_digest(executable, "sha256").hexdigest()
                         return {
                             "browser": args.browser,
                             "browserVersion": browser.capabilities["browserVersion"],
                             "headless": True,
+                            "mode": "warm" if target is not None else "cold",
                             "control": control,
                             "selection": selection,
+                            "actionToVerifiedMs": action_to_verified_ms,
                             "residentSha256": helper_hash,
+                            "receiverSha256": explorer_hash,
                         }
                 finally:
                     resident.stdin.close()
@@ -202,6 +315,7 @@ def main():
     parser.add_argument("browser", choices=("chrome", "firefox"))
     for name in ("executable", "driver", "reveal", "output"):
         parser.add_argument(f"--{name}", required=True, type=Path)
+    parser.add_argument("--explorer", type=Path, help="Test reuse of two real SuperExplorer windows built with uitest-support")
     args = parser.parse_args()
     try:
         result = run(args)
