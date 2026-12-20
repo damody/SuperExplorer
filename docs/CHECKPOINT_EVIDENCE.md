@@ -1,5 +1,10 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 延後配置 DirectX 材質後的同機重測
+
+- 採原本交錯比較的 12 點取樣設定。最新 SuperDesktop 在同一台 Windows 11 私有桌面跑完第一輪，開始選單關閉與開啟時的私有記憶體 P95 分別為 106.63 MiB 與 127.55 MiB，兩階段各三個程序。WinRust v0.8.7 的 `topbar --preview start` 接著三次以 `0xC0000005` 結束，其中一次已開啟視窗但在暖機期間結束。該次未完成雙方對照。
+- SuperDesktop 取樣與 WinRust 啟動錯誤位於 `SuperDesktop/target/paired-start-current-1797747030288`。此處的單輪資料與前幾節的預覽比較使用的暖機和取樣長度不同，應各自解讀。
+
 ## 2026-12-20 SuperExplorer 啟動後的 broker 與 worker 程序數
 
 - Windows 11 build 26300 私有桌面使用同一套 release 執行檔，每輪建立新的應用程式設定、外掛狀態和空白資料夾。開啟後立即取樣兩輪，等待 18 秒再取樣兩輪，每輪 12 個樣本。四輪取樣均為 `SuperExplorer`、一個 `explorer-extension-broker` 和一個 `explorer-extension-worker`，且均正常退出。留在背景的兩個程序用於預熱檔案右鍵選單，測試期間未啟用檔案預覽。
