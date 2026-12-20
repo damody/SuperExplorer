@@ -1,5 +1,12 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 Chrome 與 Firefox 下載後交接選檔
+
+- Windows 11 build 26300 上的 Chrome 159.0.8154.108 與 Firefox 162.0.1 各用獨立設定檔及無視窗模式，從本機 HTTP 測試頁下載 `下載 β.txt`。在兩套瀏覽器的下載清單點選「在資料夾中顯示」後，目前工作樹建置的 `superexplorer-shell-reveal.exe` 各交給測試接收端兩個引數，分別為 `/select,` 和包含中文資料夾及 Unicode 檔名的完整路徑。兩筆都逐字比對通過。原始資料位於 `target/browser-shell-reveal-1797744171988/chrome-verified` 與 `target/browser-shell-reveal-1797744171988/firefox-verified`。
+- 私有 Windows 桌面上的 Chrome 未取得選檔交接，同一桌面的原生 Shell 對照也回傳 `0x80004004`。成功的測試使用正常登入工作階段的 Shell 和瀏覽器的無視窗模式。這輪驗證瀏覽器到常駐程序及冷啟動引數，正式接管與實際 GUI 視窗選取仍待生產模式複驗。
+- 同一版常駐程式另通過三項 Windows 原生測試，涵蓋目標資料夾已有兩個已註冊視窗、釘選改動後即時更新註冊，以及兩個冷啟動選檔後關閉監督管線即結束。另有兩項路徑比對測試通過。
+- `scripts/verify-browser-download-reveal.py` 可在裝有 Rust、Selenium 和對應 WebDriver 的 Windows 登入工作階段重跑。傳入 `chrome` 或 `firefox`，以及 `--executable`、`--driver`、`--reveal` 和新的 `--output` 目錄。測試會建立自己的瀏覽器設定檔和測試接收端。 [ChromeDriver 版本選擇](https://developer.chrome.com/docs/chromedriver/downloads/version-selection) [geckodriver 0.37.1](https://github.com/mozilla/geckodriver/releases/tag/v0.37.1)
+
 ## 2026-12-20 DirectX 縮放與開始選單首繪複驗
 
 - Windows 11 私有桌面分別使用 DirectComposition 和 HWND 交換鏈。兩個模式各通過六個畫面，涵蓋純底色、首次繪製向量路徑、向量路徑加巢狀內容模糊及背景模糊、放大後重繪、縮小後回到純底色，以及縮小後單獨套用模糊。測試確認繪製尺寸及 Direct3D 記錄，未逐像素比對。376 項單元測試通過。原始資料位於 `SuperDesktop/target/directx-targets-smoke-1797743945652`。
