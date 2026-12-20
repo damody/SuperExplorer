@@ -12634,11 +12634,9 @@ impl RenderOnce for NavigationPane {
                         if !event.bounds.contains(&event.event.position) {
                             return;
                         }
-                        let effect = negotiate_external_paths(
-                            event.drag(cx),
-                            can_write,
-                            move_destination.as_ref(),
-                        );
+                        let paths = event.drag(cx);
+                        let effect =
+                            negotiate_external_paths(paths, can_write, move_destination.as_ref());
                         move_callback(
                             &ExplorerAction::UpdateExternalDrag {
                                 destination_row: None,
@@ -12647,6 +12645,7 @@ impl RenderOnce for NavigationPane {
                                 top: f32::from(event.bounds.top()),
                                 bottom: f32::from(event.bounds.bottom()),
                                 effect,
+                                right_button: paths.drop_metadata().right_button,
                             },
                             window,
                             cx,
@@ -14309,8 +14308,9 @@ impl RenderOnce for FileViewHost {
                         );
                     })
                     .on_drag_move::<gpui::ExternalPaths>(move |event, window, cx| {
+                        let paths = event.drag(cx);
                         let effect = negotiate_external_paths(
-                            event.drag(cx),
+                            paths,
                             target_can_write,
                             move_destination.as_ref(),
                         );
@@ -14322,6 +14322,7 @@ impl RenderOnce for FileViewHost {
                                 top: f32::from(event.bounds.top()),
                                 bottom: f32::from(event.bounds.bottom()),
                                 effect,
+                                right_button: paths.drop_metadata().right_button,
                             },
                             window,
                             cx,
@@ -14900,8 +14901,9 @@ impl RenderOnce for FileViewHost {
                                     .on_drag_move::<gpui::ExternalPaths>(
                                         move |event, window, cx| {
                                             cx.stop_propagation();
+                                            let paths = event.drag(cx);
                                             let effect = negotiate_item_drop(
-                                                event.drag(cx),
+                                                paths,
                                                 &move_destination,
                                                 executable_drop,
                                             );
@@ -14913,6 +14915,7 @@ impl RenderOnce for FileViewHost {
                                                     top: f32::from(event.bounds.top()),
                                                     bottom: f32::from(event.bounds.bottom()),
                                                     effect,
+                                                    right_button: paths.drop_metadata().right_button,
                                                 },
                                                 window,
                                                 cx,

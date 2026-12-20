@@ -11922,9 +11922,9 @@ fn seed_visual_directory(state: &mut AppViewState, fixture: VisualFixtureState) 
                 Some(1),
                 explorer_model::DropTargetKind::FolderItem,
                 240.0,
-                180.0,
-                620.0,
+                180.0..620.0,
                 explorer_model::DragEffect::Copy,
+                false,
             );
         }
         VisualFixtureState::Search => {
@@ -16279,6 +16279,7 @@ mod tests {
                 top: 0.0,
                 bottom: 400.0,
                 effect: explorer_model::DragEffect::Copy,
+                right_button: false,
             },
             ExplorerAction::UpdateDetailsColumnResize { pointer_x: 10.0 },
             ExplorerAction::UpdateDetailsColumnDragPreview {

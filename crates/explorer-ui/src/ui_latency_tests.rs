@@ -691,6 +691,7 @@ fn samples(fx: &Fixture) -> Vec<ExplorerAction> {
             top: 90.0,
             bottom: 112.0,
             effect: DragEffect::Copy,
+            right_button: false,
         },
         A::ClearExternalDrag,
         A::ResolveRightDrop {

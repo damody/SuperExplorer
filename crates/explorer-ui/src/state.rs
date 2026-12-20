@@ -9653,14 +9653,16 @@ impl AppViewState {
         destination_row: Option<usize>,
         target: explorer_model::DropTargetKind,
         pointer_y: f32,
-        top: f32,
-        bottom: f32,
+        target_bounds_y: std::ops::Range<f32>,
         effect: explorer_model::DragEffect,
+        right_button: bool,
     ) {
         const EDGE_ZONE: f32 = 32.0;
-        let auto_scroll = if pointer_y <= top + EDGE_ZONE {
+        let auto_scroll = if !right_button {
+            None
+        } else if pointer_y <= target_bounds_y.start + EDGE_ZONE {
             Some(explorer_model::AutoScrollDirection::Up)
-        } else if pointer_y >= bottom - EDGE_ZONE {
+        } else if pointer_y >= target_bounds_y.end - EDGE_ZONE {
             Some(explorer_model::AutoScrollDirection::Down)
         } else {
             None
@@ -16432,6 +16434,8 @@ mod tests {
 
     #[test]
     fn drag_threshold_drop_target_and_terminal_cleanup_are_generation_safe() {
+        use explorer_model::{AutoScrollDirection, DragEffect, DragSessionState, DropTargetKind};
+
         let mut state = state_with_rows();
         assert!(state.select_row(1));
         assert!(state.begin_drag_candidate(10.0, 10.0, explorer_model::DragButton::Left));
@@ -16445,27 +16449,36 @@ mod tests {
             })
         ));
 
-        state.update_external_drag_target(
-            Some(0),
-            explorer_model::DropTargetKind::FolderItem,
-            101.0,
-            100.0,
-            300.0,
-            explorer_model::DragEffect::Copy,
-        );
-        assert_eq!(state.drop_target_row(), Some(0));
-        assert!(matches!(
-            state.drag_session().state(),
-            explorer_model::DragSessionState::Dragging {
-                auto_scroll: Some(explorer_model::AutoScrollDirection::Up),
-                ..
+        for (pointer_y, edge) in [
+            (101.0, AutoScrollDirection::Up),
+            (299.0, AutoScrollDirection::Down),
+        ] {
+            for (right_button, expected) in [(false, None), (true, Some(edge))] {
+                state.update_external_drag_target(
+                    Some(0),
+                    DropTargetKind::FolderItem,
+                    pointer_y,
+                    100.0..300.0,
+                    DragEffect::Copy,
+                    right_button,
+                );
+                assert_eq!(state.drop_target_row(), Some(0));
+                assert!(matches!(
+                    state.drag_session().state(),
+                    DragSessionState::Dragging {
+                        effect: DragEffect::Copy,
+                        target: Some(DropTargetKind::FolderItem),
+                        auto_scroll,
+                        ..
+                    } if *auto_scroll == expected
+                ));
             }
-        ));
+        }
         let next_tab = state.new_tab();
         assert!(state.activate_tab(next_tab));
         assert!(matches!(
             state.drag_session().state(),
-            explorer_model::DragSessionState::Idle
+            DragSessionState::Idle
         ));
         assert_eq!(state.drop_target_row(), None);
     }

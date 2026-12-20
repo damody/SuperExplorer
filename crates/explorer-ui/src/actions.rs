@@ -620,6 +620,7 @@ pub enum ExplorerAction {
         top: f32,
         bottom: f32,
         effect: explorer_model::DragEffect,
+        right_button: bool,
     },
     ClearExternalDrag,
     ResolveRightDrop {
@@ -2539,14 +2540,15 @@ fn apply_action(state: &mut AppViewState, action: ExplorerAction) -> FocusSurfac
             top,
             bottom,
             effect,
+            right_button,
         } => {
             state.update_external_drag_target(
                 destination_row,
                 target,
                 pointer_y,
-                top,
-                bottom,
+                top..bottom,
                 effect,
+                right_button,
             );
             FocusSurface::FileView
         }
