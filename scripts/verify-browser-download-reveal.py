@@ -122,7 +122,7 @@ def close_fixture(process, window=None):
     process.wait(timeout=5)
 
 
-def start_window(executable, root, folder):
+def start_window(executable, root, folder, background_tab=None):
     profile = root / "profile"
     profile.mkdir(parents=True)
     extension_state = root / "extension-state"
@@ -138,6 +138,14 @@ def start_window(executable, root, folder):
         SUPEREXPLORER_BACKGROUND="1",
         SUPEREXPLORER_DISABLE_REPEATED_LAUNCH_DETECTION="1",
     )
+    if background_tab is not None:
+        env["SUPEREXPLORER_INITIAL_TABS"] = json.dumps({
+            "tabs": [
+                {"location": {"FileSystem": str(path)}, "display_title": path.name}
+                for path in (background_tab, folder)
+            ],
+            "active": 1,
+        })
     startup = subprocess.STARTUPINFO()
     startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     startup.wShowWindow = 4  # SW_SHOWNOACTIVATE
@@ -147,7 +155,7 @@ def start_window(executable, root, folder):
         )
 
 
-def inspect_windows(target, other, require_selection=False):
+def inspect_windows(target, other, require_selection=False, background_tab=False):
     script = Path(__file__).with_name("verify-browser-download-reveal-windows.ps1")
     cmd = [
         "pwsh", "-NoProfile", "-File", str(script),
@@ -156,6 +164,8 @@ def inspect_windows(target, other, require_selection=False):
     ]
     if require_selection:
         cmd.append("-RequireSelection")
+    if background_tab:
+        cmd.append("-BackgroundTab")
     result = subprocess.run(cmd, capture_output=True, encoding="utf-8", timeout=28)
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or result.stdout.strip())
@@ -194,6 +204,10 @@ def run(args):
         EXPLORER_LOG_DIR=str(fallback_log), EXPLORER_AUTO_CLOSE_MS="10000",
         SUPEREXPLORER_DISABLE_REPEATED_LAUNCH_DETECTION="1",
     )
+    if args.explorer:
+        fallback_extension_state = root / "fallback-extension-state"
+        fallback_extension_state.mkdir()
+        environment["EXPLORER_UITEST_EXTENSION_STATE_ROOT"] = str(fallback_extension_state)
 
     with ExitStack() as cleanup, ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
         target = other = initial = None
@@ -206,14 +220,20 @@ def run(args):
             decoy.mkdir()
             (decoy / "other-window.txt").write_text("decoy", encoding="utf-8")
             (decoy / FILENAME).write_text("same name in another directory", encoding="utf-8")
-            target = start_window(explorer, root / "target-window", downloads)
+            if args.background_tab:
+                foreground_folder = root / "active Fixture"
+                foreground_folder.mkdir()
+                (foreground_folder / "active-window.txt").write_text("active tab", encoding="utf-8")
+                target = start_window(explorer, root / "target-window", foreground_folder, downloads)
+            else:
+                target = start_window(explorer, root / "target-window", downloads)
             cleanup.callback(lambda: close_fixture(target, hwnds.get("targetWindow")))
             other = start_window(explorer, root / "other-window", decoy)
             cleanup.callback(lambda: close_fixture(other, hwnds.get("otherWindow")))
             cleanup.callback(
                 lambda: restore_foreground(original_foreground, (hwnds.get("targetWindow"), hwnds.get("otherWindow")))
             )
-            initial = inspect_windows(target, other)
+            initial = inspect_windows(target, other, background_tab=args.background_tab)
             hwnds.update(initial)
             for window in ("target-window", "other-window"):
                 probe = root / window / "extension-state" / "safe-mode-probe-v1.json"
@@ -274,7 +294,9 @@ def run(args):
                                 )
                             raise
                         if target is not None:
-                            selection = inspect_windows(target, other, require_selection=True)
+                            selection = inspect_windows(
+                                target, other, require_selection=True, background_tab=args.background_tab
+                            )
                             if any(fallback_log.glob("*.log")):
                                 raise RuntimeError("Shell reveal launched a fallback SuperExplorer process")
                             if any(selection[key] != initial[key] for key in ("targetWindow", "otherWindow")):
@@ -292,7 +314,7 @@ def run(args):
                             "browser": args.browser,
                             "browserVersion": browser.capabilities["browserVersion"],
                             "headless": True,
-                            "mode": "warm" if target is not None else "cold",
+                            "mode": "background-tab" if args.background_tab else "warm" if target is not None else "cold",
                             "control": control,
                             "selection": selection,
                             "actionToVerifiedMs": action_to_verified_ms,
@@ -316,7 +338,10 @@ def main():
     for name in ("executable", "driver", "reveal", "output"):
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.add_argument("--explorer", type=Path, help="Test reuse of two real SuperExplorer windows built with uitest-support")
+    parser.add_argument("--background-tab", action="store_true", help="Start with the download folder in an inactive tab")
     args = parser.parse_args()
+    if args.background_tab and not args.explorer:
+        parser.error("--background-tab requires --explorer")
     try:
         result = run(args)
         (args.output / "results.json").write_text(json.dumps(result, indent=2), encoding="utf-8")

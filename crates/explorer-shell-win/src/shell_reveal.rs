@@ -385,11 +385,11 @@ fn belongs_to_application(hwnd: u64, executable: &Path) -> bool {
 
 type RevealCallback = Arc<dyn Fn(PathBuf, PathBuf) + Send + Sync>;
 
-/// Publishes the active folder of one live window. The registration follows
-/// that window's lifetime, and delivers requests only to its own callback.
+/// Publishes the open folders of one live window. The registrations follow
+/// that window's lifetime and deliver requests only to its own callback.
 pub struct ShellRevealWindow {
     hwnd: u64,
-    folder: Mutex<Option<PathBuf>>,
+    folders: Mutex<Vec<PathBuf>>,
     callback: RevealCallback,
 }
 
@@ -397,24 +397,33 @@ impl ShellRevealWindow {
     pub fn new(hwnd: u64, callback: impl Fn(PathBuf, PathBuf) + Send + Sync + 'static) -> Self {
         Self {
             hwnd,
-            folder: Mutex::new(None),
+            folders: Mutex::new(Vec::new()),
             callback: Arc::new(callback),
         }
     }
 
     pub fn set_folder(&self, folder: Option<&Path>) {
-        let folder = folder.filter(|path| path.is_absolute()).map(Path::to_owned);
-        let Ok(mut current) = self.folder.lock() else {
+        self.set_folders(folder);
+    }
+
+    pub fn set_folders<'a>(&self, folders: impl IntoIterator<Item = &'a Path>) {
+        let mut requested = Vec::<PathBuf>::new();
+        for folder in folders.into_iter().filter(|path| path.is_absolute()) {
+            if !requested.iter().any(|path| windows_path_eq(path, folder)) {
+                requested.push(folder.to_owned());
+            }
+        }
+        let Ok(mut current) = self.folders.lock() else {
             return;
         };
-        if *current == folder || self.hwnd == 0 {
+        if *current == requested || self.hwnd == 0 {
             return;
         }
-        *current = folder.clone();
+        *current = requested.clone();
         if let Some(registrar) = registrar() {
             registrar.update(Update {
                 hwnd: self.hwnd,
-                folder,
+                folders: requested,
                 callback: Arc::clone(&self.callback),
             });
         }
@@ -429,7 +438,7 @@ impl Drop for ShellRevealWindow {
 
 struct Update {
     hwnd: u64,
-    folder: Option<PathBuf>,
+    folders: Vec<PathBuf>,
     callback: RevealCallback,
 }
 
@@ -467,20 +476,32 @@ fn run_registrar(receiver: mpsc::Receiver<Update>, wake: &OwnedHandle) {
     let Ok(_apartment) = crate::sta::ApartmentGuard::initialize() else {
         return;
     };
-    let mut registrations = HashMap::<u64, Registration>::new();
+    let mut registrations = HashMap::<u64, Vec<Registration>>::new();
     loop {
         dispatch_pending_messages();
         loop {
             match receiver.try_recv() {
                 Ok(update) => {
-                    registrations.remove(&update.hwnd);
-                    if let Some(folder) = update.folder {
-                        match Registration::open(update.hwnd, folder, update.callback) {
-                            Ok(registration) => {
-                                registrations.insert(update.hwnd, registration);
-                            }
+                    if update.folders.is_empty() {
+                        registrations.remove(&update.hwnd);
+                        continue;
+                    }
+                    let registered = registrations.entry(update.hwnd).or_default();
+                    registered.retain(|entry| {
+                        update.folders.iter().any(|folder| {
+                            windows_path_eq(&entry.target.folder, folder)
+                        })
+                    });
+                    for folder in update.folders {
+                        if registered.iter().any(|entry| {
+                            windows_path_eq(&entry.target.folder, &folder)
+                        }) {
+                            continue;
+                        }
+                        match Registration::open(update.hwnd, folder, Arc::clone(&update.callback)) {
+                            Ok(registration) => registered.push(registration),
                             Err(error) => {
-                                tracing::debug!(%error, "could not register Shell reveal window")
+                                tracing::debug!(%error, "could not register Shell reveal window");
                             }
                         }
                     }
@@ -1180,6 +1201,8 @@ mod tests {
         std::fs::create_dir(&navigated).unwrap();
         let first_file = first.join("previous.txt");
         std::fs::write(&first_file, "previous folder fixture").unwrap();
+        let background_file = navigated.join("background.txt");
+        std::fs::write(&background_file, "background folder fixture").unwrap();
         let file = second.join("報告 å.txt");
         std::fs::write(&file, "fixture").unwrap();
         let first_window = TestWindow::new();
@@ -1231,13 +1254,22 @@ mod tests {
         ));
         assert!(!reveal_in_registered_application(&first, &file));
 
-        first_registration.set_folder(Some(&navigated));
+        first_registration.set_folders([first.as_path(), navigated.as_path()]);
         wait_for_registration(&navigated, first_window.id());
-        assert!(!reveal_in_open_application(
-            &executable,
-            &first,
-            &first_file
-        ));
+        wait_for_registration(&first, first_window.id());
+        assert!(reveal_in_registered_application(&navigated, &background_file));
+        assert_eq!(
+            receive.recv_timeout(Duration::from_secs(3)).unwrap(),
+            (1, navigated.clone(), background_file),
+        );
+        first_registration.set_folder(Some(&navigated));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !application_folder_browsers(&executable, &first).is_empty() {
+            assert!(Instant::now() < deadline, "closed tab stayed registered");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(!reveal_in_open_application(&executable, &first, &first_file));
+        wait_for_registration(&navigated, first_window.id());
         wait_for_registration(&second, second_window.id());
 
         first_registration.set_folder(Some(&second));

@@ -6320,7 +6320,7 @@ fn create_explorer_root(
     };
     root.attach_live_window_publisher(Arc::new(move |tabs, active| {
         #[cfg(windows)]
-        shell_reveal.set_folder(tabs.get(active).and_then(|(location, _)| location.path()));
+        shell_reveal.set_folders(tabs.iter().filter_map(|(location, _)| location.path()));
         crate::explorer_handoff::publish_live_window(tabs, active);
     }));
     root.attach_handoff_to_file_explorer(Arc::new(|tabs, active| {

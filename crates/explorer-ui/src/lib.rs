@@ -5636,7 +5636,21 @@ impl ExplorerRoot {
                 }
                 InterceptedTabEvent::RegisteredSelection { location, item } => {
                     took_request = true;
-                    if let Some(command) = self.state.reveal_in_registered_window(location, item) {
+                    let active_matches = self
+                        .state
+                        .tabs()
+                        .active_tab()
+                        .history
+                        .current()
+                        .is_some_and(|entry| {
+                            state::locations_identify_same_child(&entry.location, &location)
+                        });
+                    let command = if active_matches {
+                        self.state.reveal_in_registered_window(location, item)
+                    } else {
+                        self.state.open_or_reuse_intercepted_tab(location, Some(item))
+                    };
+                    if let Some(command) = command {
                         self.submit_command(command);
                         opened = true;
                     } else {

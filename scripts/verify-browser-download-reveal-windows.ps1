@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][int]$TargetProcessId,
     [Parameter(Mandatory)][int]$OtherProcessId,
     [Parameter(Mandatory)][string]$FileName,
-    [switch]$RequireSelection
+    [switch]$RequireSelection,
+    [switch]$BackgroundTab
 )
 
 Set-StrictMode -Version Latest
@@ -57,7 +58,8 @@ function Find-FileRow($Root, [string]$Name) {
 
 $target = Get-Window $TargetProcessId
 $other = Get-Window $OtherProcessId
-$targetMarker = Find-FileRow $target 'target-window.txt'
+$targetMarkerName = if ($BackgroundTab -and !$RequireSelection) { 'active-window.txt' } else { 'target-window.txt' }
+$targetMarker = Find-FileRow $target $targetMarkerName
 $otherMarker = Find-FileRow $other 'other-window.txt'
 $otherRow = Find-FileRow $other $FileName
 $targetSelection = 0
@@ -80,10 +82,20 @@ if ($targetSelection -ne $expected -or $otherSelection -ne 0) {
     throw "Unexpected selection counts. Target $targetSelection, other $otherSelection, expected target $expected."
 }
 
+$tabCondition = [Windows.Automation.PropertyCondition]::new(
+    [Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [Windows.Automation.ControlType]::TabItem
+)
+$targetTabCount = $target.FindAll([Windows.Automation.TreeScope]::Descendants, $tabCondition).Count
+if ($BackgroundTab -and $targetTabCount -ne 2) {
+    throw "The target window has $targetTabCount tabs. Expected the two original tabs."
+}
+
 [ordered]@{
     targetWindow = $target.Current.NativeWindowHandle
     targetProcess = $TargetProcessId
     targetSelected = $targetSelection
+    targetTabCount = $targetTabCount
     otherWindow = $other.Current.NativeWindowHandle
     otherProcess = $OtherProcessId
     otherSelected = $otherSelection
