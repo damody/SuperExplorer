@@ -1,5 +1,10 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 虛擬桌面視窗遮蔽與工作列更新
+
+- Windows 11 私有桌面重複三次新增、DWM 遮蔽、解除遮蔽及關閉測試視窗。工作列的應用程式按鈕依序出現、消失、恢復及移除。從呼叫遮蔽操作到工作列更新為 31–32 ms，解除遮蔽同為 31–32 ms。三輪時鐘皆持續更新，工作列每輪只複製一次設定快照。[Microsoft DWM 視窗屬性](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute)
+- Windows 平台與桌面程式共 237 項測試通過，原生測試確認兩種遮蔽通知在下一次定期全量掃描前更新視窗清單。Release 建置通過。測試只操作專用視窗，互動桌面的 Win+Ctrl+方向鍵切換和真實跨桌面移動仍待實測。原始紀錄位於 `SuperDesktop/target/virtual-desktop-events-2ba7a6a85cd446219d181e036e4be9c2/verified-1` 至 `verified-3`。
+
 ## 2026-12-20 工作列補查全螢幕狀態
 
 - 工作列因前景全螢幕視窗而隱藏時，每約 500 ms 複查一次前景狀態。若漏掉視窗通知，仍可發現全螢幕已退出或切換。正常閒置且視窗監聽有效時，仍由視窗事件更新。DWM 已遮蔽的視窗也不再被當作可見的全螢幕視窗。
