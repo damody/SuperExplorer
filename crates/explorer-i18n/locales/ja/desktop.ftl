@@ -389,3 +389,5 @@ menu-open-in-terminal = 端末で開く
 menu-close-lock-owners = ロックしているプロセスをすべて閉じる
 menu-extract-here = ここに展開
 menu-open-with-none = 使用できるアプリがありません
+
+desktop-performance-process-memory-summary = プライベート コミット合計: { $private } · 測定済み { $measured } / { $total } プロセス

@@ -184,6 +184,7 @@ desktop-performance-all-processes = All processes
 desktop-performance-image-name = Process
 desktop-performance-pid = PID
 desktop-performance-private-mib = Private (MiB)
+desktop-performance-process-memory-summary = Private commit total: { $private } · { $measured } of { $total } processes measured
 desktop-performance-working-set-mib = Working set (MiB)
 desktop-performance-empty-processes = No matching processes
 desktop-performance-process-memory-unavailable = Process memory unavailable

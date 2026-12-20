@@ -389,3 +389,5 @@ menu-open-in-terminal = Open in Terminal
 menu-close-lock-owners = Close all locking processes
 menu-extract-here = Extract here
 menu-open-with-none = No applications found
+
+desktop-performance-process-memory-summary = Tổng bộ nhớ riêng đã cam kết: { $private } · Đã đo { $measured } trong số { $total } tiến trình

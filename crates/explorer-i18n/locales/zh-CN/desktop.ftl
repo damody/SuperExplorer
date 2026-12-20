@@ -310,6 +310,7 @@ desktop-performance-all-processes = 所有进程
 desktop-performance-image-name = 进程
 desktop-performance-pid = PID
 desktop-performance-private-mib = 私有提交 (MiB)
+desktop-performance-process-memory-summary = 私有提交合计：{ $private } · 已读取 { $measured } / { $total } 个进程
 desktop-performance-working-set-mib = 工作集 (MiB)
 desktop-performance-empty-processes = 没有匹配的进程
 desktop-performance-process-memory-unavailable = 无法获取进程内存

@@ -389,3 +389,5 @@ menu-open-in-terminal = Open in Terminal
 menu-close-lock-owners = Close all locking processes
 menu-extract-here = Extract here
 menu-open-with-none = No applications found
+
+desktop-performance-process-memory-summary = Łączna zatwierdzona pamięć prywatna: { $private } · Zmierzono { $measured } z { $total } procesów

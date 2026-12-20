@@ -389,3 +389,5 @@ menu-open-in-terminal = 터미널에서 열기
 menu-close-lock-owners = 잠그고 있는 프로세스 모두 닫기
 menu-extract-here = 여기에 압축 풀기
 menu-open-with-none = 사용할 수 있는 앱이 없습니다
+
+desktop-performance-process-memory-summary = 전용 커밋 합계: { $private } · 프로세스 { $total }개 중 { $measured }개 측정

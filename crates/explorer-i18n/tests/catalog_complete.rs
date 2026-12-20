@@ -134,6 +134,8 @@ fn sample_args() -> FluentArgs<'static> {
     args.set("phase", "phase");
     args.set("completed", 1);
     args.set("total", 2);
+    args.set("measured", 2);
+    args.set("private", "48.0 MiB");
     args.set("percent", 50);
     args.set("bytes", "1 KB");
     args.set("total-bytes", "2 KB");
@@ -180,6 +182,19 @@ fn catalog_lookup_is_non_empty_and_not_the_key() {
                 locale.bcp47()
             );
         }
+    }
+}
+
+#[test]
+fn process_memory_summary_resolves_in_each_locale() {
+    let key = "desktop-performance-process-memory-summary";
+    let args = sample_args();
+    for locale in AppLocale::ALL {
+        let source = fs::read_to_string(locales_root().join(locale.bcp47()).join("desktop.ftl"))
+            .expect("desktop catalog");
+        assert!(message_ids(&source).contains(key), "{}", locale.bcp47());
+        let summary = Catalog::new(locale).t_args(key, &args);
+        assert!(summary.contains("48.0 MiB"), "{} {summary}", locale.bcp47());
     }
 }
 

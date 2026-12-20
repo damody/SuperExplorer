@@ -181,6 +181,7 @@ desktop-performance-all-processes = 所有程序
 desktop-performance-image-name = 程序
 desktop-performance-pid = PID
 desktop-performance-private-mib = 私有配置 (MiB)
+desktop-performance-process-memory-summary = 私有配置合計：{ $private } · 已讀取 { $measured } / { $total } 個程序
 desktop-performance-working-set-mib = 工作集 (MiB)
 desktop-performance-empty-processes = 沒有符合的程序
 desktop-performance-process-memory-unavailable = 無法取得程序記憶體
