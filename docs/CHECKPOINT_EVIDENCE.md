@@ -1,5 +1,12 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 拆開開始選單的圖示載入與繪製量測
+
+- 私有桌面的開始選單量測新增 `-IsolateRendering -LoadIconsWithoutPainting`。測試照常擷取、轉換及暫存圖示，畫面使用佔位圖。記錄需出現已載入的圖示數量，避免空目錄或圖示載入失敗被誤判成低記憶體用量。這個模式只在有時限的預覽測試中可啟用。
+- Windows 11 私有桌面開啟 24 個測試捷徑的目錄，依三種繪製模式各執行兩輪。相較於開啟前，完整選單開啟後的私有記憶體 P95 增加 20.44–20.66 MiB，關閉五秒後仍多 17.62–17.87 MiB。停用圖示載入時，開啟後增加 8.64–9.32 MiB，關閉後多 1.96–2.76 MiB。純底色視窗關閉後多 1.77–2.65 MiB。六輪都讀到三個 SuperDesktop 程序。
+- 使用加入新量測模式的組建，沿用同一台 Windows 11、測試捷徑與取樣設定，各兩輪都確認已準備 28 個圖示。只載入圖示時，開啟選單增加 15.40–15.93 MiB，關閉後多 8.57–8.84 MiB。以上是兩個組建的程序資源對照，涵蓋圖示準備及畫面繪製的整體成本，尚未定位到個別配置或 DirectX 物件。
+- Windows 桌面程式與工作列共 238 項測試通過，3 項既有測試略過，release 建置通過。原始記錄位於 `target/start-retained-render-breakdown-1797778942845`。
+
 ## 2026-12-20 把檔案拖到 Windows 工作列的程式按鈕即可開啟
 
 - Windows 工作列上的桌面程式可收到拖放的檔案路徑，每個路徑各自傳給同一個程式。拖到檔案總管按鈕上的資料夾會沿用 SuperExplorer 的資料夾交接。工作列只接受可回報 Copy 的拖放，保留來源。 [WinRust v0.8.7 的拖放行為](https://github.com/Lemxy/WinRust/blob/v0.8.7/plugins/topbar/src/dropopen.rs) [Rust 的程式引數介面](https://doc.rust-lang.org/std/process/struct.Command.html#method.args)
