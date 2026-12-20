@@ -1,5 +1,11 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 SuperExplorer 啟動後的 broker 與 worker 程序數
+
+- Windows 11 build 26300 私有桌面使用同一套 release 執行檔，每輪建立新的應用程式設定、外掛狀態和空白資料夾。開啟後立即取樣兩輪，等待 18 秒再取樣兩輪，每輪 12 個樣本。四輪取樣均為 `SuperExplorer`、一個 `explorer-extension-broker` 和一個 `explorer-extension-worker`，且均正常退出。留在背景的兩個程序用於預熱檔案右鍵選單，測試期間未啟用檔案預覽。
+- 一開始的兩輪，整棵程序樹的私有記憶體 P95 為 278.13–279.38 MiB，worker 約 23.15–24.43 MiB，平均 CPU 為單一邏輯核心的 8.06–10.04%。暖機後整棵程序樹為 191.99–192.76 MiB，worker 約 17.80–17.98 MiB，broker 約 0.89 MiB。暖機後的兩輪均未量到 broker 或 worker 的 CPU 時間增加。
+- 使用 `SuperDesktop/scripts/PrivateDesktopFixture.cs` 啟動隔離 GUI，並以 `SuperDesktop/scripts/measure-desktop-process-tree.ps1` 取樣。測試未重新安裝套件，執行檔雜湊、診斷和各次取樣位於 `target/native-marker-coordination-322d2c9f/broker-idle-1797746851316`。
+
 ## 2026-12-20 SuperExplorer 共用外掛狀態下的並行啟動
 
 - 瀏覽器測試初次並行啟動兩個一般組建的視窗時，其中一個因外掛標記狀態錯誤退出。用隔離目錄讓 8 個執行緒同步啟動、執行呼叫與結束，連續 8 輪可重現誤拒及狀態讀取錯誤。
