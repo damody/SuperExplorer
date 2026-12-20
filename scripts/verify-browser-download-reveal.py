@@ -155,13 +155,18 @@ def start_window(executable, root, folder, background_tab=None, shared_state=Non
         )
 
 
-def inspect_windows(target, other, require_selection=False, background_tab=False):
+def inspect_windows(
+    target=None, other=None, *, require_selection=False, background_tab=False,
+    executable=None, before_launch=False,
+):
     script = Path(__file__).with_name("verify-browser-download-reveal-windows.ps1")
-    cmd = [
-        "pwsh", "-NoProfile", "-File", str(script),
-        "-TargetProcessId", str(target.pid), "-OtherProcessId", str(other.pid),
-        "-FileName", FILENAME,
-    ]
+    cmd = ["pwsh", "-NoProfile", "-File", str(script), "-FileName", FILENAME]
+    if executable is None:
+        cmd += ["-TargetProcessId", str(target.pid), "-OtherProcessId", str(other.pid)]
+    else:
+        cmd += ["-FixtureExecutable", str(executable)]
+        if before_launch:
+            cmd.append("-BeforeLaunch")
     if require_selection:
         cmd.append("-RequireSelection")
     if background_tab:
@@ -208,6 +213,9 @@ def run(args):
         fallback_extension_state = root / "fallback-extension-state"
         fallback_extension_state.mkdir()
         environment["EXPLORER_UITEST_EXTENSION_STATE_ROOT"] = str(fallback_extension_state)
+    if args.cold_window:
+        environment["SUPEREXPLORER_BACKGROUND"] = "1"
+        environment["EXPLORER_AUTO_CLOSE_MS"] = "20000"
 
     with ExitStack() as cleanup, ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
         target = other = initial = None
@@ -217,6 +225,9 @@ def run(args):
             ctypes.windll.user32.GetForegroundWindow.restype = ctypes.c_void_p
             original_foreground = ctypes.windll.user32.GetForegroundWindow()
             (downloads / "target-window.txt").write_text("target", encoding="utf-8")
+            if args.cold_window:
+                cleanup.callback(lambda: restore_foreground(original_foreground, (hwnds.get("targetWindow"),)))
+        if args.explorer and not args.cold_window:
             decoy = root / "其他 Fixture"
             decoy.mkdir()
             (decoy / "other-window.txt").write_text("decoy", encoding="utf-8")
@@ -292,9 +303,11 @@ def run(args):
                                 or button.get_attribute("tooltiptext")
                                 or button.get_attribute("id")
                             )
+                            if args.cold_window:
+                                inspect_windows(executable=explorer, before_launch=True)
                             clicked = monotonic()
                             button.click()
-                            if target is None:
+                            if not args.explorer:
                                 wait.until(
                                     lambda _: capture.is_file(),
                                     "The browser did not send a Shell selection to the resident",
@@ -305,7 +318,11 @@ def run(args):
                                     browser.page_source, encoding="utf-8"
                                 )
                             raise
-                        if target is not None:
+                        if args.cold_window:
+                            selection = inspect_windows(executable=explorer)
+                            hwnds.update(selection)
+                            mode = "cold-window"
+                        elif target is not None:
                             selection = inspect_windows(
                                 target, other, require_selection=True, background_tab=args.background_tab
                             )
@@ -313,10 +330,12 @@ def run(args):
                                 raise RuntimeError("Shell reveal launched a fallback SuperExplorer process")
                             if any(selection[key] != initial[key] for key in ("targetWindow", "otherWindow")):
                                 raise RuntimeError("Shell reveal replaced an existing window")
+                            mode = "background-tab" if args.background_tab else "warm"
                         else:
                             selection = capture.read_text(encoding="utf-8").splitlines()
                             if selection != ["/select,", str(path)]:
                                 raise RuntimeError(f"Unexpected Shell selection: {selection!r}")
+                            mode = "cold"
                         action_to_verified_ms = round((monotonic() - clicked) * 1000)
                         with helper.open("rb") as executable:
                             helper_hash = hashlib.file_digest(executable, "sha256").hexdigest()
@@ -326,7 +345,7 @@ def run(args):
                             "browser": args.browser,
                             "browserVersion": browser.capabilities["browserVersion"],
                             "headless": True,
-                            "mode": "background-tab" if args.background_tab else "warm" if target is not None else "cold",
+                            "mode": mode,
                             "sharedExtensionState": args.shared_extension_state,
                             "control": control,
                             "selection": selection,
@@ -350,10 +369,13 @@ def main():
     parser.add_argument("browser", choices=("chrome", "firefox"))
     for name in ("executable", "driver", "reveal", "output"):
         parser.add_argument(f"--{name}", required=True, type=Path)
-    parser.add_argument("--explorer", type=Path, help="Test reuse of two real SuperExplorer windows built with uitest-support")
+    parser.add_argument("--explorer", type=Path, help="Use a real SuperExplorer built with uitest-support")
+    parser.add_argument("--cold-window", action="store_true", help="Start and verify a real Explorer window from the browser request")
     parser.add_argument("--background-tab", action="store_true", help="Start with the download folder in an inactive tab")
     parser.add_argument("--shared-extension-state", action="store_true", help="Start both windows with the same isolated extension state")
     args = parser.parse_args()
+    if args.cold_window and (not args.explorer or args.background_tab or args.shared_extension_state):
+        parser.error("--cold-window requires --explorer and cannot be combined with warm-window options")
     if args.background_tab and not args.explorer:
         parser.error("--background-tab requires --explorer")
     if args.shared_extension_state and not args.explorer:

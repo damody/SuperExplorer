@@ -1,5 +1,11 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 瀏覽器下載交接的 SuperExplorer 冷啟動驗證
+
+- `scripts/verify-browser-download-reveal.py --explorer <SuperExplorer.exe> --cold-window` 會在按下「在資料夾中顯示」之前確認專用的 SuperExplorer 執行檔尚未啟動。交接後以執行檔路徑找到新程序，確認視窗顯示本次下載資料夾，並透過 Windows UI Automation 確認選中 Unicode 下載檔。
+- Chrome 159 與 Firefox 162 均完成冷啟動並選中 `下載 β.txt`。最終兩輪從按鈕到確認選取分別為 1,156 ms 與 1,125 ms，包含瀏覽器與 UI Automation 的開銷。Chrome 背景分頁重用和 Firefox 的原始引數交接也通過複驗。原始報告位於 `target/browser-cold-window-1797752271086` 下的 `*-final` 目錄。
+- 瀏覽器使用獨立設定檔與無視窗模式。SuperExplorer 使用已驗證的 `uitest-support` 組建與隔離外掛狀態，並沿用登入工作階段的 Windows Shell。正式安裝版接管後的同一流程仍待獨立 Windows 驗收。
+
 ## 2026-12-20 系統狀態主機斷線立即清除舊狀態
 
 - 狀態主機的回覆管線關閉後會立刻通知工作列，清除該程序留下的狀態，並依既有 500 ms 間隔重試。每個連線分別追蹤斷線狀態，舊讀取執行緒退出時不會影響替換程序。

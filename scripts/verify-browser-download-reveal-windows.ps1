@@ -1,10 +1,13 @@
 #Requires -Version 7.0
+[CmdletBinding(DefaultParameterSetName = 'Reuse')]
 param(
-    [Parameter(Mandatory)][int]$TargetProcessId,
-    [Parameter(Mandatory)][int]$OtherProcessId,
+    [Parameter(Mandatory, ParameterSetName = 'Reuse')][int]$TargetProcessId,
+    [Parameter(Mandatory, ParameterSetName = 'Reuse')][int]$OtherProcessId,
+    [Parameter(Mandatory, ParameterSetName = 'Cold')][string]$FixtureExecutable,
+    [Parameter(ParameterSetName = 'Cold')][switch]$BeforeLaunch,
     [Parameter(Mandatory)][string]$FileName,
-    [switch]$RequireSelection,
-    [switch]$BackgroundTab
+    [Parameter(ParameterSetName = 'Reuse')][switch]$RequireSelection,
+    [Parameter(ParameterSetName = 'Reuse')][switch]$BackgroundTab
 )
 
 Set-StrictMode -Version Latest
@@ -56,12 +59,31 @@ function Find-FileRow($Root, [string]$Name) {
     throw "File row '$Name' was missing from window $($Root.Current.NativeWindowHandle)."
 }
 
+$cold = $PSCmdlet.ParameterSetName -eq 'Cold'
+if ($cold) {
+    $executable = (Get-Item -LiteralPath $FixtureExecutable).FullName
+    $processName = [IO.Path]::GetFileNameWithoutExtension($executable)
+    $deadline = [DateTime]::UtcNow.AddSeconds(12)
+    do {
+        $processes = @(Get-Process -Name $processName -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -ieq $executable })
+        if ($BeforeLaunch) {
+            if ($processes.Count -ne 0) { throw 'The cold fixture was already running before the browser action.' }
+            return '{}'
+        }
+        if ($processes.Count -gt 1) { throw 'The download started more than one fixture process.' }
+        if ($processes.Count -eq 1) {
+            $TargetProcessId = $processes[0].Id
+            break
+        }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if (!$TargetProcessId) { throw 'The download did not open the cold SuperExplorer fixture.' }
+    $RequireSelection = $true
+}
 $target = Get-Window $TargetProcessId
-$other = Get-Window $OtherProcessId
 $targetMarkerName = if ($BackgroundTab -and !$RequireSelection) { 'active-window.txt' } else { 'target-window.txt' }
 $targetMarker = Find-FileRow $target $targetMarkerName
-$otherMarker = Find-FileRow $other 'other-window.txt'
-$otherRow = Find-FileRow $other $FileName
 $targetSelection = 0
 
 if ($RequireSelection) {
@@ -76,7 +98,15 @@ if ($RequireSelection) {
 }
 
 $targetSelection += [int](Test-RowSelected $targetMarker)
-$otherSelection = [int](Test-RowSelected $otherMarker) + [int](Test-RowSelected $otherRow)
+$otherSelection = 0
+$otherHandle = $null
+if (!$cold) {
+    $other = Get-Window $OtherProcessId
+    $otherMarker = Find-FileRow $other 'other-window.txt'
+    $otherRow = Find-FileRow $other $FileName
+    $otherSelection = [int](Test-RowSelected $otherMarker) + [int](Test-RowSelected $otherRow)
+    $otherHandle = $other.Current.NativeWindowHandle
+}
 $expected = if ($RequireSelection) { 1 } else { 0 }
 if ($targetSelection -ne $expected -or $otherSelection -ne 0) {
     throw "Unexpected selection counts. Target $targetSelection, other $otherSelection, expected target $expected."
@@ -96,7 +126,7 @@ if ($BackgroundTab -and $targetTabCount -ne 2) {
     targetProcess = $TargetProcessId
     targetSelected = $targetSelection
     targetTabCount = $targetTabCount
-    otherWindow = $other.Current.NativeWindowHandle
+    otherWindow = $otherHandle
     otherProcess = $OtherProcessId
     otherSelected = $otherSelection
 } | ConvertTo-Json
