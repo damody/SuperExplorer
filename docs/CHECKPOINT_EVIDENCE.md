@@ -1,5 +1,10 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 網路與電源面板的 Windows 設定入口
+
+- 「網路與電源」面板提供「網路設定」及「電源設定」按鈕，分別開啟 Windows 的網路與網際網路、電源與睡眠頁面。Wi-Fi 清單與電源狀態仍由原有主機提供。開啟設定時會請求顯示視窗，且無需向 Windows 保留新程序的控制代碼。 [Windows 設定 URI](https://learn.microsoft.com/en-us/windows/apps/develop/launch/launch-settings)
+- Windows 11 私有桌面用 UI Automation 找到工作列與兩個按鈕，再以滑鼠訊息點擊。每次點擊各派送一次正確的 URI。隔離測試使用記錄替身，實際 Settings 視窗顯示仍待互動桌面複驗。另在試用的專用狀態主機中斷後，工作列約 793 ms 收到新主機的狀態。358 項 Windows 平台、工作列介面及桌面程式測試通過，release 建置及 20 種語系的新增按鈕文字驗證通過。紀錄位於 `SuperDesktop/target/network-power-settings-119d5dfdc8aa4744881b8abc850dda52`。
+
 ## 2026-12-20 從磁碟用量在 SuperExplorer 開啟根目錄
 
 - Windows 11 私有桌面從工作列右鍵開啟「系統效能」，進入「磁碟用量」後分別點擊 C 槽和 D 槽的開啟按鈕。隔離的 SuperExplorer 子程序各自顯示預期的根目錄項目，結束後的工作階段記錄也逐一確認為所選根目錄。驗證只讀取兩個磁碟的根目錄，測試設定與記錄皆寫入獨立目錄。
