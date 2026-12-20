@@ -1,5 +1,12 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-20 工作列只在找到 Explorer 候選視窗時驗證其身分
+
+- 私有桌面或其他沒有 Explorer Shell 視窗的桌面可直接回報未找到。找到候選視窗時，仍驗證 Windows 目錄內 `explorer.exe` 的簽章、程序映像路徑和登入工作階段。正式 Shell 使用完整螢幕範圍時省略工作列配置用的 Explorer 查詢。
+- Windows 11 私有桌面在同一個測試執行檔中依舊、新、新、舊交錯呼叫已提交的舊實作與新版，每輪 20 次，四輪均確認沒有 Explorer Shell 視窗。舊版查詢中位數為 7.54、7.14 ms，最慢為 29.83、27.36 ms。新版兩輪中位數最多 1 µs，最慢為 9、12 µs。另用新版在登入桌面確認仍能辨識既有 Explorer。
+- 工作列另做四輪私有桌面閒置測試，三個程序的私有記憶體 P95 舊版為 102.82–102.94 MiB，新版為 101.20–101.54 MiB。主程序平均 CPU 舊版為單一邏輯核心的 2.24–2.25%，新版為 2.79–3.10%。查詢時間明顯縮短，這組閒置資料未量到 CPU 下降。新組建的開始選單暖開首繪中位數為 16 ms，最慢 29 ms。
+- 385 項 Windows 測試及 release 建置通過，5 項既有測試略過。私有桌面的模擬顯示器接拔、主螢幕切換、睡眠恢復及上下停駐與重啟保存複驗通過。原始紀錄位於 `target/taskbar-idle-state-1797781943499`。
+
 ## 2026-12-20 降低 Windows 通知已同步時的完整備援查詢頻率
 
 - Windows 通知清單已同步時，完整備援查詢由每 5 秒改為每 15 秒。初始同步和錯誤後仍每 5 秒重試。通知新增或移除的回呼仍在下一次既有的通知請求處理，主動清除和移除通知也會立即核對。 [Microsoft 的 NotificationChanged 文件](https://learn.microsoft.com/en-us/uwp/api/windows.ui.notifications.management.usernotificationlistener.notificationchanged)
