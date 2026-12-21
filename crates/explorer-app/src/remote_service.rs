@@ -73,6 +73,23 @@ fn arm_request_deadline(context: &explorer_model::RequestContext) {
     });
 }
 
+/// Converts remote Unix seconds into the Windows FILETIME tick sort key the file view expects.
+fn remote_unix_seconds_filetime_ticks(seconds: u64) -> Option<u64> {
+    seconds.checked_add(11_644_473_600)?.checked_mul(10_000_000)
+}
+
+fn format_remote_unix_time(seconds: u64) -> String {
+    i64::try_from(seconds)
+        .ok()
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+        .map(|utc| {
+            utc.with_timezone(&chrono::Local)
+                .format("%Y/%m/%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
 fn remote_file_entry(entry: RemoteEntry) -> Option<FileEntry> {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     entry.location.hash(&mut hasher);
@@ -83,6 +100,10 @@ fn remote_file_entry(entry: RemoteEntry) -> Option<FileEntry> {
         location: entry.location,
         is_container: entry.kind.is_container(),
         metadata: FileEntryMetadata {
+            modified_display: entry.modified_unix_seconds.map(format_remote_unix_time),
+            modified_sort_key: entry
+                .modified_unix_seconds
+                .and_then(remote_unix_seconds_filetime_ticks),
             size_bytes: entry.size,
             unix_mode: entry.unix_mode,
             type_display: Some(type_display),
@@ -116,10 +137,10 @@ fn remote_metadata_file_entry(metadata: RemoteMetadata) -> Option<FileEntry> {
         location: metadata.location,
         is_container: metadata.kind.is_container(),
         metadata: FileEntryMetadata {
-            modified_display: metadata
+            modified_display: metadata.modified_unix_seconds.map(format_remote_unix_time),
+            modified_sort_key: metadata
                 .modified_unix_seconds
-                .map(|seconds| format!("Unix {seconds}")),
-            modified_sort_key: metadata.modified_unix_seconds,
+                .and_then(remote_unix_seconds_filetime_ticks),
             size_bytes: metadata.size,
             unix_mode: metadata.unix_mode,
             type_display: Some(type_display),
@@ -3795,6 +3816,7 @@ mod tests {
                 kind,
                 size: Some(12000),
                 unix_mode: None,
+                modified_unix_seconds: None,
             }])
         }
         fn download(
@@ -4928,6 +4950,7 @@ mod tests {
                 kind,
                 size: Some(12),
                 unix_mode: Some(0o100644),
+                modified_unix_seconds: None,
             };
             let row = remote_file_entry(remote_entry.clone()).expect("row identity");
             assert_eq!(row.location, location);
@@ -4999,6 +5022,7 @@ mod tests {
                 kind,
                 size: Some(index as u64),
                 unix_mode: Some(0o100644),
+                modified_unix_seconds: None,
             })
             .expect("listed row identity");
             assert_eq!(listed.is_container, is_container, "listed {name}");

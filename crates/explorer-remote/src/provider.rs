@@ -101,6 +101,7 @@ pub struct RemoteEntry {
     pub kind: RemoteEntryKind,
     pub size: Option<u64>,
     pub unix_mode: Option<u32>,
+    pub modified_unix_seconds: Option<u64>,
 }
 
 /// Authoritative metadata for one remote descriptor, including the directory currently being

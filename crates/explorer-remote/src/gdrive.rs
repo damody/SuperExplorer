@@ -1073,6 +1073,10 @@ fn remote_entry_from_file(
         kind,
         size,
         unix_mode: None,
+        modified_unix_seconds: file
+            .get("modifiedTime")
+            .and_then(serde_json::Value::as_str)
+            .and_then(parse_rfc3339_unix_seconds),
     })
 }
 

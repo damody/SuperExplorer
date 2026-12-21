@@ -436,6 +436,7 @@ impl RemoteProvider for FtpProvider {
                     },
                     size: entry.size,
                     unix_mode: entry.unix_mode,
+                    modified_unix_seconds: entry.modified_unix_seconds,
                 });
             }
             Ok(output)

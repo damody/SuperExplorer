@@ -997,6 +997,7 @@ mod tests {
                     kind,
                     size,
                     unix_mode: None,
+                    modified_unix_seconds: None,
                 }
             };
             Ok(if location.components == ["root"] {

@@ -28,14 +28,22 @@ emit_entry() {
     entry_path="$2"
     entry_name=${entry_path##*/}
     entry_hex=$(printf '%s' "$entry_name" | od -An -tx1 | tr -d '[:space:]') || exit 21
-    entry_stat=$(stat -c '%f:%s' "$entry_path" 2>/dev/null || true)
+    entry_stat=$(stat -c '%f:%s:%Y' "$entry_path" 2>/dev/null || true)
     entry_mode=${entry_stat%%:*}
+    entry_rest=${entry_stat#*:}
+    entry_mtime=${entry_rest#*:}
     entry_size=''
     case "$entry_kind" in
-        f) entry_size=${entry_stat#*:} ;;
-        lf) entry_size=$(stat -L -c '%s' "$entry_path" 2>/dev/null || true) ;;
+        f) entry_size=${entry_rest%%:*} ;;
+        lf|ld)
+            entry_target_stat=$(stat -L -c '%s:%Y' "$entry_path" 2>/dev/null || true)
+            if [ -n "$entry_target_stat" ]; then
+                [ "$entry_kind" = lf ] && entry_size=${entry_target_stat%%:*}
+                entry_mtime=${entry_target_stat#*:}
+            fi
+            ;;
     esac
-    printf '%s\t%s\t%s\t%s\n' "$entry_kind" "$entry_hex" "$entry_mode" "$entry_size"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$entry_kind" "$entry_hex" "$entry_mode" "$entry_size" "$entry_mtime"
 }
 
 [ -d "$parent_path" ] || exit 20
@@ -100,6 +108,7 @@ pub struct AdbDirectoryEntry {
     pub kind: RemoteEntryKind,
     pub unix_mode: Option<u32>,
     pub size: Option<u64>,
+    pub modified_unix_seconds: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1082,6 +1091,7 @@ impl<R: AdbCommandRunner> RemoteProvider for AdbProvider<R> {
                     kind: raw.kind,
                     size: raw.size,
                     unix_mode: raw.unix_mode,
+                    modified_unix_seconds: raw.modified_unix_seconds,
                 })
             })
             .collect()
@@ -1375,7 +1385,7 @@ fn parse_directory_entries(stdout: &[u8]) -> Result<Vec<AdbDirectoryEntry>> {
         .lines()
         .filter(|line| !line.is_empty())
         .map(|line| {
-            let mut fields = line.splitn(4, '\t');
+            let mut fields = line.splitn(5, '\t');
             let token = fields.next().unwrap_or_default();
             let encoded_name = fields
                 .next()
@@ -1385,6 +1395,9 @@ fn parse_directory_entries(stdout: &[u8]) -> Result<Vec<AdbDirectoryEntry>> {
                 .filter(|value| !value.is_empty())
                 .and_then(|value| u32::from_str_radix(value, 16).ok());
             let size = fields.next().and_then(|value| value.parse::<u64>().ok());
+            let modified_unix_seconds = fields
+                .next()
+                .and_then(|value| value.trim().parse::<u64>().ok());
             if encoded_name.len() % 2 != 0 || encoded_name.is_empty() {
                 bail!("ADB directory record has an invalid encoded name");
             }
@@ -1421,6 +1434,7 @@ fn parse_directory_entries(stdout: &[u8]) -> Result<Vec<AdbDirectoryEntry>> {
                 size: matches!(kind, RemoteEntryKind::File | RemoteEntryKind::FileSymlink)
                     .then_some(size)
                     .flatten(),
+                modified_unix_seconds,
             })
         })
         .collect()
@@ -1990,45 +2004,65 @@ mod tests {
                     kind: RemoteEntryKind::File,
                     unix_mode: None,
                     size: None,
+                    modified_unix_seconds: None,
                 },
                 AdbDirectoryEntry {
                     name: "dir".to_owned(),
                     kind: RemoteEntryKind::Directory,
                     unix_mode: None,
                     size: None,
+                    modified_unix_seconds: None,
                 },
                 AdbDirectoryEntry {
                     name: "file-link".to_owned(),
                     kind: RemoteEntryKind::FileSymlink,
                     unix_mode: None,
                     size: None,
+                    modified_unix_seconds: None,
                 },
                 AdbDirectoryEntry {
                     name: "dir-link".to_owned(),
                     kind: RemoteEntryKind::DirectorySymlink,
                     unix_mode: None,
                     size: None,
+                    modified_unix_seconds: None,
                 },
                 AdbDirectoryEntry {
                     name: "broken".to_owned(),
                     kind: RemoteEntryKind::BrokenSymlink,
                     unix_mode: None,
                     size: None,
+                    modified_unix_seconds: None,
                 },
                 AdbDirectoryEntry {
                     name: "cycle".to_owned(),
                     kind: RemoteEntryKind::CircularSymlink,
                     unix_mode: None,
                     size: None,
+                    modified_unix_seconds: None,
                 },
                 AdbDirectoryEntry {
                     name: "space and \ttab".to_owned(),
                     kind: RemoteEntryKind::File,
                     unix_mode: None,
                     size: None,
+                    modified_unix_seconds: None,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn parses_directory_entry_modification_time() {
+        let entries = parse_directory_entries(
+            b"f\t66696c65\t81a4\t12\t1700000000\nd\t646972\t41ed\t\t1700000100\nf\t78\t81a4\t1\t\n",
+        )
+        .unwrap();
+        assert_eq!(entries[0].modified_unix_seconds, Some(1_700_000_000));
+        assert_eq!(entries[0].size, Some(12));
+        assert_eq!(entries[1].modified_unix_seconds, Some(1_700_000_100));
+        assert_eq!(entries[1].size, None);
+        assert_eq!(entries[2].modified_unix_seconds, None);
     }
 
     #[test]

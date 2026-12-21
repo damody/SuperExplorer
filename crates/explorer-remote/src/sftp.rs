@@ -273,6 +273,7 @@ impl RemoteProvider for SftpProvider {
                     kind,
                     size: entry.metadata().size,
                     unix_mode: entry.metadata().permissions,
+                    modified_unix_seconds: entry.metadata().mtime.map(u64::from),
                 });
             }
             Self::disconnect(session).await;
