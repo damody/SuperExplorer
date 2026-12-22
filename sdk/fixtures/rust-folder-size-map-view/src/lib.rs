@@ -143,23 +143,22 @@ fn layout_siblings(
         .unwrap_or_default()
         / 500;
     let remaining = available_total.saturating_sub(known_sum);
-    let unfinished_pool = if unknown_count == 0 {
-        0
-    } else if remaining > 0 {
-        remaining
+    // Without a measured parent there is no known remainder. Give each
+    // pending sibling the average known weight, so a lone small file does
+    // not claim most of the viewport while all folders are still pending.
+    let unknown_weight = if remaining > 0 {
+        remaining.checked_div(unknown_count)
     } else {
-        known_sum.max(1) / 3
-    };
-    let unknown_weight = unfinished_pool
-        .checked_div(unknown_count)
-        .unwrap_or(0)
-        .max(1);
+        known_sum.checked_div(siblings.len() as u64 - unknown_count)
+    }
+    .unwrap_or(1)
+    .max(1);
     let mut placements = Vec::with_capacity(siblings.len());
     layout_balanced(
         siblings,
         bounds,
         minimum_weight.max(1),
-        unknown_weight.max(1),
+        unknown_weight,
         &mut placements,
     );
     for (index, (node, node_bounds)) in placements.into_iter().enumerate() {
@@ -554,6 +553,55 @@ mod tests {
         assert_eq!(plan.rectangles[1].height_millionths, 1_000_000);
         assert!(plan.rectangles[0].detail.contains("30 bytes"));
         assert!(plan.status.is_empty());
+    }
+
+    #[test]
+    fn pending_folders_share_space_with_a_single_known_file() {
+        let nodes = (1..=30)
+            .map(|id| SizeMapNodeV1 {
+                node_id: StableIdV1::new(EXTENSION_ID_NAMESPACE_V1, id),
+                parent_id: ROption::RNone,
+                name: RString::from(id.to_string()),
+                kind: if id == 1 {
+                    SizeMapNodeKindV1::FILE
+                } else {
+                    SizeMapNodeKindV1::DIRECTORY
+                },
+                exact_bytes: (id == 1).then_some(35_226).into(),
+                status: if id == 1 {
+                    SizeMapNodeStatusV1::COMPLETE
+                } else {
+                    SizeMapNodeStatusV1::PARTIAL
+                },
+            })
+            .collect::<Vec<_>>();
+        let children = HashMap::from([(None, nodes.iter().collect())]);
+        let mut rectangles = Vec::new();
+        layout_siblings(
+            &children,
+            None,
+            BoundsV1 {
+                x: 0,
+                y: 0,
+                width: 1_000_000,
+                height: 1_000_000,
+            },
+            0,
+            35_226,
+            35_226,
+            color(),
+            color(),
+            None,
+            0,
+            0,
+            0,
+            &mut rectangles,
+        );
+        assert_eq!(rectangles.len(), 30);
+        for rect in rectangles {
+            let area = u64::from(rect.width_millionths) * u64::from(rect.height_millionths);
+            assert!((33_000_000_000..34_000_000_000).contains(&area));
+        }
     }
 
     #[test]

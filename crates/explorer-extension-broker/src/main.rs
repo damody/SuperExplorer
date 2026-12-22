@@ -12,8 +12,8 @@
 
 use explorer_common::configure_background_command;
 use explorer_extension_protocol::{
-    BrokerRequestId, Frame, FrameDecoder, MessageKind, PROTOCOL_VERSION, SessionNonce,
-    StartPayload, authenticate,
+    BrokerRequestId, CONTEXT_MENU_PREPARE, ContextMenuPayload, Frame, FrameDecoder, MessageKind,
+    OperationClass, PROTOCOL_VERSION, SessionNonce, StartPayload, authenticate,
 };
 use std::{
     io::{BufRead as _, Read as _, Write as _},
@@ -52,6 +52,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .is_some_and(|value| value == "1");
     let mut pool: Option<WorkerPool> = None;
     let mut active_preview: Option<ActivePreview> = None;
+    // Keep the initialized folder background ready while the pointer moves over its rows.
+    let mut prepared_menus: [Option<(ContextMenuPayload, PreparedWorker)>; 2] = [None, None];
     let mut preview_quarantine =
         explorer_extension_broker::QuarantineRegistry::new(2, Duration::from_secs(60), 256);
     loop {
@@ -86,14 +88,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let preview_digest = preview_handler_digest(&request);
                     let start_payload = StartPayload::decode(&request.payload).ok();
                     let preview_session_start = start_payload.as_ref().is_some_and(|payload| {
-                        payload.operation == explorer_extension_protocol::OperationClass::Preview
+                        payload.operation == OperationClass::Preview
                             && payload.flags & 0x4000_0000 != 0
                     });
                     let preview_session_command = start_payload.as_ref().is_some_and(|payload| {
-                        payload.operation == explorer_extension_protocol::OperationClass::Preview
+                        payload.operation == OperationClass::Preview
                             && payload.flags & 0x2000_0000 != 0
                     });
-                    let response = if preview_session_command {
+                    let menu_prepare = start_payload.as_ref().filter(|start| {
+                        start.operation == OperationClass::ContextMenu
+                            && start.flags == (0x8000_0000 | CONTEXT_MENU_PREPARE)
+                    });
+                    let response = if let Some(start) = menu_prepare {
+                        if let Some(pid) =
+                            prepare_context_menu(&mut prepared_menus, pool.as_ref(), start)
+                        {
+                            terminal_with_feature(
+                                nonce,
+                                request.request_id,
+                                pid,
+                                "context-menu-preparing",
+                            )
+                        } else {
+                            terminal(nonce, request.request_id, "context-menu-unavailable")
+                        }
+                    } else if preview_session_command {
                         let unload = start_payload.as_ref().is_some_and(|payload| {
                             matches!(
                                 explorer_extension_protocol::PreviewMessage::decode(
@@ -121,10 +140,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         response
                     } else {
                         let context_menu = start_payload.as_ref().is_some_and(|payload| {
-                            payload.operation
-                                == explorer_extension_protocol::OperationClass::ContextMenu
+                            payload.operation == OperationClass::ContextMenu
                         });
-                        let worker = take_worker(pool.as_ref(), context_menu);
+                        let prepared = start_payload
+                            .as_ref()
+                            .filter(|start| context_menu && start.flags == 0x8000_0000)
+                            .and_then(|start| take_prepared_menu(&mut prepared_menus, start));
+                        let worker = prepared.or_else(|| take_worker(pool.as_ref(), context_menu));
                         let response = run_worker(&request, nonce, &mut output, worker);
                         if let Some(digest) = preview_digest
                             && preview_terminal_is_failure(&response)
@@ -311,9 +333,7 @@ fn write_worker_packet(output: &mut impl std::io::Write, payload: &[u8]) -> std:
 
 fn preview_handler_digest(request: &Frame) -> Option<String> {
     let payload = StartPayload::decode(&request.payload).ok()?;
-    if payload.operation != explorer_extension_protocol::OperationClass::Preview
-        || payload.flags & 0x2000_0000 != 0
-    {
+    if payload.operation != OperationClass::Preview || payload.flags & 0x2000_0000 != 0 {
         return None;
     }
     let identity = if payload.flags & 0x4000_0000 != 0 {
@@ -399,11 +419,11 @@ fn run_worker(
     }
     let deadline = Instant::now()
         + match payload.operation {
-            explorer_extension_protocol::OperationClass::ContextMenu => Duration::from_secs(300),
+            OperationClass::ContextMenu => Duration::from_secs(300),
             // Image providers can legitimately take several seconds on a cold cache or for a
             // large JPEG. They still run in a disposable worker, so this does not block the UI
             // or weaken crash isolation.
-            explorer_extension_protocol::OperationClass::Thumbnail => Duration::from_secs(8),
+            OperationClass::Thumbnail => Duration::from_secs(8),
             _ => Duration::from_secs(3),
         };
     let Some(stdout) = worker.output.take() else {
@@ -523,6 +543,59 @@ struct PreparedWorker {
     _job: WorkerJob,
 }
 
+fn write_worker_request(
+    input: &mut std::process::ChildStdin,
+    start: &StartPayload,
+) -> std::io::Result<()> {
+    let bytes = start
+        .encode()
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+    input.write_all(&len.to_le_bytes())?;
+    input.write_all(&bytes)
+}
+
+fn prepare_context_menu(
+    slots: &mut [Option<(ContextMenuPayload, PreparedWorker)>; 2],
+    pool: Option<&WorkerPool>,
+    start: &StartPayload,
+) -> Option<u32> {
+    let payload = ContextMenuPayload::decode(&start.descriptor).ok()?;
+    if !payload.matches_prepared(&payload) {
+        return None;
+    }
+    let slot = &mut slots[usize::from(payload.background)];
+    if let Some((previous, worker)) = slot.as_mut()
+        && previous.matches_prepared(&payload)
+        && matches!(worker.child.try_wait(), Ok(None))
+    {
+        return Some(worker.child.id());
+    }
+    drop(slot.take());
+    let mut worker = take_worker(pool, true)?;
+    if !worker
+        .input
+        .as_mut()
+        .is_some_and(|input| write_worker_request(input, start).is_ok())
+    {
+        return None;
+    }
+    let pid = worker.child.id();
+    *slot = Some((payload, worker));
+    Some(pid)
+}
+
+fn take_prepared_menu(
+    slots: &mut [Option<(ContextMenuPayload, PreparedWorker)>; 2],
+    start: &StartPayload,
+) -> Option<PreparedWorker> {
+    let show = ContextMenuPayload::decode(&start.descriptor).ok()?;
+    let (previous, mut worker) = slots[usize::from(show.background)].take()?;
+    (previous.matches_prepared(&show) && matches!(worker.child.try_wait(), Ok(None)))
+        .then_some(worker)
+}
+
 impl Drop for PreparedWorker {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -620,7 +693,9 @@ impl WorkerPool {
         let shared: SharedPool = std::sync::Arc::new((
             std::sync::Mutex::new(PoolState {
                 spares: Vec::with_capacity(capacity),
-                last_activity: Instant::now().checked_sub(REFILL_DELAY).unwrap_or_else(Instant::now),
+                last_activity: Instant::now()
+                    .checked_sub(REFILL_DELAY)
+                    .unwrap_or_else(Instant::now),
                 closed: false,
             }),
             std::sync::Condvar::new(),

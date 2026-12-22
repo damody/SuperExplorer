@@ -249,6 +249,8 @@ fn run(
         ApplicationLifecycle::start_with_plugins(diagnostics.clone(), &plugin_dlls)?;
 
     let model = WorkspaceModel::new();
+    #[cfg(windows)]
+    explorer_ui::state::install_native_drop_handler(explorer_shell_win::try_filezilla_drop);
     let ui = ExplorerUiState::default();
     let jobs = JobSchedulerConfig::default();
     #[cfg(windows)]

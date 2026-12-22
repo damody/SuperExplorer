@@ -563,6 +563,67 @@ impl BrokerClient {
         request: &explorer_model::ContextMenuRequest,
         cancellation: &explorer_model::CancellationToken,
     ) -> Result<explorer_model::ContextMenuOutcome, BrokerClientError> {
+        let start = Self::context_menu_start(request, 0x8000_0000)?;
+        let mut response = self.invoke_with_timeout(
+            MessageKind::Start,
+            start,
+            self.inner.policy.interactive_timeout,
+            Some(cancellation),
+            PreviewSessionChange::Unchanged,
+        )?;
+        if response.payload == b"context-menu-prepared-stale" {
+            response = self.invoke_with_timeout(
+                MessageKind::Start,
+                Self::context_menu_start(request, 0x8000_0000)?,
+                self.inner.policy.interactive_timeout,
+                Some(cancellation),
+                PreviewSessionChange::Unchanged,
+            )?;
+        }
+        let text =
+            std::str::from_utf8(&response.payload).map_err(|_| BrokerClientError::Protocol)?;
+        if let Ok(outcome) = decode_context_menu_terminal(text, &request.target) {
+            return Ok(outcome);
+        }
+        Err(if text == "timeout" {
+            BrokerClientError::Timeout
+        } else if text.contains("unavailable") {
+            BrokerClientError::Disconnected
+        } else {
+            BrokerClientError::Protocol
+        })
+    }
+
+    /// Schedules a speculative build without waiting for Shell and returns its worker PID.
+    ///
+    /// # Errors
+    /// Returns a transport or protocol error if the broker could not accept the request.
+    pub fn prepare_context_menu(
+        &self,
+        request: &explorer_model::ContextMenuRequest,
+    ) -> Result<u32, BrokerClientError> {
+        let start = Self::context_menu_start(
+            request,
+            0x8000_0000 | explorer_extension_protocol::CONTEXT_MENU_PREPARE,
+        )?;
+        let response = self.invoke_with_timeout(
+            MessageKind::Start,
+            start,
+            Duration::from_millis(500),
+            None,
+            PreviewSessionChange::Unchanged,
+        )?;
+        if response.payload == b"context-menu-preparing" && response.feature_bits != 0 {
+            Ok(response.feature_bits)
+        } else {
+            Err(BrokerClientError::Protocol)
+        }
+    }
+
+    fn context_menu_start(
+        request: &explorer_model::ContextMenuRequest,
+        flags: u32,
+    ) -> Result<Vec<u8>, BrokerClientError> {
         let (background, descriptors) = match &request.target {
             explorer_model::ShellContextMenuTarget::Background { parent } => {
                 (true, vec![encode_location_descriptor(parent)])
@@ -596,32 +657,13 @@ impl BrokerClient {
         }
         .encode()
         .map_err(|_| BrokerClientError::Protocol)?;
-        let start = StartPayload {
+        StartPayload {
             operation: ProtocolOperationClass::ContextMenu,
-            flags: 0x8000_0000,
+            flags,
             descriptor: payload,
         }
         .encode()
-        .map_err(|_| BrokerClientError::Protocol)?;
-        let response = self.invoke_with_timeout(
-            MessageKind::Start,
-            start,
-            self.inner.policy.interactive_timeout,
-            Some(cancellation),
-            PreviewSessionChange::Unchanged,
-        )?;
-        let text =
-            std::str::from_utf8(&response.payload).map_err(|_| BrokerClientError::Protocol)?;
-        if let Ok(outcome) = decode_context_menu_terminal(text, &request.target) {
-            return Ok(outcome);
-        }
-        Err(if text == "timeout" {
-            BrokerClientError::Timeout
-        } else if text.contains("unavailable") {
-            BrokerClientError::Disconnected
-        } else {
-            BrokerClientError::Protocol
-        })
+        .map_err(|_| BrokerClientError::Protocol)
     }
 
     /// Extracts a thumbnail in a disposable provider process and returns only validated pixels.

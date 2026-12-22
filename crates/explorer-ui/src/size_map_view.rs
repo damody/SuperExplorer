@@ -231,12 +231,41 @@ pub struct SizeMapMeasuredValueV1 {
 }
 
 impl SizeMapVisualsV1 {
+    // Batch totals can arrive long before the hierarchy, or succeed when
+    // the tree exceeds its node limit. Merge only into the render snapshot.
+    pub(crate) fn apply_folder_totals(
+        &mut self,
+        context: &RequestContext,
+        sizes: &crate::folder_size_column::FolderSizeColumnVisuals,
+    ) {
+        if !sizes.context.as_ref().is_some_and(|current| {
+            current.tab_id == context.tab_id && current.generation == context.generation
+        }) {
+            return;
+        }
+        for id in sizes.values.keys() {
+            if let Some(bytes) = sizes.value_for(id) {
+                let value = self.values.entry(id.clone()).or_default();
+                if value.partial || value.exact_bytes.is_none() {
+                    *value = SizeMapMeasuredValueV1 {
+                        exact_bytes: Some(bytes),
+                        ..Default::default()
+                    };
+                }
+            }
+        }
+    }
+
     pub fn node_for(&self, entry: &explorer_model::FileEntry) -> SizeMapNodeV1 {
         let measured = self.values.get(&entry.id);
         let exact_bytes = if entry.is_container {
             measured.and_then(|value| (!value.partial).then_some(value.exact_bytes).flatten())
         } else {
-            entry.metadata.size_bytes
+            entry.metadata.size_bytes.or_else(|| {
+                measured
+                    .filter(|value| !value.partial)
+                    .and_then(|value| value.exact_bytes)
+            })
         };
         SizeMapNodeV1 {
             item_id: entry.id.clone(),
@@ -375,6 +404,60 @@ pub fn is_supported_size_map_config(config: &SizeMapViewConfigV1) -> bool {
 mod tests {
     use super::*;
     use explorer_extension_ui_api::{EXTENSION_ID_NAMESPACE_V1, ViewNavigationOperationV1};
+
+    #[test]
+    fn size_map_uses_current_complete_totals_while_tree_is_pending() {
+        use crate::folder_size_column::{
+            FolderSizeColumnVisuals, FolderSizeResultV1, VisualColumnConfigV1,
+        };
+        use explorer_model::{FileEntry, Generation, LocationDescriptor, TabId};
+
+        let tab = TabId::new();
+        let context = RequestContext::new(tab, Generation::new(1));
+        let mut sizes = FolderSizeColumnVisuals::new(VisualColumnConfigV1::default());
+        sizes.begin_context(&context);
+        let mut map = SizeMapVisualsV1::default();
+        let mut entries = Vec::new();
+        for (index, bytes) in [9_000_000_000, 3_000_000_000, 0].into_iter().enumerate() {
+            let id = ShellItemId::from_provider_bytes(index.to_le_bytes()).unwrap();
+            sizes.insert_result(FolderSizeResultV1 {
+                context: context.clone(),
+                item_id: id.clone(),
+                exact_bytes: Some(bytes),
+                directory_facts: None,
+                partial: false,
+                error: None,
+            });
+            map.values.insert(
+                id.clone(),
+                SizeMapMeasuredValueV1 {
+                    exact_bytes: None,
+                    partial: true,
+                    error: Some("Shared folder snapshot".into()),
+                },
+            );
+            entries.push(FileEntry {
+                id,
+                display_name: index.to_string(),
+                location: LocationDescriptor::file_system(index.to_string()),
+                is_container: true,
+                metadata: Default::default(),
+            });
+        }
+        map.apply_folder_totals(&RequestContext::new(tab, Generation::new(2)), &sizes);
+        assert!(
+            map.recursive_nodes_for(&entries)
+                .iter()
+                .all(|n| n.exact_bytes.is_none())
+        );
+        map.apply_folder_totals(&RequestContext::new(tab, Generation::new(1)), &sizes);
+        let nodes = map.recursive_nodes_for(&entries);
+        assert_eq!(
+            nodes.iter().map(|n| n.exact_bytes).collect::<Vec<_>>(),
+            [Some(9_000_000_000), Some(3_000_000_000), Some(0)]
+        );
+        assert!(nodes.iter().all(|n| !n.partial && n.error.is_none()));
+    }
 
     #[test]
     fn interaction_bridge_authorizes_current_opaque_nodes_only() {

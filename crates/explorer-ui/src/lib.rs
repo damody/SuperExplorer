@@ -65,10 +65,10 @@ pub mod remote_symlink_window;
 pub mod state;
 pub mod theme;
 pub mod typography;
-#[cfg(target_os = "linux")]
-mod window_resize_linux;
 #[cfg(test)]
 mod ui_latency_tests;
+#[cfg(target_os = "linux")]
+mod window_resize_linux;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -567,7 +567,8 @@ fn open_paths_with(
         explorer_freedesktop::shell::set_default_app(first, desktop_id)
             .map_err(|error| error.technical_detail)?;
     }
-    explorer_freedesktop::shell::open_with(desktop_id, paths).map_err(|error| error.technical_detail)
+    explorer_freedesktop::shell::open_with(desktop_id, paths)
+        .map_err(|error| error.technical_detail)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1566,10 +1567,22 @@ impl Default for UiTokens {
     }
 }
 
+#[derive(Clone)]
+struct ContextMenuHover {
+    tab: explorer_model::TabId,
+    generation: explorer_model::Generation,
+    item_id: Option<explorer_model::ShellItemId>,
+    extended_verbs: bool,
+    since: Instant,
+}
+
 /// Minimal render root used by the M0 executable checkpoint.
 pub struct ExplorerRoot {
     icon_retries: HashMap<explorer_model::ShellIconKey, (u8, Option<Instant>)>,
     menu_input_guard: Option<menu_input::MenuInputGuard>,
+    context_menu_hover: Option<ContextMenuHover>,
+    context_menu_hover_task: Option<gpui::Task<()>>,
+    context_menu_initial_directory: Option<(explorer_model::TabId, explorer_model::Generation)>,
     tokens: UiTokens,
     state: AppViewState,
     service: Option<Arc<dyn ExplorerService>>,
@@ -2566,6 +2579,9 @@ impl ExplorerRoot {
             pointer_capture_factory: None,
             pointer_capture: None,
             menu_input_guard: None,
+            context_menu_hover: None,
+            context_menu_hover_task: None,
+            context_menu_initial_directory: None,
             icon_retries: HashMap::new(),
             durable_state_observer: None,
             extension_settings_observer: None,
@@ -3501,15 +3517,17 @@ impl ExplorerRoot {
 
     /// Unmounts and ejects a Linux mount off the UI thread, then reports the outcome.
     #[cfg(target_os = "linux")]
-    fn eject_navigation_mount(location: &explorer_model::LocationDescriptor, cx: &mut Context<Self>) {
+    fn eject_navigation_mount(
+        location: &explorer_model::LocationDescriptor,
+        cx: &mut Context<Self>,
+    ) {
         let Some(mount_point) = location.path().map(std::path::Path::to_path_buf) else {
             return;
         };
-        let label = mount_point
-            .file_name()
-            .map_or_else(|| mount_point.display().to_string(), |name| {
-                name.to_string_lossy().into_owned()
-            });
+        let label = mount_point.file_name().map_or_else(
+            || mount_point.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
         let ejected = cx.background_executor().spawn(async move {
             let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
                 .map_err(|error| error.to_string())?;
@@ -3852,9 +3870,12 @@ impl ExplorerRoot {
             .iter()
             .filter_map(|entry| match &entry.location {
                 explorer_model::LocationDescriptor::FileSystem(path)
-                    if self
-                        .size_map_requested
-                        .insert((tab_id, generation, entry.id.clone())) =>
+                    if (entry.is_container || entry.metadata.size_bytes.is_none())
+                        && self.size_map_requested.insert((
+                            tab_id,
+                            generation,
+                            entry.id.clone(),
+                        )) =>
                 {
                     Some(size_map_view::SizeMapMeasureRequestV1 {
                         context: context.clone(),
@@ -4016,7 +4037,10 @@ impl ExplorerRoot {
         let require_directory_facts =
             DirectoryFactsDemandV1::from_settings(&self.state.view_settings()).any();
         runtime.set_directory_facts_active(require_directory_facts);
-        if !self.visual_column_descriptor_enabled && !require_directory_facts {
+        if !self.visual_column_descriptor_enabled
+            && !require_directory_facts
+            && !self.size_map_is_active()
+        {
             return;
         }
         let deleting_items = self.state.deleting_items();
@@ -5243,6 +5267,9 @@ impl ExplorerRoot {
             pointer_capture_factory: None,
             pointer_capture: None,
             menu_input_guard: None,
+            context_menu_hover: None,
+            context_menu_hover_task: None,
+            context_menu_initial_directory: None,
             icon_retries: HashMap::new(),
             durable_state_observer: None,
             extension_settings_observer: None,
@@ -5381,6 +5408,9 @@ impl ExplorerRoot {
             pointer_capture_factory: None,
             pointer_capture: None,
             menu_input_guard: None,
+            context_menu_hover: None,
+            context_menu_hover_task: None,
+            context_menu_initial_directory: None,
             icon_retries: HashMap::new(),
             durable_state_observer: None,
             extension_settings_observer: None,
@@ -5469,7 +5499,11 @@ impl ExplorerRoot {
     /// Records the final window snapshot, making closed-window order independent
     /// of which window most recently navigated or changed a setting.
     pub fn persist_before_window_close(&mut self, window: &Window, cx: &App) {
-        if self.tab_transfer.as_ref().is_some_and(|state| state.retired) {
+        if self
+            .tab_transfer
+            .as_ref()
+            .is_some_and(|state| state.retired)
+        {
             return;
         }
         self.capture_durable_window_placement(window, cx);
@@ -5627,8 +5661,9 @@ impl ExplorerRoot {
                 } => {
                     took_request = true;
                     reused_or_opened = true;
-                    if let Some(command) =
-                        self.state.open_or_reuse_intercepted_tab(location, select_item)
+                    if let Some(command) = self
+                        .state
+                        .open_or_reuse_intercepted_tab(location, select_item)
                     {
                         self.submit_command(command);
                         opened = true;
@@ -5648,7 +5683,8 @@ impl ExplorerRoot {
                     let command = if active_matches {
                         self.state.reveal_in_registered_window(location, item)
                     } else {
-                        self.state.open_or_reuse_intercepted_tab(location, Some(item))
+                        self.state
+                            .open_or_reuse_intercepted_tab(location, Some(item))
                     };
                     if let Some(command) = command {
                         self.submit_command(command);
@@ -5845,8 +5881,8 @@ impl ExplorerRoot {
     fn acquire_pointer_capture(&self, window: &Window) -> Option<Box<dyn PointerCaptureSession>> {
         // Without a factory there is nothing to capture; skip the native handle query.
         let factory = self.pointer_capture_factory.as_ref()?;
-        let hwnd = pointer_capture::window_handle_value(window)
-            .or_else(|| cfg!(test).then_some(0))?;
+        let hwnd =
+            pointer_capture::window_handle_value(window).or_else(|| cfg!(test).then_some(0))?;
         factory(hwnd)
     }
 
@@ -8573,6 +8609,61 @@ impl ExplorerRoot {
         }
     }
 
+    fn prepare_hover_context_menu(
+        &mut self,
+        item_id: Option<explorer_model::ShellItemId>,
+        extended_verbs: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !cfg!(windows) || self.service.is_none() {
+            return;
+        }
+        let tab = self.state.tabs().active_tab();
+        let target = ContextMenuHover {
+            tab: tab.id,
+            generation: tab.generation,
+            item_id,
+            extended_verbs,
+            since: Instant::now(),
+        };
+        if self.context_menu_hover.as_ref().is_some_and(|previous| {
+            previous.tab == target.tab
+                && previous.generation == target.generation
+                && previous.item_id == target.item_id
+                && previous.extended_verbs == target.extended_verbs
+                && previous.since.elapsed() < Duration::from_secs(15)
+        }) {
+            return;
+        }
+        let (owner, x, y) = chrome::context_menu_coordinates(window.mouse_position(), window);
+        let point = explorer_model::MenuPoint { x, y };
+        self.context_menu_hover = Some(target.clone());
+        self.context_menu_hover_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let _ = this.update(cx, |this, _| {
+                let tab = this.state.tabs().active_tab();
+                if tab.id == target.tab && tab.generation == target.generation {
+                    this.publish_context_lock_owner_items();
+                    if let Some((service, request)) =
+                        this.service
+                            .as_ref()
+                            .zip(this.state.context_menu_preparation(
+                                target.item_id.as_ref(),
+                                owner,
+                                point,
+                                target.extended_verbs,
+                            ))
+                    {
+                        service.prepare_context_menu(request);
+                    }
+                }
+            });
+        }));
+    }
+
     fn handle_action(
         &mut self,
         action: ExplorerAction,
@@ -8580,6 +8671,14 @@ impl ExplorerRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let ExplorerAction::PrepareContextMenu {
+            item_id,
+            extended_verbs,
+        } = &action
+        {
+            self.prepare_hover_context_menu(item_id.clone(), *extended_verbs, window, cx);
+            return;
+        }
         if matches!(action, ExplorerAction::CancelFocusedInput) && self.cancel_window_tab_drag() {
             cx.stop_active_drag(window);
             cx.notify();
@@ -10018,7 +10117,7 @@ impl ExplorerRoot {
             self.ensure_file_row_visible(row_index, window);
         }
         match action {
-            ExplorerAction::BeginContextItemGesture { .. } => {
+            ExplorerAction::BeginContextItemGesture { extended_verbs, .. } => {
                 // Selecting an unselected row rerenders that row between secondary-button down
                 // and up. Native capture keeps the release routed to this root even when the
                 // window is not topmost and the original GPUI element has been replaced.
@@ -10028,6 +10127,24 @@ impl ExplorerRoot {
                     tracing::debug!(
                         "native context-item gesture capture unavailable; using client capture"
                     );
+                }
+                if let Some(item_id) = self.state.pending_context_item_id() {
+                    self.context_menu_hover_task.take();
+                    self.publish_context_lock_owner_items();
+                    let (owner, x, y) =
+                        chrome::context_menu_coordinates(window.mouse_position(), window);
+                    if let Some((service, request)) =
+                        self.service
+                            .as_ref()
+                            .zip(self.state.context_menu_preparation(
+                                Some(&item_id),
+                                owner,
+                                explorer_model::MenuPoint { x, y },
+                                extended_verbs,
+                            ))
+                    {
+                        service.prepare_context_menu(request);
+                    }
                 }
             }
             ExplorerAction::ShowContextMenu { .. }
@@ -10701,7 +10818,9 @@ impl ExplorerRoot {
             self.execute_file_operation(request);
         }
         if action == ExplorerAction::ConfirmPermanentDelete
-            && self.state.permanent_delete_confirmation_empties_recycle_bin()
+            && self
+                .state
+                .permanent_delete_confirmation_empties_recycle_bin()
         {
             let (owner_window, _, _) =
                 chrome::context_menu_coordinates(gpui::point(px(0.0), px(0.0)), window);
@@ -12253,6 +12372,16 @@ impl Render for ExplorerRoot {
         self.shell_icons.release_unused_atlas_images(window);
         self.sync_active_file_scroll();
         self.sync_windows_appearance(window);
+        if cfg!(windows) && window.is_window_active() {
+            let tab = self.state.tabs().active_tab();
+            let directory = (tab.id, tab.generation);
+            if self.context_menu_initial_directory != Some(directory)
+                && tab.visible_snapshot().is_some()
+            {
+                self.context_menu_initial_directory = Some(directory);
+                self.prepare_hover_context_menu(None, false, window, cx);
+            }
+        }
         let window_title = active_window_title(self.state.tabs());
         if self.last_window_title.as_deref() != Some(window_title.as_str()) {
             window.set_window_title(&window_title);
@@ -12570,9 +12699,13 @@ impl Render for ExplorerRoot {
             )
             .with_size_map(
                 self.size_map_is_active(),
-                size_map_context
-                    .as_ref()
-                    .and_then(|_| self.size_map_visuals.clone()),
+                size_map_context.as_ref().and_then(|context| {
+                    let mut visuals = self.size_map_visuals.clone()?;
+                    if let Some(sizes) = &self.folder_size_visuals {
+                        visuals.apply_folder_totals(context, sizes);
+                    }
+                    Some(visuals)
+                }),
                 self.size_map_runtime.clone(),
                 size_map_context,
             )
@@ -16797,7 +16930,8 @@ mod tests {
             association_generation: root.icon_epochs.association(),
             overlay_generation: 7,
         };
-        root.item_overlay_epochs.insert(item, key.overlay_generation);
+        root.item_overlay_epochs
+            .insert(item, key.overlay_generation);
         let load = |root: &mut ExplorerRoot, key| {
             let payload =
                 explorer_model::ShellIconPayload::new(key, 1, 1, 4, vec![20, 40, 60, 255], None)
@@ -17251,7 +17385,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows path/platform semantics; Linux port tracked in docs/linux"
+    )]
     fn column_integrated_image_preview_publishes_a_fitted_texture_and_drops_stale_pixels() {
         use crate::column_view::{
             ColumnHandlerPhase, ColumnPreviewRoute, column_handler_phase, integrated_preview_frame,
@@ -17395,7 +17532,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows path/platform semantics; Linux port tracked in docs/linux"
+    )]
     fn column_view_selection_change_drops_stale_image_and_skips_offline_hydration() {
         let (mut root, entries) = preview_fixture_root();
         root.state
@@ -17642,7 +17782,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows path/platform semantics; Linux port tracked in docs/linux"
+    )]
     fn column_preview_handler_bounds_follow_resize_and_dpi_and_accelerators_stay_scoped() {
         let (mut root, entries) = preview_fixture_root();
         let service = Arc::new(RecordingService::default());
@@ -17750,7 +17893,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows path/platform semantics; Linux port tracked in docs/linux"
+    )]
     fn column_preview_handler_unloads_for_toggle_selection_tab_and_mode_and_recovers_after_timeout()
     {
         let (mut root, entries) = preview_fixture_root();
@@ -18941,7 +19087,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows path/platform semantics; Linux port tracked in docs/linux"
+    )]
     fn navigation_drive_cache_misses_are_reloaded_once_and_failures_do_not_spin() {
         let service = Arc::new(RecordingService::default());
         let mut root = ExplorerRoot {
@@ -19384,10 +19533,11 @@ mod tests {
         );
         let this_pc =
             explorer_model::LocationDescriptor::ParsingName("shell:MyComputerFolder".to_owned());
-        assert!(
-            root.state
-                .record_recent_location(this_pc.clone(), this_pc.editable_text(), now_seconds())
-        );
+        assert!(root.state.record_recent_location(
+            this_pc.clone(),
+            this_pc.editable_text(),
+            now_seconds()
+        ));
         let command = root
             .state
             .begin_active_navigation(
@@ -19412,7 +19562,11 @@ mod tests {
         };
         assert_eq!(names(&root), ["本機"]);
 
-        root.configure_locale(explorer_model::AppLocale::En, None, explorer_model::AppLocale::En);
+        root.configure_locale(
+            explorer_model::AppLocale::En,
+            None,
+            explorer_model::AppLocale::En,
+        );
         root.configure_quick_access(vec![explorer_model::PersistedQuickAccessPin {
             location: explorer_model::LocationDescriptor::file_system("/srv/pinned"),
             display_name: "pinned".to_owned(),

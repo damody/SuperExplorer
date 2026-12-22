@@ -32,6 +32,9 @@ pub trait ExplorerService: Send + Sync {
     /// Returns disconnect or internal endpoint status; an empty live queue is `Ok(None)`.
     fn try_recv(&self) -> Result<Option<ExplorerEvent>, ExplorerServiceError>;
 
+    /// Advises the native service of a probable pointer target without opening a menu.
+    fn prepare_context_menu(&self, _request: crate::ContextMenuRequest) {}
+
     /// Returns a bounded Host-owned snapshot. Implementations may perform local IPC, so callers
     /// must invoke this from a background worker rather than the UI thread.
     fn cache_telemetry_snapshot(&self) -> crate::CacheTelemetrySnapshotV1 {
@@ -1441,7 +1444,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows path/platform semantics; Linux port tracked in docs/linux"
+    )]
     fn base_icon_classifier_shares_normal_classes_and_preserves_special_identity() {
         let jpg_upper = icon_entry(1, r"C:\fixture\one.JPG", false);
         let jpg_lower = icon_entry(2, r"C:\fixture\two.jpg", false);

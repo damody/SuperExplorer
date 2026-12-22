@@ -4192,14 +4192,13 @@ pub(crate) fn bookmark_history_dir() -> Option<std::path::PathBuf> {
     if cfg!(test) {
         return None;
     }
-    explorer_common::paths::local_app_data()
-        .map(|root| {
-            std::path::PathBuf::from(root).join(
-                ["RustGpuiExplorer", "bookmarks", "v1", "history"]
-                    .iter()
-                    .collect::<std::path::PathBuf>(),
-            )
-        })
+    explorer_common::paths::local_app_data().map(|root| {
+        std::path::PathBuf::from(root).join(
+            ["RustGpuiExplorer", "bookmarks", "v1", "history"]
+                .iter()
+                .collect::<std::path::PathBuf>(),
+        )
+    })
 }
 
 pub(crate) fn list_bookmark_history_backups() -> Vec<BookmarkHistoryBackup> {
@@ -12031,8 +12030,7 @@ fn breadcrumb_linux_namespace_heading(
     if !cfg!(target_os = "linux") {
         return None;
     }
-    crate::navigation_pane::namespace_root_label(location?)
-        .filter(|(key, _)| *key != "nav-this-pc")
+    crate::navigation_pane::namespace_root_label(location?).filter(|(key, _)| *key != "nav-this-pc")
 }
 
 fn breadcrumb_remote_heading(
@@ -12371,7 +12369,9 @@ fn localized_search_placeholder(
     // Linux: Home / Quick access / Recycle Bin have no ancestry of their own, so a stale
     // breadcrumb would otherwise name the previous place ("Search This PC" on Home).
     let linux_namespace_root = cfg!(target_os = "linux")
-        .then(|| current.and_then(|entry| crate::navigation_pane::namespace_root_label(&entry.location)))
+        .then(|| {
+            current.and_then(|entry| crate::navigation_pane::namespace_root_label(&entry.location))
+        })
         .flatten()
         .map(|(key, _)| catalog.t(key));
     let breadcrumb_leaf = address
@@ -12598,6 +12598,11 @@ impl RenderOnce for NavigationPane {
                     .on_drop(move |paths: &gpui::ExternalPaths, window, cx| {
                         let effect =
                             negotiate_external_paths(paths, can_write, drop_destination.as_ref());
+                        if paths.is_native_files() {
+                            accept_native_drop(paths, drop_destination.as_ref(), effect);
+                            callback(&ExplorerAction::ClearExternalDrag, window, cx);
+                            return;
+                        }
                         callback(
                             &ExplorerAction::DropExternal {
                                 paths: paths.paths().to_vec(),
@@ -13268,30 +13273,30 @@ fn navigation_item_row(
             )))
         })
         .when_some(eject_target, |element, (callback, location)| {
-                element.child(
-                    div()
-                        .id(format!("navigation-eject-{index}"))
-                        .debug_selector(move || eject_selector.clone())
-                        .role(Role::Button)
-                        .aria_label(catalog.t("nav-eject"))
-                        .flex_none()
-                        .px(px(4.0))
-                        .rounded(px(3.0))
-                        .text_color(colors.text_secondary.to_gpui())
-                        .hover(move |style| style.bg(colors.control_hover.to_gpui()))
-                        .child("⏏")
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            callback(
-                                &ExplorerAction::EjectNavigationMount {
-                                    location: location.clone(),
-                                },
-                                window,
-                                cx,
-                            );
-                        }),
-                )
-            });
+            element.child(
+                div()
+                    .id(format!("navigation-eject-{index}"))
+                    .debug_selector(move || eject_selector.clone())
+                    .role(Role::Button)
+                    .aria_label(catalog.t("nav-eject"))
+                    .flex_none()
+                    .px(px(4.0))
+                    .rounded(px(3.0))
+                    .text_color(colors.text_secondary.to_gpui())
+                    .hover(move |style| style.bg(colors.control_hover.to_gpui()))
+                    .child("⏏")
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        callback(
+                            &ExplorerAction::EjectNavigationMount {
+                                location: location.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    }),
+            )
+        });
     row.when_some(
         available.then_some(()).zip(on_action).zip(location),
         |element, (((), callback), location)| {
@@ -14278,6 +14283,11 @@ impl RenderOnce for FileViewHost {
                             target_can_write,
                             background_destination.as_ref(),
                         );
+                        if paths.is_native_files() {
+                            accept_native_drop(paths, background_destination.as_ref(), effect);
+                            callback(&ExplorerAction::ClearExternalDrag, window, cx);
+                            return;
+                        }
                         callback(
                             &ExplorerAction::DropExternal {
                                 paths: paths.paths().to_vec(),
@@ -14753,6 +14763,7 @@ impl RenderOnce for FileViewHost {
                 };
                 let right_up_outside_name = right_press_outside_name.clone();
                 let right_out_outside_name = right_press_outside_name.clone();
+                let hover_outside_name = right_press_outside_name.clone();
                 let accessibility_activate = on_action.clone();
                 let row_region_id = format!("file-row-{visible_index}");
                 let row_visual = file_row_visual(colors, selected, selection_active);
@@ -14869,6 +14880,11 @@ impl RenderOnce for FileViewHost {
                                             &drop_destination,
                                             executable_drop,
                                         );
+                                        if paths.is_native_files() {
+                                            accept_native_drop(paths, Some(&drop_destination), effect);
+                                            drop_callback(&ExplorerAction::ClearExternalDrag, window, cx);
+                                            return;
+                                        }
                                         drop_callback(
                                             &ExplorerAction::DropExternal {
                                                 paths: paths.paths().to_vec(),
@@ -15019,6 +15035,18 @@ impl RenderOnce for FileViewHost {
                                 );
                             })
                             .on_mouse_move(move |event, window, cx| {
+                                if cfg!(windows) && event.pressed_button.is_none() {
+                                    cx.stop_propagation();
+                                    move_callback(
+                                        &ExplorerAction::PrepareContextMenu {
+                                            item_id: (!hover_outside_name(event.position))
+                                                .then(|| right_hover_item_id.clone()),
+                                            extended_verbs: event.modifiers.shift,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
                                 move_callback(
                                     &ExplorerAction::UpdateFileDrag {
                                         x: f32::from(event.position.x),
@@ -15653,39 +15681,64 @@ impl RenderOnce for FileViewHost {
             .flex_col()
             .overflow_hidden()
             .when_some(background_menu_action, |element, menu_callback| {
-                element.on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                    if !file_view_background_context_hit(
-                        f32::from(event.position.x),
-                        f32::from(event.position.y),
-                        file_origin_x,
-                        file_origin_y,
-                        viewport_width,
-                        background_menu_viewport_height,
-                        background_menu_header_height,
-                    ) {
-                        return;
-                    }
-                    // Row right-down handlers stop propagation first. Reaching this viewport owner
-                    // therefore means the press belongs to the directory background. Dispatch on
-                    // down because the scroll gesture can capture and consume the matching release.
-                    cx.stop_propagation();
-                    let (owner_window, x, y) = context_menu_coordinates(event.position, window);
-                    menu_callback(
-                        &ExplorerAction::ShowContextMenu {
-                            item_id: None,
-                            column_index: None,
-                            owner_window,
-                            x,
-                            y,
-                            client_x: f32::from(event.position.x),
-                            client_y: f32::from(event.position.y),
-                            keyboard_invoked: false,
-                            extended_verbs: event.modifiers.shift,
-                        },
-                        window,
-                        cx,
-                    );
-                })
+                let hover_callback = menu_callback.clone();
+                element
+                    .on_mouse_move(move |event, window, cx| {
+                        if cfg!(windows)
+                            && event.pressed_button.is_none()
+                            && file_view_background_context_hit(
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                file_origin_x,
+                                file_origin_y,
+                                viewport_width,
+                                background_menu_viewport_height,
+                                background_menu_header_height,
+                            )
+                        {
+                            hover_callback(
+                                &ExplorerAction::PrepareContextMenu {
+                                    item_id: None,
+                                    extended_verbs: event.modifiers.shift,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    })
+                    .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                        if !file_view_background_context_hit(
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            file_origin_x,
+                            file_origin_y,
+                            viewport_width,
+                            background_menu_viewport_height,
+                            background_menu_header_height,
+                        ) {
+                            return;
+                        }
+                        // Row right-down handlers stop propagation first. Reaching this viewport owner
+                        // therefore means the press belongs to the directory background. Dispatch on
+                        // down because the scroll gesture can capture and consume the matching release.
+                        cx.stop_propagation();
+                        let (owner_window, x, y) = context_menu_coordinates(event.position, window);
+                        menu_callback(
+                            &ExplorerAction::ShowContextMenu {
+                                item_id: None,
+                                column_index: None,
+                                owner_window,
+                                x,
+                                y,
+                                client_x: f32::from(event.position.x),
+                                client_y: f32::from(event.position.y),
+                                keyboard_invoked: false,
+                                extended_verbs: event.modifiers.shift,
+                            },
+                            window,
+                            cx,
+                        );
+                    })
             })
             .child(scroll_content)
             .when_some(size_map_plan, |element, (plan, indexes, selected)| {
@@ -19329,12 +19382,42 @@ pub(crate) fn negotiate_item_drop(
     }
 }
 
+pub(crate) fn accept_native_drop(
+    paths: &gpui::ExternalPaths,
+    destination: Option<&explorer_model::LocationDescriptor>,
+    effect: explorer_model::DragEffect,
+) {
+    if effect == explorer_model::DragEffect::Copy
+        && let Some(directory) = destination.and_then(|location| location.path())
+    {
+        paths.set_native_destination(directory.to_owned());
+    }
+}
+
 pub(crate) fn negotiate_external_paths(
     paths: &gpui::ExternalPaths,
     target_can_write: bool,
     destination: Option<&explorer_model::LocationDescriptor>,
 ) -> explorer_model::DragEffect {
     let metadata = paths.drop_metadata();
+    if paths.is_native_files() {
+        let accepted = target_can_write
+            && metadata.allowed.copy
+            && !metadata.right_button
+            && destination
+                .and_then(|location| location.path())
+                .is_some_and(|p| p.is_absolute());
+        paths.set_negotiated_effect(if accepted {
+            gpui::ExternalDropEffect::Copy
+        } else {
+            gpui::ExternalDropEffect::None
+        });
+        return if accepted {
+            explorer_model::DragEffect::Copy
+        } else {
+            explorer_model::DragEffect::None
+        };
+    }
     let allowed = external_transfer_effects(paths);
     let preferred = match metadata.preferred {
         gpui::ExternalDropEffect::None => explorer_model::DragEffect::None,
@@ -19834,18 +19917,31 @@ impl RenderOnce for WindowChrome {
                         || point.y >= chrome_height + px(12.0);
                     outside_chrome.then(|| {
                         let scale = window.scale_factor();
-                        ((f32::from(point.x) * scale).round() as i32, (f32::from(point.y) * scale).round() as i32)
+                        (
+                            (f32::from(point.x) * scale).round() as i32,
+                            (f32::from(point.y) * scale).round() as i32,
+                        )
                     })
                 };
                 element
                     .on_drag_move::<TabDrag>(move |event, window, cx| {
-                        drag(&ExplorerAction::UpdateTabWindowDrag { client_point: drop_point(event.event.position, window) }, window, cx);
+                        drag(
+                            &ExplorerAction::UpdateTabWindowDrag {
+                                client_point: drop_point(event.event.position, window),
+                            },
+                            window,
+                            cx,
+                        );
                     })
                     .on_mouse_up_out(MouseButton::Left, move |event, window, cx| {
                         if cx.has_active_drag()
                             && let Some((client_x, client_y)) = drop_point(event.position, window)
                         {
-                            callback(&ExplorerAction::FinishTabWindowDrag { client_x, client_y }, window, cx);
+                            callback(
+                                &ExplorerAction::FinishTabWindowDrag { client_x, client_y },
+                                window,
+                                cx,
+                            );
                         }
                     })
             })
@@ -20188,7 +20284,13 @@ fn explorer_tab(
             },
             move |drag, _, window, cx| {
                 if let Some(callback) = &drag_begin {
-                    callback(&ExplorerAction::BeginTabWindowDrag { tab_id: drag.tab_id }, window, cx);
+                    callback(
+                        &ExplorerAction::BeginTabWindowDrag {
+                            tab_id: drag.tab_id,
+                        },
+                        window,
+                        cx,
+                    );
                 }
                 cx.new(|_| TabDragPreview {
                     label: drag.label.clone(),
@@ -20876,7 +20978,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows path/platform semantics; Linux port tracked in docs/linux"
+    )]
     fn operation_failure_row_includes_source_target_stage_code_and_reason() {
         let error = explorer_common::ExplorerError::new(
             explorer_common::ExplorerErrorKind::Availability,
@@ -20913,7 +21018,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows path/platform semantics; Linux port tracked in docs/linux"
+    )]
     fn operation_failure_rows_keep_distinct_sftp_reasons_and_fallback() {
         let make_outcome = |id, name: &str, reason: &str| explorer_model::OperationItemOutcome {
             item: Some(operation_item(
@@ -21532,6 +21640,50 @@ mod tests {
         assert_eq!(rect.top - 160.0, 80.0);
     }
 
+    #[test]
+    fn native_file_drop_only_commits_the_accepted_directory_on_release() {
+        use explorer_model::{DragEffect, LocationDescriptor};
+        let paths = gpui::ExternalPaths::native_files(gpui::ExternalDropMetadata {
+            allowed: gpui::ExternalDropEffects {
+                copy: true,
+                move_item: true,
+                link: false,
+            },
+            ..Default::default()
+        });
+        let target = LocationDescriptor::file_system(std::env::temp_dir());
+        let hovered = LocationDescriptor::file_system(std::env::temp_dir().join("other"));
+        assert_eq!(
+            super::negotiate_external_paths(&paths, true, Some(&hovered)),
+            DragEffect::Copy
+        );
+        assert!(paths.take_native_destination().is_none());
+        assert_eq!(
+            super::negotiate_external_paths(&paths, false, Some(&target)),
+            DragEffect::None
+        );
+        assert_eq!(
+            super::negotiate_item_drop(&paths, &target, true),
+            DragEffect::None
+        );
+        let mut metadata = paths.drop_metadata();
+        metadata.allowed.copy = false;
+        paths.update_drop_metadata(metadata);
+        assert_eq!(
+            super::negotiate_external_paths(&paths, true, Some(&target)),
+            DragEffect::None
+        );
+        metadata.allowed.copy = true;
+        paths.update_drop_metadata(metadata);
+        let effect = super::negotiate_external_paths(&paths, true, Some(&target));
+        super::accept_native_drop(&paths, Some(&target), effect);
+        assert_eq!(
+            paths.clone().take_native_destination(),
+            Some(std::env::temp_dir())
+        );
+        assert!(paths.take_native_destination().is_none());
+    }
+
     fn external_paths_with_modifiers(
         source: &str,
         control: bool,
@@ -21581,7 +21733,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows path/platform semantics; Linux port tracked in docs/linux"
+    )]
     fn left_drag_effect_uses_live_modifiers_and_real_destination_volume() {
         let same_volume = explorer_model::LocationDescriptor::file_system(r"C:\destination");
         let cross_volume = explorer_model::LocationDescriptor::file_system(r"D:\destination");
@@ -22050,7 +22205,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows path/platform semantics; Linux port tracked in docs/linux"
+    )]
     fn localized_search_hint_uses_resolved_leaf_even_while_address_is_edited() {
         let entry = explorer_model::HistoryEntry::new(
             explorer_model::LocationDescriptor::file_system(r"D:\test\file_explorer_reference"),
@@ -22093,7 +22251,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows path/platform semantics; Linux port tracked in docs/linux"
+    )]
     fn search_hint_uses_committed_path_leaf_when_title_and_ancestry_are_stale() {
         let entry = explorer_model::HistoryEntry::new(
             explorer_model::LocationDescriptor::file_system(r"D:\ProgramData\QuarkCloudDrive"),
@@ -22117,7 +22278,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows path/platform semantics; Linux port tracked in docs/linux"
+    )]
     fn search_hint_keeps_drive_root_and_namespace_fallbacks() {
         let drive = explorer_model::HistoryEntry::new(
             explorer_model::LocationDescriptor::file_system(r"D:\"),
@@ -22164,7 +22328,12 @@ mod tests {
             "old",
         ));
         assert_eq!(
-            strip_isolates(&localized_search_placeholder(Some(&home), "This PC", &stale, catalog)),
+            strip_isolates(&localized_search_placeholder(
+                Some(&home),
+                "This PC",
+                &stale,
+                catalog
+            )),
             "Search Home"
         );
         let heading = |location: explorer_model::LocationDescriptor| {
@@ -22184,7 +22353,10 @@ mod tests {
             None,
             "This PC keeps the regular root segment"
         );
-        assert_eq!(heading(explorer_model::LocationDescriptor::file_system("/tmp")), None);
+        assert_eq!(
+            heading(explorer_model::LocationDescriptor::file_system("/tmp")),
+            None
+        );
     }
 
     fn sortable_entry(

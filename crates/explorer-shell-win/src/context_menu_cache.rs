@@ -491,8 +491,13 @@ fn load_preview_at(
     directory: &Path,
     index: Option<&PreviewIndex>,
 ) -> Option<(Vec<CachedEntry>, PreviewSource)> {
-    if let Some(entries) = load(directory, &context.key) {
-        return Some((entries, PreviewSource::Exact));
+    if let Some(text) = read_cache(directory, &context.key) {
+        if text == native_menu_record(&context.key) {
+            return None;
+        }
+        if let Some(entries) = decode(&context.key, &text) {
+            return Some((entries, PreviewSource::Exact));
+        }
     }
     let scanned;
     let candidates = if let Some(index) = index.filter(|index| {
@@ -736,6 +741,8 @@ pub(crate) fn exact_cache_context(request: &ContextMenuRequest) -> Option<MenuCa
         explorer_model::ContextMenuColorScheme::Dark
     );
     dark.hash(&mut hash);
+    // Prior entries could be captured after a native menu had reset its owner-draw rows.
+    "immersive-v3".hash(&mut hash);
     let _ = write!(context.key, "@{:016x}", hash.finish());
     Some(context)
 }
@@ -872,6 +879,10 @@ pub(crate) fn decode(key: &str, text: &str) -> Option<Vec<CachedEntry>> {
 
 /// Loads the remembered rows for `key`, if any.
 fn load(directory: &Path, key: &str) -> Option<Vec<CachedEntry>> {
+    decode(key, &read_cache(directory, key)?)
+}
+
+fn read_cache(directory: &Path, key: &str) -> Option<String> {
     let file = std::fs::File::open(cache_file(directory, key)).ok()?;
     let mut text = String::new();
     let bytes = file
@@ -881,17 +892,28 @@ fn load(directory: &Path, key: &str) -> Option<Vec<CachedEntry>> {
     if u64::try_from(bytes).ok()? > MAXIMUM_FILE_BYTES {
         return None;
     }
-    decode(key, &text)
+    Some(text)
 }
 
 /// Remembers rows for `key`. Written to a temporary file and renamed, because the worker
 /// process may be terminated at any moment after it answers.
 pub(crate) fn store(key: &str, entries: &[CachedEntry]) {
+    store_record(key, &encode(key, entries));
+}
+
+fn native_menu_record(key: &str) -> String {
+    format!("key\t{key}\nnative\n")
+}
+
+pub(crate) fn remember_native_menu(key: &str) {
+    store_record(key, &native_menu_record(key));
+}
+
+fn store_record(key: &str, text: &str) {
     let Some(directory) = cache_directory() else {
         return;
     };
     let path = cache_file(&directory, key);
-    let text = encode(key, entries);
     if text.len() as u64 > MAXIMUM_FILE_BYTES {
         return;
     }
@@ -1591,6 +1613,12 @@ mod tests {
             load_preview_at(&context, directory, Some(&index)),
             Some((vec![leaf("Exact")], PreviewSource::Nearest(1)))
         );
+        std::fs::write(
+            cache_file(directory, &context.key),
+            native_menu_record(&context.key),
+        )
+        .expect("remember a live menu that requires native rendering");
+        assert!(load_preview_at(&context, directory, Some(&index)).is_none());
     }
 
     struct Menu(HMENU);

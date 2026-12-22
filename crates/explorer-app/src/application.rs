@@ -315,10 +315,9 @@ fn partition_size_map_projection(
             .unwrap_or_default()
             .cmp(&nodes[*left].exact_bytes.unwrap_or_default())
     });
-    let mut projected = roots
-        .into_iter()
-        .take(MAX_INDIVIDUAL_SIZE_MAP_NODES_V1)
-        .collect::<Vec<_>>();
+    // Descendants already contribute to their root's recursive total.
+    let omitted = roots.split_off(roots.len().min(MAX_INDIVIDUAL_SIZE_MAP_NODES_V1));
+    let mut projected = roots;
     let mut projected_ids = projected
         .iter()
         .map(|index| nodes[*index].item_id.clone())
@@ -339,10 +338,6 @@ fn partition_size_map_projection(
             projected_ids.insert(node.item_id.clone());
         }
     }
-    let projected_indexes = projected.iter().copied().collect::<HashSet<_>>();
-    let omitted = (0..nodes.len())
-        .filter(|index| !projected_indexes.contains(index))
-        .collect();
     (projected, omitted)
 }
 
@@ -3786,22 +3781,9 @@ impl explorer_ui::size_map_view::ExtensionSizeMapRuntimePortV1 for ApplicationSi
                 let node = &context.nodes[*index];
                 !node.partial && node.error.is_none() && node.exact_bytes.is_some()
             });
-            let omitted_ids = omitted_indexes
-                .iter()
-                .map(|index| context.nodes[*index].item_id.clone())
-                .collect::<HashSet<_>>();
             let bytes = complete.then(|| {
                 omitted_indexes.iter().fold(0_u64, |total, index| {
-                    let node = &context.nodes[*index];
-                    if node
-                        .parent_item_id
-                        .as_ref()
-                        .is_some_and(|parent| omitted_ids.contains(parent))
-                    {
-                        total
-                    } else {
-                        total.saturating_add(node.exact_bytes.unwrap_or_default())
-                    }
+                    total.saturating_add(context.nodes[*index].exact_bytes.unwrap_or_default())
                 })
             });
             mappings.insert(
@@ -3851,6 +3833,7 @@ impl explorer_ui::size_map_view::ExtensionSizeMapRuntimePortV1 for ApplicationSi
             .find(|error| {
                 error.contains("NTFS MFT")
                     || error.contains("Breadth-first fallback")
+                    || error.contains("Shared folder snapshot")
                     || error.contains("Detecting scan method")
             })
             .unwrap_or("Detecting scan method");
@@ -8751,6 +8734,36 @@ mod tests {
             baseline,
             size_map_render_key(&mut changed_measurement, &request_context, &item_ids, 1)
         );
+    }
+
+    #[test]
+    fn size_map_other_only_counts_omitted_roots() {
+        let mut nodes = (0..256_u32)
+            .map(|i| {
+                let id = ShellItemId::from_provider_bytes(i.to_le_bytes()).unwrap();
+                explorer_ui::size_map_view::SizeMapNodeV1 {
+                    item_id: id.clone(),
+                    selection_item_id: id,
+                    parent_item_id: None,
+                    location: LocationDescriptor::file_system("root"),
+                    display_name: i.to_string(),
+                    type_name: "Folder".into(),
+                    is_container: true,
+                    exact_bytes: Some(256 - u64::from(i)),
+                    partial: false,
+                    error: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut child = nodes[0].clone();
+        child.parent_item_id = Some(nodes[0].item_id.clone());
+        child.item_id = ShellItemId::from_provider_bytes([99]).unwrap();
+        nodes.push(child);
+        let (visible, other) = super::partition_size_map_projection(&nodes);
+        assert_eq!(visible.len(), 255);
+        assert_eq!(other, vec![255]);
+        nodes.remove(255);
+        assert!(super::partition_size_map_projection(&nodes).1.is_empty());
     }
 
     #[test]

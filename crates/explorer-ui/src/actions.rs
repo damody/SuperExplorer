@@ -274,9 +274,16 @@ pub enum ExplorerAction {
         target_id: explorer_model::TabId,
         before: bool,
     },
-    BeginTabWindowDrag { tab_id: explorer_model::TabId },
-    UpdateTabWindowDrag { client_point: Option<(i32, i32)> },
-    FinishTabWindowDrag { client_x: i32, client_y: i32 },
+    BeginTabWindowDrag {
+        tab_id: explorer_model::TabId,
+    },
+    UpdateTabWindowDrag {
+        client_point: Option<(i32, i32)>,
+    },
+    FinishTabWindowDrag {
+        client_x: i32,
+        client_y: i32,
+    },
     NextTab,
     PreviousTab,
     OpenItem {
@@ -577,6 +584,10 @@ pub enum ExplorerAction {
         item_id: explorer_model::ShellItemId,
         x: f32,
         y: f32,
+        extended_verbs: bool,
+    },
+    PrepareContextMenu {
+        item_id: Option<explorer_model::ShellItemId>,
         extended_verbs: bool,
     },
     /// Left press on a column row. Release navigates; movement drags that column's items.
@@ -1101,6 +1112,7 @@ impl ExplorerAction {
             Self::ConfirmFolderOptions => "ConfirmFolderOptions",
             Self::BeginFileDrag { .. } => "BeginFileDrag",
             Self::BeginContextItemGesture { .. } => "BeginContextItemGesture",
+            Self::PrepareContextMenu { .. } => "PrepareContextMenu",
             Self::PressColumnRow { .. } => "PressColumnRow",
             Self::FinishColumnPress => "FinishColumnPress",
             Self::DropOnColumn { .. } => "DropOnColumn",
@@ -1814,8 +1826,7 @@ fn action_available(state: &AppViewState, action: &ExplorerAction) -> bool {
             availability.is_enabled(CommandKind::CloseTab)
                 && state.tabs().tabs().iter().any(|tab| tab.id == *tab_id)
         }
-        ExplorerAction::ActivateTab { tab_id }
-        | ExplorerAction::BeginTabWindowDrag { tab_id } => {
+        ExplorerAction::ActivateTab { tab_id } | ExplorerAction::BeginTabWindowDrag { tab_id } => {
             state.tabs().tabs().iter().any(|tab| tab.id == *tab_id)
         }
         ExplorerAction::ReorderTab {
@@ -1914,7 +1925,8 @@ fn action_available(state: &AppViewState, action: &ExplorerAction) -> bool {
             !state.selected_items_for_extension_command().is_empty()
                 && state.active_presentation().can_write
         }
-        ExplorerAction::BeginContextItemGesture { .. }
+        ExplorerAction::PrepareContextMenu { .. }
+        | ExplorerAction::BeginContextItemGesture { .. }
         | ExplorerAction::PressColumnRow { .. }
         | ExplorerAction::FinishColumnPress
         | ExplorerAction::DropOnColumn { .. } => true,
@@ -2477,6 +2489,7 @@ fn apply_action(state: &mut AppViewState, action: ExplorerAction) -> FocusSurfac
             }
             FocusSurface::FileView
         }
+        ExplorerAction::PrepareContextMenu { .. } => state.focused_surface(),
         ExplorerAction::BeginContextItemGesture {
             column_index,
             item_id,

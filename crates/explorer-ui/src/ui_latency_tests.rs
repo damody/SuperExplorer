@@ -357,9 +357,7 @@ fn samples(fx: &Fixture) -> Vec<ExplorerAction> {
         },
         // Never a mount point, so the Linux handler stops before any unmount command.
         A::EjectNavigationMount {
-            location: LocationDescriptor::file_system(
-                "/nonexistent/superexplorer-latency-mount",
-            ),
+            location: LocationDescriptor::file_system("/nonexistent/superexplorer-latency-mount"),
         },
         A::ShowNavigationContextMenu {
             location: Some(fx.parent.clone()),
@@ -1122,6 +1120,7 @@ fn setup_for(action: &ExplorerAction) -> Setup {
         | A::CloseExtensionCommandPanel
         | A::BeginFileDrag { .. }
         | A::BeginContextItemGesture { .. }
+        | A::PrepareContextMenu { .. }
         | A::DropExternal { .. }
         | A::UpdateExternalDrag { .. }
         | A::ClearExternalDrag

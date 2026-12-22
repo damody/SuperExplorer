@@ -113,10 +113,8 @@ pub struct BrokeredExplorerService {
     receiver: Mutex<Receiver<ExplorerEvent>>,
     in_flight: Arc<AtomicUsize>,
     active_context_menus: Arc<Mutex<Vec<explorer_model::RequestContext>>>,
-    context_menu_sender: SyncSender<(
-        explorer_model::RequestContext,
-        explorer_model::ContextMenuRequest,
-    )>,
+    context_menu_sender: SyncSender<ContextMenuWork>,
+    pending_menu_preparation: Arc<Mutex<Option<explorer_model::ContextMenuRequest>>>,
     #[cfg_attr(
         not(windows),
         expect(dead_code, reason = "Linux answers PreviewHost in the platform shell")
@@ -374,8 +372,8 @@ fn replay_context_menu_gesture(owner_window: u64, x: i32, y: i32) {
                     MOUSEINPUT, SendInput,
                 },
                 WindowsAndMessaging::{
-                    GA_ROOT, GetAncestor, GetWindowThreadProcessId, IsWindow, SetCursorPos,
-                    WindowFromPoint,
+                    GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
+                    SetCursorPos, WindowFromPoint,
                 },
             },
         };
@@ -394,8 +392,13 @@ fn replay_context_menu_gesture(owner_window: u64, x: i32, y: i32) {
         }
         let point = POINT { x, y };
         let owner_root = unsafe { GetAncestor(owner, GA_ROOT) };
+        if unsafe { GetForegroundWindow() } != owner_root {
+            return;
+        }
         let target_root = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
-        if target_root != owner && target_root != owner_root {
+        if (target_root != owner && target_root != owner_root)
+            || unsafe { GetForegroundWindow() } != owner_root
+        {
             return;
         }
         if unsafe { SetCursorPos(x, y) }.is_err() {
@@ -541,6 +544,14 @@ fn execute_adb_context_action(
     }
 }
 
+enum ContextMenuWork {
+    Prepare,
+    Show(
+        explorer_model::RequestContext,
+        explorer_model::ContextMenuRequest,
+    ),
+}
+
 impl BrokeredExplorerService {
     pub(crate) fn context_menu_broker(&self) -> explorer_extension_broker::BrokerClient {
         self.context_broker.clone()
@@ -551,17 +562,30 @@ impl BrokeredExplorerService {
         virtual_folder: Option<explorer_extension_host::SinglePluginVirtualFolderRuntimeV1>,
     ) -> Self {
         let (sender, receiver) = std::sync::mpsc::sync_channel(64);
-        let (context_menu_sender, context_menu_receiver) = std::sync::mpsc::sync_channel::<(
-            explorer_model::RequestContext,
-            explorer_model::ContextMenuRequest,
-        )>(1);
+        let (context_menu_sender, context_menu_receiver) = std::sync::mpsc::sync_channel(3);
+        let pending_menu_preparation =
+            Arc::new(Mutex::new(None::<explorer_model::ContextMenuRequest>));
+        let worker_preparation = Arc::clone(&pending_menu_preparation);
         let active_context_menus = Arc::new(Mutex::new(Vec::with_capacity(2)));
         let context_active = Arc::clone(&active_context_menus);
         let context_events = sender.clone();
         let context_broker = broker.independent_context_menu_lane();
         let context_worker_broker = context_broker.clone();
         std::thread::spawn(move || {
-            while let Ok((context, request)) = context_menu_receiver.recv() {
+            while let Ok(work) = context_menu_receiver.recv() {
+                let (context, request) = match work {
+                    ContextMenuWork::Show(context, request) => (context, request),
+                    ContextMenuWork::Prepare => {
+                        if let Some(request) = worker_preparation
+                            .lock()
+                            .ok()
+                            .and_then(|mut pending| pending.take())
+                        {
+                            let _ = context_worker_broker.prepare_context_menu(&request);
+                        }
+                        continue;
+                    }
+                };
                 let mut outcome = if context.cancellation.is_cancelled() {
                     explorer_model::ContextMenuOutcome::Cancelled
                 } else {
@@ -619,7 +643,9 @@ impl BrokeredExplorerService {
                 #[cfg(windows)]
                 let next = preview_receiver.recv_timeout(GENERAL_BROKER_SWEEP_INTERVAL);
                 #[cfg(not(windows))]
-                let next = preview_receiver.recv().map_err(|_| RecvTimeoutError::Disconnected);
+                let next = preview_receiver
+                    .recv()
+                    .map_err(|_| RecvTimeoutError::Disconnected);
                 let (context, command) = match next {
                     Ok(next) => next,
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -713,6 +739,7 @@ impl BrokeredExplorerService {
             in_flight: Arc::new(AtomicUsize::new(0)),
             active_context_menus,
             context_menu_sender,
+            pending_menu_preparation,
             preview_sender,
             active_preview,
             maximum_in_flight: 8,
@@ -2104,14 +2131,15 @@ impl BrokeredExplorerService {
             }
             active.push(context.clone());
         }
-        match self.context_menu_sender.try_send((context, request)) {
+        match self
+            .context_menu_sender
+            .try_send(ContextMenuWork::Show(context.clone(), request))
+        {
             Ok(()) => Ok(()),
             Err(error) => {
-                let (context, result) = match error {
-                    TrySendError::Full((context, _)) => (context, ExplorerServiceError::Overloaded),
-                    TrySendError::Disconnected((context, _)) => {
-                        (context, ExplorerServiceError::Disconnected)
-                    }
+                let result = match error {
+                    TrySendError::Full(_) => ExplorerServiceError::Overloaded,
+                    TrySendError::Disconnected(_) => ExplorerServiceError::Disconnected,
                 };
                 if let Ok(mut active) = self.active_context_menus.lock()
                     && let Some(index) = active.iter().position(|candidate| candidate == &context)
@@ -2188,6 +2216,19 @@ impl BrokeredExplorerService {
 }
 
 impl ExplorerService for BrokeredExplorerService {
+    fn prepare_context_menu(&self, request: explorer_model::ContextMenuRequest) {
+        if let Ok(mut pending) = self.pending_menu_preparation.lock() {
+            let wake = pending.replace(request).is_none();
+            if wake
+                && self
+                    .context_menu_sender
+                    .try_send(ContextMenuWork::Prepare)
+                    .is_err()
+            {
+                pending.take();
+            }
+        }
+    }
     fn cache_telemetry_snapshot(&self) -> explorer_model::CacheTelemetrySnapshotV1 {
         let configuration_pending = crate::application::mft_budget_configuration_pending_v1();
         let diagnostics_result = (!configuration_pending).then(crate::mft_query::query_diagnostics);

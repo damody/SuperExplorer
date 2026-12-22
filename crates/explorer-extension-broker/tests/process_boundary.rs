@@ -1523,6 +1523,15 @@ fn prewarmed_worker_refuses_non_context_menu_operations() {
     reason = "test locates the worker popup through documented Win32 calls"
 )]
 fn visible_worker_popup() -> Option<windows::Win32::Foundation::HWND> {
+    visible_worker_menu(false)
+}
+
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "test locates worker windows with the Win32 window enumeration API"
+)]
+fn visible_worker_menu(include_native: bool) -> Option<windows::Win32::Foundation::HWND> {
     use windows::{
         Win32::{
             Foundation::{CloseHandle, HWND, LPARAM},
@@ -1531,16 +1540,31 @@ fn visible_worker_popup() -> Option<windows::Win32::Foundation::HWND> {
                 QueryFullProcessImageNameW,
             },
             UI::WindowsAndMessaging::{
-                EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible,
+                EnumWindows, GetClassNameW, GetLayeredWindowAttributes, GetWindowThreadProcessId,
+                IsWindowVisible,
             },
         },
         core::{BOOL, PWSTR},
     };
-    unsafe extern "system" fn visit(hwnd: HWND, found: LPARAM) -> BOOL {
+    struct WindowSearch {
+        include_native: bool,
+        found: HWND,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, search: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(search.0 as *mut WindowSearch) };
         let mut class = [0_u16; 64];
         let length = usize::try_from(unsafe { GetClassNameW(hwnd, &mut class) }).unwrap_or(0);
-        if String::from_utf16_lossy(&class[..length]) != "SuperExplorer.ImmersivePopup.v1"
+        let class = String::from_utf16_lossy(&class[..length]);
+        if !(class == "SuperExplorer.ImmersivePopup.v1"
+            || (search.include_native && class == "#32768"))
             || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+        {
+            return BOOL(1);
+        }
+        let mut alpha = 0;
+        if class == "SuperExplorer.ImmersivePopup.v1"
+            && unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&raw mut alpha), None) }.is_ok()
+            && alpha == 0
         {
             return BOOL(1);
         }
@@ -1567,14 +1591,105 @@ fn visible_worker_popup() -> Option<windows::Win32::Foundation::HWND> {
             && std::path::Path::new(&image)
                 == std::path::Path::new(env!("CARGO_BIN_EXE_explorer-extension-worker"))
         {
-            unsafe { *(found.0 as *mut isize) = hwnd.0 as isize };
+            search.found = hwnd;
             return BOOL(0);
         }
         BOOL(1)
     }
-    let mut found = 0_isize;
-    let _ = unsafe { EnumWindows(Some(visit), LPARAM((&raw mut found) as isize)) };
-    (found != 0).then(|| HWND(found as *mut std::ffi::c_void))
+    let mut search = WindowSearch {
+        include_native,
+        found: HWND::default(),
+    };
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM((&raw mut search) as isize)) };
+    (!search.found.is_invalid()).then_some(search.found)
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "opens and dismisses a real prepared Shell menu on the interactive desktop"]
+#[allow(unsafe_code, reason = "posts Escape to the popup created by this test")]
+fn prepared_context_menu_presents_complete_native_rows() {
+    use windows::Win32::{
+        Foundation::{LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{GetWindowThreadProcessId, PostMessageW, WM_KEYDOWN},
+    };
+    let _process_boundary = isolate_real_process_boundary();
+    let path =
+        std::path::PathBuf::from(std::env::var_os("EXPLORER_MENU_PROBE_PATH").expect("probe path"));
+    let target = if std::env::var_os("EXPLORER_MENU_PROBE_BACKGROUND").is_some() {
+        explorer_model::ShellContextMenuTarget::Background {
+            parent: explorer_model::LocationDescriptor::file_system(&path),
+        }
+    } else {
+        explorer_model::ShellContextMenuTarget::Items {
+            parent: explorer_model::LocationDescriptor::file_system(path.parent().expect("parent")),
+            items: vec![explorer_model::ItemDescriptor {
+                id: explorer_model::ShellItemId::from_provider_bytes([1]).expect("id"),
+                location: explorer_model::LocationDescriptor::file_system(&path),
+            }],
+        }
+    };
+    let request = explorer_model::ContextMenuRequest {
+        target,
+        owner_window: 0,
+        point: explorer_model::MenuPoint { x: 300, y: 300 },
+        keyboard_invoked: false,
+        invocation_profile: explorer_model::ContextMenuInvocationProfile::Explorer,
+        color_scheme: explorer_model::ContextMenuColorScheme::Dark,
+        immersive_native_context_menus: true,
+        paste_available: false,
+        open_file_location: false,
+        close_lock_owners: false,
+        requested_verb: None,
+        deadline_ms: 10_000,
+    };
+    let lane = client(Duration::from_secs(20)).independent_context_menu_lane();
+    lane.verify().expect("broker ready");
+    let prepared_pid = lane
+        .prepare_context_menu(&request)
+        .expect("preparation accepted");
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(
+        visible_worker_menu(true).is_none(),
+        "prefetch showed a popup before release"
+    );
+    let started = std::time::Instant::now();
+    let session = std::thread::spawn(move || {
+        lane.show_context_menu(&request, &explorer_model::CancellationToken::new())
+    });
+    let popup = loop {
+        if let Some(popup) = visible_worker_menu(true) {
+            break popup;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "prepared popup did not appear"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let elapsed = started.elapsed();
+    let mut presenting_pid = 0;
+    unsafe { GetWindowThreadProcessId(popup, Some(&raw mut presenting_pid)) };
+    let rows = worker_popup_rows(popup);
+    unsafe { PostMessageW(Some(popup), WM_KEYDOWN, WPARAM(0x1b), LPARAM(0)) }.expect("escape");
+    assert_eq!(
+        session.join().expect("join").expect("session"),
+        explorer_model::ContextMenuOutcome::Cancelled
+    );
+    eprintln!(
+        "{} release_to_complete_ms={} rows={rows}",
+        path.display(),
+        elapsed.as_millis()
+    );
+    assert_eq!(
+        presenting_pid, prepared_pid,
+        "opened a different worker instead of claiming the prepared menu"
+    );
+    assert!(rows > 0, "the first visible popup has no Shell menu rows");
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "prepared menu exceeded 100 ms: {elapsed:?}"
+    );
 }
 
 #[cfg(windows)]

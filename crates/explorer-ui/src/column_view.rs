@@ -1198,6 +1198,11 @@ fn column_background(
                 .on_drop(move |paths: &gpui::ExternalPaths, window, cx| {
                     cx.stop_propagation();
                     let effect = negotiate_column_drop(paths, &drop_directory);
+                    if paths.is_native_files() {
+                        crate::chrome::accept_native_drop(paths, Some(&drop_directory), effect);
+                        drop_callback(&ExplorerAction::ClearExternalDrag, window, cx);
+                        return;
+                    }
                     drop_callback(
                         &ExplorerAction::DropOnColumn {
                             column_index,
@@ -1432,6 +1437,15 @@ fn column_row(
                                 &drop_folder,
                                 executable_drop,
                             );
+                            if paths.is_native_files() {
+                                crate::chrome::accept_native_drop(
+                                    paths,
+                                    Some(&drop_folder),
+                                    effect,
+                                );
+                                drop_callback(&ExplorerAction::ClearExternalDrag, window, cx);
+                                return;
+                            }
                             drop_callback(
                                 &ExplorerAction::DropOnColumn {
                                     column_index,

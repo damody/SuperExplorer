@@ -55,17 +55,18 @@ use windows::{
             WindowsAndMessaging::{
                 AppendMenuW, CREATESTRUCTW, CallNextHookEx, CreatePopupMenu, CreateWindowExW,
                 DefWindowProcW, DestroyMenu, DestroyWindow, EVENT_OBJECT_SHOW, EnumWindows,
-                GA_ROOT, GWLP_USERDATA, GetAncestor, GetClassNameW, GetCursorPos, GetMenuItemCount,
-                GetMenuItemID, GetMenuStringW, GetSubMenu, GetWindowLongPtrW, GetWindowRect,
-                GetWindowThreadProcessId, HHOOK, HMENU, InsertMenuW, IsWindow, IsWindowVisible,
-                MF_BYPOSITION, MF_CHECKED, MF_DISABLED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-                OBJID_WINDOW, PostMessageW, RegisterClassW, SPI_GETHIGHCONTRAST, SW_SHOWNORMAL,
-                SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
-                SetWindowPos, SetWindowsHookExW, SystemParametersInfoW, TPM_LEFTALIGN,
-                TPM_NOANIMATION, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx,
-                UnhookWindowsHookEx, WH_MOUSE_LL, WINDOW_EX_STYLE, WINEVENT_INCONTEXT,
-                WM_CANCELMODE, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
-                WM_NCCREATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW, WS_POPUP, WindowFromPoint,
+                GA_ROOT, GWLP_USERDATA, GetAncestor, GetClassNameW, GetCursorPos,
+                GetForegroundWindow, GetMenuItemCount, GetMenuItemID, GetMenuStringW, GetSubMenu,
+                GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HHOOK, HMENU,
+                InsertMenuW, IsWindow, IsWindowVisible, MF_BYPOSITION, MF_CHECKED, MF_DISABLED,
+                MF_POPUP, MF_SEPARATOR, MF_STRING, OBJID_WINDOW, PostMessageW, RegisterClassW,
+                SPI_GETHIGHCONTRAST, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+                SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
+                SystemParametersInfoW, TPM_LEFTALIGN, TPM_NOANIMATION, TPM_RETURNCMD,
+                TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx, UnhookWindowsHookEx, WH_MOUSE_LL,
+                WINDOW_EX_STYLE, WINEVENT_INCONTEXT, WM_CANCELMODE, WM_DRAWITEM, WM_INITMENUPOPUP,
+                WM_MEASUREITEM, WM_MENUCHAR, WM_NCCREATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW,
+                WS_POPUP, WindowFromPoint,
             },
         },
     },
@@ -715,7 +716,7 @@ fn show_with_presenter(
         x: request.point.x,
         y: request.point.y,
     };
-    if !request.keyboard_invoked {
+    if !request.keyboard_invoked && !matches!(presenter, MenuPresenter::Prepared(_)) {
         // SAFETY: `popup_point` is valid writable POINT storage for the call.
         let _ = unsafe { GetCursorPos(&raw mut popup_point) };
     }
@@ -978,28 +979,19 @@ fn show_with_presenter(
             explorer_model::ContextMenuColorScheme::Dark
         ),
     };
-    let Some((selected, replay_point)) = presenter.present(&presentation) else {
+    let cache = matches!(presenter, MenuPresenter::Local | MenuPresenter::Prepared(_))
+        .then(|| crate::context_menu_cache::exact_cache_context(request))
+        .flatten();
+    let Some((selected, replay_point)) = presenter.present(&presentation, cache.as_ref()) else {
         // The progressive presenter already completed this session from its quick commands.
         let _ = state.transition(ContextMenuSessionState::Cancelled);
         let _ = state.release();
         return Ok(ContextMenuOutcome::Cancelled);
     };
-    if matches!(presenter, MenuPresenter::Local)
-        && let Some(cache) = crate::context_menu_cache::exact_cache_context(request)
-        && let Some(entries) = crate::context_menu_cache::snapshot(popup.get(), &cache.names)
-    {
-        crate::context_menu_cache::store(&cache.key, &entries);
-    }
     if selected == 0 {
         // No command needs the queried HMENU after cancellation. Destroy it before replay so the
         // replacement gesture cannot overlap the old native menu's resources or modal lifetime.
         drop(popup);
-        if let Some(app_owner) = app_owner {
-            // Cancellation must restore the real app owner as well as command activation does.
-            // The popup lives in the broker worker and can otherwise leave its hidden owner as
-            // the foreground window after Escape or click-outside dismissal.
-            let _ = unsafe { SetForegroundWindow(app_owner) };
-        }
         let _ = state.transition(ContextMenuSessionState::Cancelled);
         let _ = state.release();
         if let Some(point) = replay_point {
@@ -1009,11 +1001,6 @@ fn show_with_presenter(
             });
         }
         return Ok(ContextMenuOutcome::Cancelled);
-    }
-    if let Some(app_owner) = app_owner {
-        // The broker's disposable owner forwards IContextMenu3 messages, while foreground focus
-        // belongs to the real Explorer window again as soon as the popup terminates.
-        let _ = unsafe { SetForegroundWindow(app_owner) };
     }
     let command_id = u32::try_from(selected).map_err(|_| {
         menu_error(
@@ -1102,6 +1089,8 @@ struct PresentationRequest {
 enum MenuPresenter<'a> {
     /// Show the queried menu on this thread (application-owned popup or `TrackPopupMenuEx`).
     Local,
+    /// Wait for the matching pointer release after building the live menu in this STA.
+    Prepared(&'a mut dyn FnMut() -> Option<explorer_model::MenuPoint>),
     /// Hand the queried menu to a popup that is already visible on another thread.
     Progressive(&'a mut ProgressiveProducer),
 }
@@ -1109,9 +1098,45 @@ enum MenuPresenter<'a> {
 impl MenuPresenter<'_> {
     /// Returns the selected command and replay point, or `None` when the session was already
     /// completed by the progressive popup's quick commands.
-    fn present(&mut self, request: &PresentationRequest) -> Option<(i32, Option<POINT>)> {
+    fn present(
+        &mut self,
+        request: &PresentationRequest,
+        cache: Option<&crate::context_menu_cache::MenuCacheContext>,
+    ) -> Option<(i32, Option<POINT>)> {
         match self {
-            Self::Local => Some(present_locally(request)),
+            Self::Local => Some(present_locally(request, cache, None)),
+            Self::Prepared(wait_for_show) => {
+                // Initialize the private worker's input locale while the user is still hovering.
+                let keyboard = prepare_menu_keyboard(request.owner);
+                // SAFETY: this presenter owns the live Shell window until the session ends.
+                let dpi = unsafe { GetDpiForWindow(request.owner) }.max(96);
+                let rows =
+                    should_use_owned_popup(request.immersive, high_contrast_active()).then(|| {
+                        crate::immersive_popup::prepare_rows(
+                            request.popup,
+                            request.owner,
+                            request.popup_point,
+                            dpi,
+                            request.dark,
+                        )
+                    });
+                let point = wait_for_show()?;
+                Some(present_locally(
+                    &PresentationRequest {
+                        popup_point: POINT {
+                            x: point.x,
+                            y: point.y,
+                        },
+                        ..*request
+                    },
+                    cache,
+                    Some(PreparedPresentation {
+                        keyboard,
+                        dpi,
+                        rows,
+                    }),
+                ))
+            }
             Self::Progressive(producer) => producer.present(request),
         }
     }
@@ -1121,14 +1146,52 @@ impl MenuPresenter<'_> {
 const NATIVE_POPUP_FLAGS: u32 =
     TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0 | TPM_LEFTALIGN.0 | TPM_TOPALIGN.0 | TPM_NOANIMATION.0;
 
-fn present_locally(request: &PresentationRequest) -> (i32, Option<POINT>) {
+fn menu_origin_is_foreground(app_owner: Option<HWND>) -> bool {
+    app_owner.is_none_or(|app_owner| unsafe { GetForegroundWindow() } == app_owner)
+}
+
+fn restore_foreground_from_menu_owner(app_owner: Option<HWND>, menu_owner: HWND) {
+    // The temporary Shell owner may hold focus after Escape. An unrelated foreground window
+    // belongs to the user's next interaction and can never be replaced here.
+    if let Some(app_owner) = app_owner
+        && unsafe { GetForegroundWindow() } == menu_owner
+    {
+        let _ = unsafe { SetForegroundWindow(app_owner) };
+    }
+}
+
+struct PreparedPresentation {
+    keyboard: MenuKeyboardRestore,
+    dpi: u32,
+    rows: Option<
+        Result<
+            crate::immersive_popup::PreparedRows,
+            crate::immersive_popup::PopupUnsupportedReason,
+        >,
+    >,
+}
+
+fn present_locally(
+    request: &PresentationRequest,
+    cache: Option<&crate::context_menu_cache::MenuCacheContext>,
+    prepared: Option<PreparedPresentation>,
+) -> (i32, Option<POINT>) {
+    if !menu_origin_is_foreground(request.app_owner) {
+        return (0, None);
+    }
     let owner = request.owner;
     let popup_point = request.popup_point;
     // SAFETY: the hidden owner window lives through the modal menu loop.
-    let menu_keyboard = prepare_menu_keyboard(owner);
-    let _ = unsafe { SetForegroundWindow(owner) };
-    // SAFETY: the hidden menu owner is a live HWND until this function returns.
-    let dpi = unsafe { GetDpiForWindow(owner) }.max(96);
+    let (menu_keyboard, dpi, prepared_rows) = if let Some(prepared) = prepared {
+        (prepared.keyboard, prepared.dpi, prepared.rows)
+    } else {
+        // SAFETY: the hidden menu owner is a live HWND until this function returns.
+        (
+            prepare_menu_keyboard(owner),
+            unsafe { GetDpiForWindow(owner) }.max(96),
+            None,
+        )
+    };
     // SAFETY: HMENU and HWND remain valid; null TPMPARAMS selects default exclusion behavior.
     // Mouse events can arrive in GPUI logical/client coordinates. Querying the cursor here avoids
     // applying a window origin or DPI scale twice and matches Explorer's TrackPopupMenu contract.
@@ -1138,8 +1201,15 @@ fn present_locally(request: &PresentationRequest) -> (i32, Option<POINT>) {
         dpi,
         "selecting context-menu presentation path"
     );
+    let high_contrast = high_contrast_active();
     let track = || {
+        if !menu_origin_is_foreground(request.app_owner)
+            && unsafe { GetForegroundWindow() } != owner
+        {
+            return 0;
+        }
         unsafe {
+            let _ = SetForegroundWindow(owner);
             TrackPopupMenuEx(
                 request.popup,
                 NATIVE_POPUP_FLAGS,
@@ -1151,17 +1221,65 @@ fn present_locally(request: &PresentationRequest) -> (i32, Option<POINT>) {
         }
         .0
     };
-    let high_contrast = high_contrast_active();
-    let (selected, owned_replacement_point) =
+    let (selected, owned_replacement_point, deactivated) =
         if should_use_owned_popup(request.immersive, high_contrast) {
-            crate::immersive_popup::present(request.popup, owner, popup_point, dpi, request.dark)
-                .map(|presentation| (presentation.command, presentation.replacement_point))
+            if !menu_origin_is_foreground(request.app_owner) {
+                return (0, None);
+            }
+            let presented = if let Some(rows) = prepared_rows {
+                rows.and_then(|rows| {
+                    crate::immersive_popup::present_with_rows(
+                        request.popup,
+                        owner,
+                        popup_point,
+                        dpi,
+                        request.dark,
+                        None,
+                        Some(rows),
+                    )
+                })
+            } else {
+                crate::immersive_popup::present(
+                    request.popup,
+                    owner,
+                    popup_point,
+                    dpi,
+                    request.dark,
+                )
+            };
+            presented
+                .map(|presentation| {
+                    if let Some(cache) = cache
+                        && let Some(entries) =
+                            crate::context_menu_cache::snapshot(request.popup, &cache.names)
+                    {
+                        crate::context_menu_cache::store(&cache.key, &entries);
+                    }
+                    (
+                        presentation.command,
+                        presentation.replacement_point,
+                        presentation.deactivated,
+                    )
+                })
                 .unwrap_or_else(|reason| {
                     tracing::warn!(?reason, "application-owned context menu fell back");
-                    (track(), None)
+                    if matches!(
+                        reason,
+                        crate::immersive_popup::PopupUnsupportedReason::MessageLoopFailed
+                            | crate::immersive_popup::PopupUnsupportedReason::CleanupFailed
+                    ) {
+                        return (0, None, false);
+                    }
+                    if let Some(cache) = cache
+                        && reason
+                            == crate::immersive_popup::PopupUnsupportedReason::UnsupportedOwnerDraw
+                    {
+                        crate::context_menu_cache::remember_native_menu(&cache.key);
+                    }
+                    (track(), None, false)
                 })
         } else {
-            (track(), None)
+            (track(), None, false)
         };
     // Restore before invoking a Shell command, which may immediately open a
     // naming editor or another dialog on this thread.
@@ -1171,6 +1289,10 @@ fn present_locally(request: &PresentationRequest) -> (i32, Option<POINT>) {
         .and_then(|_| MenuRightClickReplayHook::take())
         .or(owned_replacement_point);
     drop(replay_hook);
+    if deactivated {
+        return (0, None);
+    }
+    restore_foreground_from_menu_owner(request.app_owner, owner);
     (selected, replay_point)
 }
 
@@ -1372,10 +1494,14 @@ impl ProgressiveProducer {
                     replay_point,
                 }) => return Some((command, replay_point)),
                 Ok(ProgressiveSelection::NativeFallback) => {
-                    return Some(present_locally(&PresentationRequest {
-                        immersive: false,
-                        ..*request
-                    }));
+                    return Some(present_locally(
+                        &PresentationRequest {
+                            immersive: false,
+                            ..*request
+                        },
+                        None,
+                        None,
+                    ));
                 }
                 Ok(ProgressiveSelection::Abandon)
                 | Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
@@ -1569,6 +1695,9 @@ fn show_progressive(
         drop(preview_bitmaps);
         return show_with_presenter(request, &mut MenuPresenter::Local);
     }
+    if !menu_origin_is_foreground(app_owner) {
+        return Ok(ContextMenuOutcome::Cancelled);
+    }
     let (update_sender, updates) = std::sync::mpsc::channel();
     let (selection_sender, selections) = std::sync::mpsc::channel();
     let (visible_sender, visible) = std::sync::mpsc::channel::<()>();
@@ -1583,6 +1712,7 @@ fn show_progressive(
     shell_request.keyboard_invoked = true;
     let abandoned = Arc::new(AtomicBool::new(false));
     let shell_abandoned = Arc::clone(&abandoned);
+    let cache_key = cache.as_ref().map(|cache| cache.key.clone());
     let shell_cache = cache;
     let shell = std::thread::Builder::new()
         .name("context-menu-shell-query".to_owned())
@@ -1634,6 +1764,7 @@ fn show_progressive(
         prepare_ms = started.elapsed().as_millis(),
         "progressive context menu shows its first rows"
     );
+    let mut shown = false;
     let presented = crate::immersive_popup::present_progressive(
         quick.get(),
         owner.hwnd(),
@@ -1644,23 +1775,42 @@ fn show_progressive(
             explorer_model::ContextMenuColorScheme::Dark
         ),
         &updates,
-        move || {
+        || {
+            shown = true;
             let _ = visible_sender.send(());
         },
     );
+    if !shown {
+        let _ = visible_sender.send(());
+    }
     drop(menu_keyboard);
     let hook_point = replay_hook
         .as_ref()
         .and_then(|_| MenuRightClickReplayHook::take());
     drop(replay_hook);
     let presentation = match presented {
-        Ok(presentation) if !presentation.native_fallback => presentation,
-        Ok(_) | Err(_) => {
+        Ok(presentation) => presentation,
+        Err(_) if shown => {
+            let _ = selection_sender.send(ProgressiveSelection::Abandon);
+            return join_shell(shell);
+        }
+        Err(_) => {
+            restore_foreground_from_menu_owner(app_owner, owner.hwnd());
             let _ = selection_sender.send(ProgressiveSelection::NativeFallback);
             return join_shell(shell);
         }
     };
-    let replay_point = hook_point.or(presentation.replacement_point);
+    if presentation.unrenderable_menu.is_some()
+        && let Some(key) = cache_key.as_deref()
+    {
+        crate::context_menu_cache::remember_native_menu(key);
+    }
+    let replay_point = if presentation.deactivated {
+        None
+    } else {
+        restore_foreground_from_menu_owner(app_owner, owner.hwnd());
+        hook_point.or(presentation.replacement_point)
+    };
     if presentation.full_phase {
         let _ = selection_sender.send(ProgressiveSelection::Full {
             command: presentation.command,
@@ -1673,14 +1823,17 @@ fn show_progressive(
     {
         // A remembered row was picked before the real menu arrived. Nothing runs from the cache:
         // wait for this selection's own menu and invoke the row with the same label path there.
-        let selection = match wait_for_shell_menu(&updates, PREVIEW_SELECTION_WAIT) {
+        let live_menu = presentation
+            .unrenderable_menu
+            .or_else(|| wait_for_shell_menu(&updates, PREVIEW_SELECTION_WAIT));
+        let selection = match live_menu {
             Some((menu, command_owner)) => {
                 crate::context_menu_cache::resolve(menu, command_owner, path).map_or_else(
                     || {
                         tracing::info!(
-                            "remembered context menu row is absent now; showing the real menu"
+                            "remembered context menu row is absent in the current Shell menu"
                         );
-                        ProgressiveSelection::NativeFallback
+                        ProgressiveSelection::Abandon
                     },
                     |command| ProgressiveSelection::Full {
                         command: i32::try_from(command).unwrap_or(0),
@@ -1702,9 +1855,6 @@ fn show_progressive(
         *ABANDONED_SHELL_QUERY
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(shell);
-        if let Some(app_owner) = app_owner {
-            let _ = unsafe { SetForegroundWindow(app_owner) };
-        }
         return Ok(ContextMenuOutcome::Cancelled);
     }
     // Completed from quick commands: the Shell thread finishes its query in the background and
@@ -1714,9 +1864,6 @@ fn show_progressive(
     *ABANDONED_SHELL_QUERY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(shell);
-    if let Some(app_owner) = app_owner {
-        let _ = unsafe { SetForegroundWindow(app_owner) };
-    }
     if let Some(quick) = quick_command_for_id(quick_commands, presentation.command)
         && host_command_applies_to_target(quick.command, &request.target)
     {
@@ -2540,6 +2687,26 @@ pub fn execute_in_worker(
         .map_err(|error| native_menu_error("initialize broker context menu", &error))?;
     let _apartment = OleApartment;
     show(request)
+}
+
+/// Builds the live Shell menu on this worker's STA while the pointer settles on a target.
+/// `wait_for_show` authorizes presentation and supplies the actual release position.
+///
+/// # Errors
+/// Returns the Shell error if the apartment or queried menu cannot be created.
+pub fn execute_prepared_in_worker(
+    request: &ContextMenuRequest,
+    wait_for_show: &mut dyn FnMut() -> Option<explorer_model::MenuPoint>,
+) -> Result<ContextMenuOutcome, ExplorerError> {
+    // SAFETY: the caller owns this dedicated worker thread for the entire menu session.
+    unsafe { OleInitialize(None) }
+        .map_err(|error| native_menu_error("initialize prepared context menu", &error))?;
+    let _apartment = OleApartment;
+    crate::context_menu_theme::apply_native_menu_theme(
+        request.color_scheme == explorer_model::ContextMenuColorScheme::Dark,
+        high_contrast_active(),
+    );
+    show_with_presenter(request, &mut MenuPresenter::Prepared(wait_for_show))
 }
 
 /// Loads the Shell context-menu handler DLLs into this process without showing or invoking

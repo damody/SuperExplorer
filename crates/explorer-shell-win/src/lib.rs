@@ -30,6 +30,8 @@ mod directory_indexer;
 mod document_search;
 pub use document_search::document_search_worker;
 mod drag_drop;
+mod filezilla;
+pub use filezilla::try_filezilla_drop;
 mod everything;
 pub use everything::{IndexedFolderEntryV1, query_folder_index};
 mod bc7_codec;
@@ -71,8 +73,9 @@ mod watcher;
 pub use context_menu::{
     ContextMenuQuerySnapshot, ContextMenuResourceSnapshot, OwnedPopupActivation,
     OwnedPopupMenuEntry, OwnedPopupMenuItem, PersistentPopupEvent, PersistentPopupPublisher,
-    execute_in_worker as execute_context_menu_in_worker, owned_popup_command_policies,
-    persistent_popup_session, prewarm_context_menu_handlers,
+    execute_in_worker as execute_context_menu_in_worker,
+    execute_prepared_in_worker as execute_prepared_context_menu_in_worker,
+    owned_popup_command_policies, persistent_popup_session, prewarm_context_menu_handlers,
     query_in_worker as query_context_menu_in_worker,
     query_in_worker_with_profile as query_context_menu_in_worker_with_profile,
     query_snapshot_in_worker_with_profile as query_context_menu_snapshot_in_worker_with_profile,

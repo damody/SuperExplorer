@@ -2819,6 +2819,10 @@ impl RemoteExplorerService {
 }
 
 impl ExplorerService for RemoteExplorerService {
+    fn prepare_context_menu(&self, request: explorer_model::ContextMenuRequest) {
+        self.inner.prepare_context_menu(request);
+    }
+
     fn cache_telemetry_snapshot(&self) -> explorer_model::CacheTelemetrySnapshotV1 {
         self.inner.cache_telemetry_snapshot()
     }
@@ -4446,6 +4450,50 @@ mod tests {
             explorer_model::CacheTelemetryAvailabilityV1::Available(value)
                 if value.bytes == 41 && value.entry_count == 3
         ));
+    }
+
+    #[test]
+    fn remote_decorator_forwards_local_context_menu_preparation() {
+        #[derive(Default)]
+        struct ContextMenuRecorder(Mutex<Option<explorer_model::ContextMenuRequest>>);
+
+        impl ExplorerService for ContextMenuRecorder {
+            fn submit(&self, _command: ExplorerCommand) -> Result<(), ExplorerServiceError> {
+                Ok(())
+            }
+
+            fn try_recv(&self) -> Result<Option<ExplorerEvent>, ExplorerServiceError> {
+                Ok(None)
+            }
+
+            fn prepare_context_menu(&self, request: explorer_model::ContextMenuRequest) {
+                *self.0.lock().unwrap() = Some(request);
+            }
+        }
+
+        let inner = Arc::new(ContextMenuRecorder::default());
+        let service = RemoteExplorerService::new(
+            inner.clone(),
+            Arc::new(RemoteProviderRegistry::default()),
+        );
+        let request = explorer_model::ContextMenuRequest {
+            target: explorer_model::ShellContextMenuTarget::Background {
+                parent: LocationDescriptor::file_system("C:\\test-folder"),
+            },
+            owner_window: 42,
+            point: explorer_model::MenuPoint { x: 200, y: 300 },
+            keyboard_invoked: false,
+            invocation_profile: explorer_model::ContextMenuInvocationProfile::Explorer,
+            color_scheme: explorer_model::ContextMenuColorScheme::Dark,
+            immersive_native_context_menus: true,
+            paste_available: true,
+            open_file_location: false,
+            close_lock_owners: false,
+            requested_verb: None,
+            deadline_ms: 2_000,
+        };
+        service.prepare_context_menu(request.clone());
+        assert_eq!(*inner.0.lock().unwrap(), Some(request));
     }
 
     #[test]

@@ -66,6 +66,18 @@ fn main() {
         std::process::exit(10);
     };
     #[cfg(windows)]
+    if request.operation == explorer_extension_protocol::OperationClass::ContextMenu
+        && request.flags == (0x8000_0000 | explorer_extension_protocol::CONTEXT_MENU_PREPARE)
+    {
+        drop(input);
+        let response = prepare_context_menu(&request);
+        let mut output = std::io::stdout().lock();
+        let _ = output.write_all(&response);
+        let _ = output.flush();
+        terminate_current_process();
+        return;
+    }
+    #[cfg(windows)]
     if request.operation == explorer_extension_protocol::OperationClass::Preview
         && request.flags & 0x4000_0000 != 0
     {
@@ -356,7 +368,7 @@ fn execute_operation(request: &explorer_extension_protocol::StartPayload) -> Vec
 #[cfg(windows)]
 fn execute_context_menu(request: &explorer_extension_protocol::StartPayload) -> Vec<u8> {
     if request.flags & 0x8000_0000 != 0 {
-        return execute_context_menu_payload(request);
+        return execute_context_menu_payload(request, None);
     }
     let Ok(text) = std::str::from_utf8(&request.descriptor) else {
         return b"context-menu-malformed".to_vec();
@@ -432,7 +444,73 @@ fn execute_context_menu(request: &explorer_extension_protocol::StartPayload) -> 
 }
 
 #[cfg(windows)]
-fn execute_context_menu_payload(request: &explorer_extension_protocol::StartPayload) -> Vec<u8> {
+fn prepare_context_menu(request: &explorer_extension_protocol::StartPayload) -> Vec<u8> {
+    use explorer_extension_protocol::{ContextMenuPayload, OperationClass, StartPayload};
+
+    let Ok(prepared) = ContextMenuPayload::decode(&request.descriptor) else {
+        return b"context-menu-malformed".to_vec();
+    };
+    let background = prepared.background;
+    let (commit, release) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut input = std::io::stdin().lock();
+        let mut len = [0_u8; 4];
+        if input.read_exact(&mut len).is_err() {
+            return;
+        }
+        let len = u32::from_le_bytes(len) as usize;
+        if len > explorer_extension_protocol::MAXIMUM_DESCRIPTOR_BYTES.saturating_add(9) {
+            return;
+        }
+        let mut bytes = vec![0; len];
+        if input.read_exact(&mut bytes).is_err() {
+            return;
+        }
+        if let Ok(start) = StartPayload::decode(&bytes)
+            && start.operation == OperationClass::ContextMenu
+            && start.flags == 0x8000_0000
+            && let Ok(show) = ContextMenuPayload::decode(&start.descriptor)
+            && prepared.matches_prepared(&show)
+        {
+            let _ = commit.send(explorer_model::MenuPoint {
+                x: show.point_x,
+                y: show.point_y,
+            });
+        }
+    });
+    let expires = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let wait = || {
+        if background {
+            // The broker owns one replaceable background worker. Keep the active folder's
+            // prepared menu through idle periods, until a show or the broker closes stdin.
+            release.recv().ok()
+        } else {
+            release
+                .recv_timeout(expires.saturating_duration_since(std::time::Instant::now()))
+                .ok()
+        }
+    };
+    let mut requested = false;
+    let outcome = execute_context_menu_payload(
+        request,
+        Some(&mut || {
+            requested = true;
+            wait()
+        }),
+    );
+    // Speculation can fail before the interactive request arrives. Remain available for the
+    // matching release so the client can still use its ordinary context-menu path.
+    if !requested && wait().is_some() {
+        return b"context-menu-prepared-stale".to_vec();
+    }
+    outcome
+}
+
+#[cfg(windows)]
+fn execute_context_menu_payload(
+    request: &explorer_extension_protocol::StartPayload,
+    wait_for_show: Option<&mut dyn FnMut() -> Option<explorer_model::MenuPoint>>,
+) -> Vec<u8> {
     let Ok(payload) = explorer_extension_protocol::ContextMenuPayload::decode(&request.descriptor)
     else {
         return b"context-menu-malformed".to_vec();
@@ -442,6 +520,9 @@ fn execute_context_menu_payload(request: &explorer_extension_protocol::StartPayl
         let Ok(location) = explorer_extension_broker::decode_location_descriptor(descriptor) else {
             return b"context-menu-malformed".to_vec();
         };
+        if wait_for_show.is_some() && !location.path().is_some_and(is_fixed_context_menu_path) {
+            return b"context-menu-unavailable".to_vec();
+        }
         locations.push(location);
     }
     let target = if payload.background {
@@ -530,7 +611,28 @@ fn execute_context_menu_payload(request: &explorer_extension_protocol::StartPayl
             Err(_) => b"context-menu-unavailable".to_vec(),
         };
     }
-    match explorer_shell_win::execute_context_menu_in_worker(&context_request) {
+    let outcome = if let Some(wait_for_show) = wait_for_show {
+        let Some(initial) = context_menu_target_version(&context_request.target) else {
+            return b"context-menu-prepared-stale".to_vec();
+        };
+        let mut stale = false;
+        let result = explorer_shell_win::execute_prepared_context_menu_in_worker(
+            &context_request,
+            &mut || {
+                let point = wait_for_show()?;
+                stale =
+                    context_menu_target_version(&context_request.target).as_ref() != Some(&initial);
+                (!stale).then_some(point)
+            },
+        );
+        if stale {
+            return b"context-menu-prepared-stale".to_vec();
+        }
+        result
+    } else {
+        explorer_shell_win::execute_context_menu_in_worker(&context_request)
+    };
+    match outcome {
         Ok(explorer_model::ContextMenuOutcome::Invoked { command_offset }) => {
             format!("context-menu-invoked:{command_offset}").into_bytes()
         }
@@ -559,6 +661,53 @@ fn execute_context_menu_payload(request: &explorer_extension_protocol::StartPayl
             b"context-menu-unavailable".to_vec()
         }
     }
+}
+
+#[cfg(windows)]
+fn context_menu_target_version(
+    target: &explorer_model::ShellContextMenuTarget,
+) -> Option<(u32, Vec<(u64, u64, u32)>)> {
+    use explorer_model::ShellContextMenuTarget;
+    use std::os::windows::fs::MetadataExt as _;
+    let version = |item: &explorer_model::LocationDescriptor| {
+        let metadata = std::fs::symlink_metadata(item.path()?).ok()?;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let attributes = metadata.file_attributes();
+        (attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0).then_some((
+            metadata.creation_time(),
+            metadata.last_write_time(),
+            attributes,
+        ))
+    };
+    let versions = match target {
+        ShellContextMenuTarget::Background { parent } => vec![version(parent)?],
+        ShellContextMenuTarget::Items { parent, items } => {
+            let mut versions = vec![version(parent)?];
+            for item in items {
+                versions.push(version(&item.location)?);
+            }
+            versions
+        }
+    };
+    Some((explorer_shell_win::native_clipboard_sequence(), versions))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "calls the read-only Win32 drive type query")]
+fn is_fixed_context_menu_path(path: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows::{Win32::Storage::FileSystem::GetDriveTypeW, core::PCWSTR};
+    const DRIVE_FIXED: u32 = 3;
+
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return false;
+    };
+    let root = [u16::from(letter), b':' as u16, b'\\' as u16, 0];
+    // SAFETY: root is a terminated drive root and the query does not access directory entries.
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED }
 }
 
 #[cfg(windows)]

@@ -130,6 +130,20 @@ pub struct ContextMenuPayload {
     pub verb: Option<String>,
 }
 
+/// Builds a complete menu in a disposable worker and waits for the matching show request.
+pub const CONTEXT_MENU_PREPARE: u32 = 0x1000_0000;
+
+impl ContextMenuPayload {
+    /// A prepared menu belongs to the exact target, owner, and command options. The release
+    /// coordinates are presentation-only and may differ from the prefetch coordinates.
+    pub fn matches_prepared(&self, show: &Self) -> bool {
+        let mut prepared = self.clone();
+        prepared.point_x = show.point_x;
+        prepared.point_y = show.point_y;
+        !prepared.keyboard_invoked && prepared.verb.is_none() && prepared == *show
+    }
+}
+
 /// Owned thumbnail extraction request. Only bounded pixels may be returned in a terminal frame.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ThumbnailPayload {
@@ -1189,13 +1203,30 @@ mod tests {
             verb: Some("open".to_owned()),
         };
         let encoded = payload.encode().expect("encode context menu");
-        assert_eq!(ContextMenuPayload::decode(&encoded), Ok(payload));
+        assert_eq!(ContextMenuPayload::decode(&encoded), Ok(payload.clone()));
         let mut trailing = encoded;
         trailing.push(0);
         assert_eq!(
             ContextMenuPayload::decode(&trailing),
             Err(ProtocolError::Malformed)
         );
+
+        let prepared = ContextMenuPayload {
+            keyboard_invoked: false,
+            verb: None,
+            ..payload
+        };
+        let mut release = ContextMenuPayload {
+            point_x: 120,
+            point_y: 240,
+            ..prepared.clone()
+        };
+        assert!(prepared.matches_prepared(&release));
+        release.owner_hwnd += 1;
+        assert!(!prepared.matches_prepared(&release));
+        release.owner_hwnd = prepared.owner_hwnd;
+        release.item_descriptors.reverse();
+        assert!(!prepared.matches_prepared(&release));
     }
 
     #[test]
