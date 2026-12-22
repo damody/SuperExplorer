@@ -1543,11 +1543,13 @@ pub fn discover_adb_navigation_devices() -> Vec<explorer_ui::navigation_pane::Ad
         .into_iter()
         .map(|device| {
             let available = device.state == explorer_remote::AdbDeviceState::Device;
-            let base = device.model.unwrap_or_else(|| device.serial.clone());
-            let label = if base == device.serial {
+            let base = device
+                .model
+                .unwrap_or_else(|| device.reported_serial.clone());
+            let label = if base == device.reported_serial {
                 base
             } else {
-                format!("{base} ({})", device.serial)
+                format!("{base} ({})", device.reported_serial)
             };
             let state = match device.state {
                 explorer_remote::AdbDeviceState::Device => {

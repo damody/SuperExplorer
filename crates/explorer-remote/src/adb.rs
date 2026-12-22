@@ -121,7 +121,13 @@ struct AdbMetadata {
 /// Non-secret ADB device state reported by `adb devices -l`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdbDevice {
+    /// Unique device address used for locations and commands. It equals the reported serial
+    /// unless several attached devices report the same serial; those get a `serial~tag` address.
     pub serial: String,
+    /// Serial exactly as `adb devices -l` printed it. Not unique across cloned devices.
+    pub reported_serial: String,
+    /// ADB server transport id, valid only until the device or the ADB server reconnects.
+    pub transport_id: Option<String>,
     pub model: Option<String>,
     pub state: AdbDeviceState,
 }
@@ -617,13 +623,13 @@ impl<R: AdbCommandRunner> AdbClient<R> {
         path: &str,
         cancellation: &CancellationToken,
     ) -> Result<Vec<AdbDirectoryEntry>> {
-        validate_serial(serial)?;
         validate_remote_path(path)?;
+        let [selector, device] = self.device_selector(serial, cancellation)?;
         let output = self.runner.run(
             &self.executable,
             &[
-                OsString::from("-s"),
-                OsString::from(serial),
+                selector,
+                device,
                 OsString::from("shell"),
                 OsString::from(format!(
                     "parent_b64={};\n{ADB_LIST_SCRIPT}",
@@ -637,6 +643,27 @@ impl<R: AdbCommandRunner> AdbClient<R> {
         parse_directory_entries(&output.stdout)
     }
 
+    /// Returns the ADB arguments that select one device. A plain serial uses `-s`; an address
+    /// made for devices sharing a serial is resolved to the current transport id on every call,
+    /// because transport ids are reassigned when the device or the ADB server reconnects.
+    fn device_selector(
+        &self,
+        serial: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<[OsString; 2]> {
+        validate_serial(serial)?;
+        if !serial.contains(DUPLICATE_SERIAL_SEPARATOR) {
+            return Ok([OsString::from("-s"), OsString::from(serial)]);
+        }
+        let transport_id = self
+            .devices_cancellable(cancellation)?
+            .into_iter()
+            .find(|device| device.serial == serial)
+            .and_then(|device| device.transport_id)
+            .context("ADB device is no longer attached")?;
+        Ok([OsString::from("-t"), OsString::from(transport_id)])
+    }
+
     fn device_command(
         &self,
         serial: &str,
@@ -645,8 +672,7 @@ impl<R: AdbCommandRunner> AdbClient<R> {
         timeout: Duration,
         operation: &str,
     ) -> Result<()> {
-        validate_serial(serial)?;
-        let mut full = vec![OsString::from("-s"), OsString::from(serial)];
+        let mut full = self.device_selector(serial, cancellation)?.to_vec();
         full.extend(arguments);
         let output = self
             .runner
@@ -663,8 +689,7 @@ impl<R: AdbCommandRunner> AdbClient<R> {
         operation: &str,
         output_callback: &(dyn Fn(&[u8]) + Send + Sync),
     ) -> Result<()> {
-        validate_serial(serial)?;
-        let mut full = vec![OsString::from("-s"), OsString::from(serial)];
+        let mut full = self.device_selector(serial, cancellation)?.to_vec();
         full.extend(arguments);
         let output = self.runner.run_with_output(
             &self.executable,
@@ -858,13 +883,13 @@ impl<R: AdbCommandRunner> AdbClient<R> {
         remote: &str,
         cancellation: &CancellationToken,
     ) -> Result<AdbMetadata> {
-        validate_serial(serial)?;
         validate_remote_path(remote)?;
+        let [selector, device] = self.device_selector(serial, cancellation)?;
         let output = self.runner.run(
             &self.executable,
             &[
-                OsString::from("-s"),
-                OsString::from(serial),
+                selector,
+                device,
                 OsString::from("shell"),
                 OsString::from("sh"),
                 OsString::from("-c"),
@@ -1466,8 +1491,15 @@ fn parse_devices(stdout: &str) -> Result<Vec<AdbDevice>> {
             })
             .filter(|value| !value.is_empty())
             .map(|value| value.replace('_', " "));
+        let transport_id = attributes
+            .iter()
+            .find_map(|field| field.strip_prefix("transport_id:"))
+            .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+            .map(str::to_owned);
         output.push(AdbDevice {
             serial: serial.to_owned(),
+            reported_serial: serial.to_owned(),
+            transport_id,
             model,
             state: match state {
                 "device" => AdbDeviceState::Device,
@@ -1477,7 +1509,65 @@ fn parse_devices(stdout: &str) -> Result<Vec<AdbDevice>> {
             },
         });
     }
+    assign_unique_addresses(&mut output);
     Ok(output)
+}
+
+/// Separates the reported serial from the tag that tells apart devices sharing that serial.
+const DUPLICATE_SERIAL_SEPARATOR: char = '~';
+
+/// Cloned or unprovisioned phones often report the same serial (for example
+/// `0123456789ABCDEF`), and `adb -s` refuses to pick between them. Such devices get the address
+/// `serial~model`, which stays stable across reconnects; when the model does not tell them apart
+/// either, the transport id is used instead.
+fn assign_unique_addresses(devices: &mut [AdbDevice]) {
+    let count = |devices: &[AdbDevice], address: &str| {
+        devices
+            .iter()
+            .filter(|device| device.serial == address)
+            .count()
+    };
+    let by_model = devices
+        .iter()
+        .map(|device| {
+            if count(devices, &device.reported_serial) < 2 {
+                return device.reported_serial.clone();
+            }
+            let tag = device
+                .model
+                .as_deref()
+                .unwrap_or("device")
+                .chars()
+                .map(|character| {
+                    if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
+                        character
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>();
+            format!(
+                "{}{DUPLICATE_SERIAL_SEPARATOR}{tag}",
+                device.reported_serial
+            )
+        })
+        .collect::<Vec<_>>();
+    let addresses = devices
+        .iter()
+        .zip(&by_model)
+        .map(|(device, address)| {
+            let shared = by_model.iter().filter(|other| *other == address).count() > 1;
+            match (&device.transport_id, shared) {
+                (Some(transport_id), true) => {
+                    format!("{address}{DUPLICATE_SERIAL_SEPARATOR}t{transport_id}")
+                }
+                _ => address.clone(),
+            }
+        })
+        .collect::<Vec<_>>();
+    for (device, address) in devices.iter_mut().zip(addresses) {
+        device.serial = address;
+    }
 }
 
 #[cfg(test)]
@@ -1850,6 +1940,66 @@ mod tests {
         assert_eq!(devices[0].model.as_deref(), None);
         assert_eq!(devices[0].state, AdbDeviceState::Device);
         assert_eq!(devices[1].state, AdbDeviceState::Unauthorized);
+    }
+
+    const TWIN_DEVICES: &str = "List of devices attached\n\
+        0123456789ABCDEF device product:a model:V2602A device:a transport_id:5\n\
+        0123456789ABCDEF device product:b model:k6993v1_64 device:b transport_id:7\n\
+        emulator-5554 device product:c model:Pixel device:c transport_id:1\n";
+
+    #[test]
+    fn devices_sharing_a_serial_get_distinct_stable_addresses() {
+        let devices = parse_devices(TWIN_DEVICES).unwrap();
+        let addresses = devices
+            .iter()
+            .map(|device| device.serial.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            addresses,
+            [
+                "0123456789ABCDEF~V2602A",
+                "0123456789ABCDEF~k6993v1_64",
+                "emulator-5554"
+            ]
+        );
+        assert!(
+            devices[..2]
+                .iter()
+                .all(|device| device.reported_serial == "0123456789ABCDEF")
+        );
+        assert_eq!(devices[1].model.as_deref(), Some("k6993v1 64"));
+    }
+
+    #[test]
+    fn identical_models_sharing_a_serial_fall_back_to_transport_id() {
+        let devices = parse_devices(
+            "List of devices attached\n\
+             SAME device model:X transport_id:3\n\
+             SAME device model:X transport_id:4\n",
+        )
+        .unwrap();
+        assert_eq!(devices[0].serial, "SAME~X~t3");
+        assert_eq!(devices[1].serial, "SAME~X~t4");
+    }
+
+    #[test]
+    fn commands_for_a_shared_serial_select_the_device_by_transport_id() {
+        let runner = FakeRunner::with_stdout(TWIN_DEVICES.as_bytes().to_vec());
+        let client = AdbClient::new(PathBuf::from("fixture-adb.exe"), runner.clone());
+        let _ = client.list_directory("0123456789ABCDEF~k6993v1_64", "/sdcard");
+        assert_eq!(
+            runner.arguments.lock().unwrap()[..3],
+            [
+                OsString::from("-t"),
+                OsString::from("7"),
+                OsString::from("shell")
+            ]
+        );
+        assert!(
+            client
+                .list_directory("0123456789ABCDEF~gone", "/sdcard")
+                .is_err()
+        );
     }
 
     #[test]
