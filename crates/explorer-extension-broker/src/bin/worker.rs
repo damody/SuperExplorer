@@ -452,7 +452,17 @@ fn prepare_context_menu(request: &explorer_extension_protocol::StartPayload) -> 
     };
     let background = prepared.background;
     let (commit, release) = std::sync::mpsc::sync_channel(1);
+    let wake_presenter = explorer_shell_win::context_menu_message_waker();
     std::thread::spawn(move || {
+        // Wakes the presenting thread's message wait on every exit, so a show (or a closed
+        // stdin) is noticed immediately instead of at the next pump timeout.
+        struct Wake<F: Fn()>(F);
+        impl<F: Fn()> Drop for Wake<F> {
+            fn drop(&mut self) {
+                (self.0)();
+            }
+        }
+        let _wake = Wake(wake_presenter);
         let mut input = std::io::stdin().lock();
         let mut len = [0_u8; 4];
         if input.read_exact(&mut len).is_err() {
@@ -479,15 +489,22 @@ fn prepare_context_menu(request: &explorer_extension_protocol::StartPayload) -> 
         }
     });
     let expires = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    // The prepared menu's hidden owner window is owned by the application window, so the
+    // system waits for this thread whenever the application window is activated or brought to
+    // the foreground. Blocking on the channel here froze the whole application; keep pumping.
     let wait = || {
-        if background {
+        loop {
+            match release.try_recv() {
+                Ok(point) => return Some(point),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
             // The broker owns one replaceable background worker. Keep the active folder's
             // prepared menu through idle periods, until a show or the broker closes stdin.
-            release.recv().ok()
-        } else {
-            release
-                .recv_timeout(expires.saturating_duration_since(std::time::Instant::now()))
-                .ok()
+            if !background && std::time::Instant::now() >= expires {
+                return None;
+            }
+            explorer_shell_win::pump_context_menu_messages(std::time::Duration::from_millis(100));
         }
     };
     let mut requested = false;

@@ -72,10 +72,12 @@ mod watcher;
 
 pub use context_menu::{
     ContextMenuQuerySnapshot, ContextMenuResourceSnapshot, OwnedPopupActivation,
+    context_menu_message_waker,
     OwnedPopupMenuEntry, OwnedPopupMenuItem, PersistentPopupEvent, PersistentPopupPublisher,
     execute_in_worker as execute_context_menu_in_worker,
     execute_prepared_in_worker as execute_prepared_context_menu_in_worker,
     owned_popup_command_policies, persistent_popup_session, prewarm_context_menu_handlers,
+    pump_context_menu_messages,
     query_in_worker as query_context_menu_in_worker,
     query_in_worker_with_profile as query_context_menu_in_worker_with_profile,
     query_snapshot_in_worker_with_profile as query_context_menu_snapshot_in_worker_with_profile,

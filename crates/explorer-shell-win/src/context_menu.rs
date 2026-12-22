@@ -1534,6 +1534,28 @@ fn top_level_submenus(menu: HMENU) -> Vec<(u32, HMENU)> {
         .collect()
 }
 
+/// Waits up to `timeout` for input on the calling thread's queue and dispatches everything
+/// pending. A thread that owns context-menu windows must call this instead of blocking: its
+/// owner window belongs to the application window, whose activation waits for this queue.
+pub fn pump_context_menu_messages(timeout: Duration) {
+    pump_messages(timeout);
+}
+
+/// Returns a callback that ends the calling thread's current [`pump_context_menu_messages`]
+/// wait early. Other threads call it after handing this thread something to act on.
+pub fn context_menu_message_waker() -> impl Fn() + Send + 'static {
+    use windows::Win32::{
+        System::Threading::GetCurrentThreadId,
+        UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL},
+    };
+    // SAFETY: reads the calling thread's id only.
+    let thread = unsafe { GetCurrentThreadId() };
+    move || {
+        // SAFETY: posts an empty message to a thread id; a finished thread only makes it fail.
+        let _ = unsafe { PostThreadMessageW(thread, WM_NULL, WPARAM(0), LPARAM(0)) };
+    }
+}
+
 fn pump_messages(timeout: Duration) {
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
