@@ -1031,6 +1031,7 @@ impl RenderOnce for ExplorerWindow {
             .map(|session| session.kind);
         let details_column_resizing = self.state.details_column_resize_active();
         let side_pane_resizing = self.state.side_pane_resize_active();
+        let navigation_pane_resizing = self.state.divider_interaction().is_dragging();
         let column_preview_resizing = self.state.column_preview_resize_active();
         let column_hscroll_dragging = self.state.column_horizontal_scroll_active();
         let column_vscroll_dragging = self.state.column_vertical_scroll_active();
@@ -1476,6 +1477,7 @@ impl RenderOnce for ExplorerWindow {
                 scrollbar_dragging.is_some()
                     || details_column_resizing
                     || side_pane_resizing
+                    || navigation_pane_resizing
                     || column_preview_resizing
                     || column_hscroll_dragging
                     || column_vscroll_dragging
@@ -1487,6 +1489,7 @@ impl RenderOnce for ExplorerWindow {
                         scrollbar_dragging,
                         details_column_resizing,
                         side_pane_resizing,
+                        navigation_pane_resizing,
                         column_preview_resizing,
                         column_hscroll_dragging,
                         column_vscroll_dragging,
@@ -8051,6 +8054,7 @@ pub(crate) fn captured_left_mouse_up_action(
     scrollbar_dragging: Option<crate::interaction::ScrollbarKind>,
     details_column_resizing: bool,
     side_pane_resizing: bool,
+    navigation_pane_resizing: bool,
     column_preview_resizing: bool,
     column_hscroll_dragging: bool,
     column_vscroll_dragging: bool,
@@ -8064,6 +8068,8 @@ pub(crate) fn captured_left_mouse_up_action(
         })
     } else if side_pane_resizing {
         Some(ExplorerAction::EndSidePaneResize)
+    } else if navigation_pane_resizing {
+        Some(ExplorerAction::EndNavigationPaneResize)
     } else if details_column_resizing {
         Some(ExplorerAction::EndDetailsColumnResize)
     } else if column_preview_resizing {
@@ -8084,6 +8090,7 @@ pub(crate) fn pointer_drag_capture_listener(
     scrollbar_dragging: Option<crate::interaction::ScrollbarKind>,
     details_column_resizing: bool,
     side_pane_resizing: bool,
+    navigation_pane_resizing: bool,
     column_preview_resizing: bool,
     column_hscroll_dragging: bool,
     column_vscroll_dragging: bool,
@@ -8148,6 +8155,12 @@ pub(crate) fn pointer_drag_capture_listener(
                         }
                     } else if side_pane_resizing {
                         ExplorerAction::EndSidePaneResize
+                    } else if navigation_pane_resizing && event.dragging() {
+                        ExplorerAction::UpdateNavigationPaneResize {
+                            pointer_x: f32::from(event.position.x),
+                        }
+                    } else if navigation_pane_resizing {
+                        ExplorerAction::EndNavigationPaneResize
                     } else if details_column_resizing {
                         ExplorerAction::EndDetailsColumnResize
                     } else if column_preview_resizing && event.dragging() {
@@ -8195,6 +8208,7 @@ pub(crate) fn pointer_drag_capture_listener(
                         scrollbar_dragging,
                         details_column_resizing,
                         side_pane_resizing,
+                        navigation_pane_resizing,
                         column_preview_resizing,
                         column_hscroll_dragging,
                         column_vscroll_dragging,
@@ -12411,13 +12425,9 @@ impl NavigationDivider {
 
 impl RenderOnce for NavigationDivider {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let begin_callback = self.on_action.clone();
-        let move_callback = self.on_action.clone();
-        let end_callback = self.on_action.clone();
-        let outside_end_callback = self.on_action.clone();
         let decrement_callback = self.on_action.clone();
         let increment_callback = self.on_action.clone();
-        let reset_callback = self.on_action;
+        let begin_callback = self.on_action;
         div()
             .id(NAVIGATION_DIVIDER_ID)
             .debug_selector(|| NAVIGATION_DIVIDER_ID.to_owned())
@@ -12461,46 +12471,19 @@ impl RenderOnce for NavigationDivider {
                     );
                 })
             })
+            // Only the press belongs to this narrow strip. `pointer_drag_capture_listener` owns
+            // every later move and the release, so the drag keeps tracking after the pointer
+            // leaves the strip. It also consumes the release, hence the reset on the press.
             .when_some(begin_callback, |element, callback| {
                 element.on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                    callback(
-                        &ExplorerAction::BeginNavigationPaneResize {
+                    let action = if is_double_click(event.click_count) {
+                        ExplorerAction::ResetNavigationPaneWidth
+                    } else {
+                        ExplorerAction::BeginNavigationPaneResize {
                             pointer_x: f32::from(event.position.x),
-                        },
-                        window,
-                        cx,
-                    );
-                })
-            })
-            .when(self.state.divider_interaction().is_dragging(), |element| {
-                element
-                    .when_some(move_callback, |element, callback| {
-                        element.on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
-                            callback(
-                                &ExplorerAction::UpdateNavigationPaneResize {
-                                    pointer_x: f32::from(event.position.x),
-                                },
-                                window,
-                                cx,
-                            );
-                        })
-                    })
-                    .when_some(end_callback, |element, callback| {
-                        element.on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                            callback(&ExplorerAction::EndNavigationPaneResize, window, cx);
-                        })
-                    })
-                    .when_some(outside_end_callback, |element, callback| {
-                        element.on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
-                            callback(&ExplorerAction::EndNavigationPaneResize, window, cx);
-                        })
-                    })
-            })
-            .when_some(reset_callback, |element, callback| {
-                element.on_click(move |event, window, cx| {
-                    if is_double_click(event.click_count()) {
-                        callback(&ExplorerAction::ResetNavigationPaneWidth, window, cx);
-                    }
+                        }
+                    };
+                    callback(&action, window, cx);
                 })
             })
     }
@@ -22458,46 +22441,52 @@ mod tests {
     fn idle_pointer_capture_leaves_external_ole_mouse_up_for_drop_target() {
         assert!(matches!(
             super::captured_left_mouse_up_action(
-                false, None, false, false, false, false, true, false
+                false, None, false, false, false, false, false, true, false
             ),
             Some(ExplorerAction::EndColumnVerticalScroll)
         ));
         assert!(
             super::captured_left_mouse_up_action(
-                false, None, false, false, false, false, false, false
+                false, None, false, false, false, false, false, false, false
             )
             .is_none(),
             "an idle capture listener must not consume the synthetic MouseUp used by OLE Drop"
         );
         assert!(matches!(
             super::captured_left_mouse_up_action(
-                false, None, true, false, false, false, false, false
+                false, None, true, false, false, false, false, false, false
             ),
             Some(ExplorerAction::EndDetailsColumnResize)
         ));
         assert!(matches!(
             super::captured_left_mouse_up_action(
-                false, None, false, true, false, false, false, false
+                false, None, false, true, false, false, false, false, false
             ),
             Some(ExplorerAction::EndSidePaneResize)
         ));
         assert!(matches!(
             super::captured_left_mouse_up_action(
-                false, None, false, false, true, false, false, false
+                false, None, false, false, false, true, false, false, false
             ),
             Some(ExplorerAction::EndColumnPreviewResize)
         ));
         assert!(matches!(
             super::captured_left_mouse_up_action(
-                false, None, false, false, false, true, false, false
+                false, None, false, false, false, false, true, false, false
             ),
             Some(ExplorerAction::EndColumnHorizontalScroll)
         ));
         assert!(matches!(
             super::captured_left_mouse_up_action(
-                false, None, false, false, false, false, false, true
+                false, None, false, false, false, false, false, false, true
             ),
             Some(ExplorerAction::EndColumnWidthResize)
+        ));
+        assert!(matches!(
+            super::captured_left_mouse_up_action(
+                false, None, false, false, true, false, false, false, false
+            ),
+            Some(ExplorerAction::EndNavigationPaneResize)
         ));
     }
 
@@ -25133,4 +25122,115 @@ fn bookmark_manager_history_rows_use_the_shared_column_contract(cx: &mut gpui::T
         "Location must absorb the flexible width, got {}",
         f32::from(location.size.width),
     );
+}
+
+#[cfg(test)]
+struct NavigationDividerProbe {
+    state: AppViewState,
+}
+
+#[cfg(test)]
+impl Render for NavigationDividerProbe {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let callback: ActionCallback =
+            std::rc::Rc::new(cx.listener(|this, action: &ExplorerAction, _, cx| {
+                crate::actions::dispatch_action(
+                    &mut this.state,
+                    action.clone(),
+                    crate::actions::ActionSource::Mouse,
+                );
+                cx.notify();
+            }));
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .child(
+                div()
+                    .w(px(self.state.navigation_pane_width().value()))
+                    .h_full()
+                    .flex_none(),
+            )
+            .child(NavigationDivider::new(
+                UiTokens::default(),
+                Arc::new(self.state.clone()),
+                Some(callback.clone()),
+            ))
+            .when(self.state.divider_interaction().is_dragging(), |element| {
+                element.child(pointer_drag_capture_listener(
+                    Some(callback),
+                    None,
+                    false,
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    0.0,
+                    0.0,
+                    None,
+                    1000.0,
+                ))
+            })
+    }
+}
+
+#[gpui::test]
+fn navigation_divider_drag_continues_outside_the_strip(cx: &mut gpui::TestAppContext) {
+    let window = cx.open_window(gpui::size(px(1000.0), px(400.0)), |_, _| {
+        NavigationDividerProbe {
+            state: AppViewState::default(),
+        }
+    });
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let read = |visual: &gpui::VisualTestContext| {
+        window
+            .read_with(visual, |view, _| {
+                (
+                    view.state.navigation_pane_width().value(),
+                    view.state.divider_interaction().is_dragging(),
+                )
+            })
+            .expect("window")
+    };
+    let none = gpui::Modifiers::default();
+    let (initial, _) = read(&visual);
+    let start = visual
+        .debug_bounds(NAVIGATION_DIVIDER_ID)
+        .expect("divider")
+        .center();
+
+    visual.simulate_mouse_down(start, MouseButton::Left, none);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    for offset in [60.0, -40.0, 90.0] {
+        // Every step jumps farther than the strip is wide, as a real fast drag does.
+        visual.simulate_mouse_move(
+            start + gpui::point(px(offset), px(20.0)),
+            Some(MouseButton::Left),
+            none,
+        );
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(read(&visual), (initial + offset, true));
+    }
+    let release = gpui::point(px(800.0), px(300.0));
+    visual.simulate_mouse_up(release, MouseButton::Left, none);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    visual.simulate_mouse_move(gpui::point(px(50.0), px(300.0)), None, none);
+    assert_eq!(read(&visual), (initial + 90.0, false));
+
+    let divider = visual
+        .debug_bounds(NAVIGATION_DIVIDER_ID)
+        .expect("divider")
+        .center();
+    visual.simulate_event(gpui::MouseDownEvent {
+        position: divider,
+        modifiers: none,
+        button: MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    assert_eq!(read(&visual), (initial, false), "double-click resets");
 }
