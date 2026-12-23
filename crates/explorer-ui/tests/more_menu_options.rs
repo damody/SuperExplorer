@@ -176,6 +176,7 @@ fn more_commands_use_typed_selection_clipboard_and_shell_boundaries() {
     }
     assert!(state.contains("\"Windows.CompressToZip\""));
     assert!(state.contains("toggle_selected_quick_access"));
-    assert!(state.contains("requested_verb: Some(\"undo\".to_owned())"));
+    assert!(state.contains("self.begin_file_history_request(owner_window, \"undo\")"));
+    assert!(state.contains("requested_verb: Some(verb.to_owned())"));
     assert!(root.contains("ClipboardItem::new_string(text)"));
 }

@@ -675,6 +675,10 @@ fn samples(fx: &Fixture) -> Vec<ExplorerAction> {
             y: 120.0,
             extended_verbs: false,
         },
+        A::PrepareContextMenu {
+            item_id: Some(file.id.clone()),
+            extended_verbs: false,
+        },
         A::DropExternal {
             paths: drop_paths.clone(),
             destination_row: Some(fx.folder_row),

@@ -24008,8 +24008,9 @@ mod tests {
 
         assert_eq!(
             handlers.matches("cx.stop_propagation()").count(),
-            3,
-            "right down, right up, and right up-out must all remain row-owned"
+            4,
+            "right down, the hover that prepares the menu, right up, and right \
+             up-out must all remain row-owned"
         );
 
         let down_start = handlers
