@@ -132,6 +132,9 @@ pub struct BrokeredExplorerService {
     /// local mutation. They let the operation-triggered Refresh commit the
     /// new location while unrelated stale locations remain rejected.
     virtual_refresh_remaps: Arc<Mutex<HashMap<([u8; 16], u64), u64>>>,
+    /// Commands produced by worker threads that need the whole service to route them, such as
+    /// entering an archive that was just extracted from another archive.
+    deferred_commands: Arc<Mutex<Vec<ExplorerCommand>>>,
     virtual_mutation_undo: Arc<Mutex<HashMap<[u8; 16], (PathBuf, u64)>>>,
     virtual_materializations: Arc<VirtualMaterializationStoreV1>,
     virtual_icon_requests: Mutex<HashMap<explorer_common::RequestId, explorer_model::ShellIconKey>>,
@@ -746,6 +749,7 @@ impl BrokeredExplorerService {
             virtual_folder: virtual_folder.map(|runtime| Arc::new(Mutex::new(runtime))),
             virtual_containers: Arc::new(Mutex::new(HashMap::new())),
             virtual_refresh_remaps: Arc::new(Mutex::new(HashMap::new())),
+            deferred_commands: Arc::new(Mutex::new(Vec::new())),
             virtual_mutation_undo: Arc::new(Mutex::new(HashMap::new())),
             virtual_materializations: Arc::new(VirtualMaterializationStoreV1::default()),
             virtual_icon_requests: Mutex::new(HashMap::new()),
@@ -1003,8 +1007,11 @@ impl BrokeredExplorerService {
     fn submit_virtual_file_open(
         &self,
         context: explorer_model::RequestContext,
-        item: explorer_model::ItemDescriptor,
-        disposition: explorer_model::OpenDisposition,
+        // `None` enters the extracted file as an archive instead of opening it.
+        open: Option<(
+            explorer_model::ItemDescriptor,
+            explorer_model::OpenDisposition,
+        )>,
         record: VirtualContainerRecordV1,
         entry: VirtualEntryRecordV1,
     ) -> Result<(), ExplorerServiceError> {
@@ -1017,6 +1024,7 @@ impl BrokeredExplorerService {
         let sender = self.sender.clone();
         let shell = Arc::clone(&self.shell);
         let retained = Arc::clone(&self.virtual_materializations);
+        let deferred = Arc::clone(&self.deferred_commands);
         std::thread::spawn(move || {
             let fail = |message| {
                 let _ = sender.send(virtual_failed(&context, message));
@@ -1111,6 +1119,25 @@ impl BrokeredExplorerService {
                 fail("Unable to retain the temporary archive item.");
                 return;
             }
+            let Some((item, disposition)) = open else {
+                // The nested archive is browsed from its extracted copy. The service routes
+                // the navigation on its next poll, so every archive provider can claim it.
+                if context.cancellation.is_cancelled() {
+                    return;
+                }
+                let navigate = ExplorerCommand::Navigate {
+                    context: context.clone(),
+                    location: explorer_model::LocationDescriptor::file_system(target),
+                };
+                if deferred
+                    .lock()
+                    .map(|mut commands| commands.push(navigate))
+                    .is_err()
+                {
+                    fail("Unable to open the extracted archive.");
+                }
+                return;
+            };
             let materialized = explorer_model::ItemDescriptor {
                 id: item.id,
                 location: explorer_model::LocationDescriptor::file_system(target),
@@ -1415,6 +1442,11 @@ impl BrokeredExplorerService {
                 if !needs_password || attempt == 3 {
                     break;
                 }
+                // Leaving the folder cancels its archive read, which fails like a wrong
+                // password does. Nobody is waiting for that listing any more.
+                if context.cancellation.is_cancelled() {
+                    return;
+                }
                 let Some(secret) = prompt_archive_password(&record.title, incorrect) else {
                     return;
                 };
@@ -1493,11 +1525,15 @@ impl BrokeredExplorerService {
                     id.extend_from_slice(&virtual_location.container_identity);
                     id.extend_from_slice(&entry.id.namespace.into_raw().to_le_bytes());
                     id.extend_from_slice(&entry.id.value.to_le_bytes());
+                    // An archive stored inside this archive is entered like a folder, the same
+                    // way archives on disk are.
+                    let enterable = is_container
+                        || explorer_common::archive::supported_archive(Path::new(&name));
                     Some(explorer_model::FileEntry {
                         id: explorer_model::ShellItemId::from_provider_bytes(id)?,
                         display_name: name,
                         location,
-                        is_container,
+                        is_container: enterable,
                         metadata: explorer_model::FileEntryMetadata {
                             size_bytes: (entry.kind
                                 == explorer_extension_api::VirtualEntryKindV1::FILE)
@@ -2497,6 +2533,12 @@ impl ExplorerService for BrokeredExplorerService {
             }
             ExplorerCommand::Navigate { context, location }
             | ExplorerCommand::Refresh { context, location } => {
+                if let Some((record, entry)) = self.virtual_entry(location)
+                    && !entry.is_container
+                    && explorer_common::archive::supported_archive(Path::new(&entry.name))
+                {
+                    return self.submit_virtual_file_open(context.clone(), None, record, entry);
+                }
                 if let Some(result) =
                     self.submit_virtual_navigation(context.clone(), location.clone())
                 {
@@ -2518,8 +2560,7 @@ impl ExplorerService for BrokeredExplorerService {
                     } else {
                         return self.submit_virtual_file_open(
                             context.clone(),
-                            item.clone(),
-                            *disposition,
+                            Some((item.clone(), *disposition)),
                             record,
                             entry,
                         );
@@ -2693,6 +2734,22 @@ impl ExplorerService for BrokeredExplorerService {
     }
 
     fn try_recv(&self) -> Result<Option<ExplorerEvent>, ExplorerServiceError> {
+        let deferred = self
+            .deferred_commands
+            .lock()
+            .map(|mut commands| std::mem::take(&mut *commands))
+            .unwrap_or_default();
+        for command in deferred {
+            let context = command.context().cloned();
+            if ExplorerService::submit(self, command).is_err()
+                && let Some(context) = context
+            {
+                let _ = self.sender.send(virtual_failed(
+                    &context,
+                    "Unable to open the extracted archive.",
+                ));
+            }
+        }
         match self
             .receiver
             .lock()

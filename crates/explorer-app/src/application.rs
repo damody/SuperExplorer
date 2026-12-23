@@ -16,10 +16,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use crate::shell::ShellStaHandle;
 use anyhow::{Context as _, Error};
 use explorer_common::{DiagnosticsSession, ErrorSeverity, RoadmapLimits};
 use explorer_model::SessionStore as _;
-use crate::shell::ShellStaHandle;
 use explorer_ui::{
     ExplorerRoot, UiTokens, initial_window_options, window_options_with_placement,
     window_options_with_size,
@@ -1297,6 +1297,11 @@ const MFT_RETRY_BACKOFF: Duration = Duration::from_millis(200);
 /// How long one folder waits for a starting or busy service before the exact
 /// recursive scan takes over.
 const MFT_RETRY_BUDGET: Duration = Duration::from_secs(3);
+/// How long one folder waits for a service that is running but still reading the
+/// volume's change journal (right after the service starts, or while a build is
+/// writing). Its answer needs no file walk, while the recursive scan that replaces
+/// it keeps a processor core busy for minutes on a large tree.
+const MFT_BUSY_RETRY_BUDGET: Duration = Duration::from_secs(60);
 /// After the budget runs out the service is skipped for this long, so later
 /// folders neither wait for it nor pay another connect timeout.
 const MFT_BYPASS_WINDOW: Duration = Duration::from_secs(30);
@@ -1376,6 +1381,16 @@ fn queue_folder_size_request(
             .any(|queued| FolderSizeWorkIdentityV1::from(queued) == identity)
     {
         pending.push(request);
+    }
+}
+
+/// The wait allowed before the recursive scan replaces a retryable service failure.
+fn mft_retry_budget(error: &str) -> Duration {
+    // A missing pipe means no service is installed or running, so nothing will answer.
+    if error.to_ascii_lowercase().contains("pipe unavailable") {
+        MFT_RETRY_BUDGET
+    } else {
+        MFT_BUSY_RETRY_BUDGET
     }
 }
 
@@ -1535,7 +1550,7 @@ fn publish_mft_folder_result_v1(
         let mut state = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.mft_bypass_until.is_none() && first_attempt.elapsed() < MFT_RETRY_BUDGET {
+        if state.mft_bypass_until.is_none() && first_attempt.elapsed() < mft_retry_budget(error) {
             backend_status.store(2, Ordering::Release);
             state
                 .mft_retry_started
@@ -4789,7 +4804,9 @@ impl ApplicationLifecycle {
         } else {
             configured_initial_location(initial_path)?
         };
-        let fallback_location = initial_location.clone().unwrap_or_else(default_fallback_location);
+        let fallback_location = initial_location
+            .clone()
+            .unwrap_or_else(default_fallback_location);
         let mut session_window_id = explorer_model::PersistedWindowId::generate();
         let (restored_tabs, restored_placement) = if let Some(window_id) = restore_window_id {
             if visual_fixture.is_none() {
@@ -6290,7 +6307,8 @@ fn create_explorer_root(
     }));
     let intercept_window_hwnd = gpui_window_hwnd(window);
     #[cfg(windows)]
-    if let Some(transfer) = crate::tab_transfer::WindowTabTransfer::register(intercept_window_hwnd) {
+    if let Some(transfer) = crate::tab_transfer::WindowTabTransfer::register(intercept_window_hwnd)
+    {
         root.attach_tab_transfer(Box::new(transfer));
     }
     #[cfg(windows)]
@@ -6939,7 +6957,6 @@ fn load_session_window(
     plan_session_window(persisted, fallback)
 }
 
-
 /// Location used when neither the command line nor the saved session names one.
 #[cfg(windows)]
 fn default_fallback_location() -> explorer_model::HistoryEntry {
@@ -6954,7 +6971,10 @@ fn default_fallback_location() -> explorer_model::HistoryEntry {
 fn default_fallback_location() -> explorer_model::HistoryEntry {
     let home = std::env::var_os("HOME")
         .filter(|home| Path::new(home).is_absolute())
-        .map_or_else(|| "/".to_owned(), |home| home.to_string_lossy().into_owned());
+        .map_or_else(
+            || "/".to_owned(),
+            |home| home.to_string_lossy().into_owned(),
+        );
     let title = Path::new(&home)
         .file_name()
         .map_or_else(|| home.clone(), |name| name.to_string_lossy().into_owned());
@@ -9371,6 +9391,46 @@ mod tests {
     }
 
     #[test]
+    fn busy_mft_service_is_awaited_instead_of_scanned_recursively() {
+        let fixture = tempfile::tempdir().unwrap();
+        fs::write(fixture.path().join("root.txt"), b"abc").unwrap();
+        let request = explorer_ui::folder_size_column::FolderSizeRequestV1 {
+            context: RequestContext::new(TabId::new(), Generation::new(3)),
+            item_id: ShellItemId::from_provider_bytes([1]).unwrap(),
+            path: fixture.path().to_path_buf(),
+            mft_cache_memory_mb: 512,
+            require_directory_facts: false,
+        };
+        let pending = (
+            Mutex::new(PendingFolderSizeWorkV1::default()),
+            std::sync::Condvar::new(),
+        );
+        let backend_status = std::sync::atomic::AtomicU8::new(0);
+        let snapshots = Arc::new(Mutex::new(
+            crate::folder_size_service::FolderSizeServiceV1::with_capacity(8),
+        ));
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+
+        // One failed query already outlasts the budget of a missing service.
+        assert!(super::publish_mft_folder_result_v1(
+            &pending,
+            &backend_status,
+            &snapshots,
+            &sender,
+            request,
+            Instant::now() - Duration::from_secs(10),
+            Err("MFT query journal catch-up deadline exceeded".to_owned()),
+        ));
+        assert!(receiver.try_recv().is_err(), "no recursive scan result");
+        let state = pending
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(state.mft_bypass_until.is_none());
+        assert_eq!(state.requests.as_ref().map(Vec::len), Some(1));
+    }
+
+    #[test]
     fn retried_mft_request_keeps_its_budget_and_never_steals_focus() {
         let fixture = tempfile::tempdir().unwrap();
         let tab = TabId::new();
@@ -9493,7 +9553,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows path/platform semantics; Linux port tracked in docs/linux"
+    )]
     fn folder_size_batch_preserves_visible_order_and_one_view_generation() {
         let first = RequestContext::new(TabId::new(), Generation::new(1));
         let second = RequestContext::new(TabId::new(), Generation::new(2));
@@ -9539,7 +9602,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows path/platform semantics; Linux port tracked in docs/linux"
+    )]
     fn focused_folder_size_generation_is_claimed_before_earlier_directories() {
         let tab = TabId::new();
         let drive = RequestContext::new(tab, Generation::new(1));
@@ -9578,7 +9644,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows path/platform semantics; Linux port tracked in docs/linux"
+    )]
     fn enqueueing_a_focused_folder_preempts_in_flight_drive_scans() {
         let tab = TabId::new();
         let drive = RequestContext::new(tab, Generation::new(1));

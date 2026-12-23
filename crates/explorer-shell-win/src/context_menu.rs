@@ -55,7 +55,7 @@ use windows::{
             WindowsAndMessaging::{
                 AppendMenuW, CREATESTRUCTW, CallNextHookEx, CreatePopupMenu, CreateWindowExW,
                 DefWindowProcW, DestroyMenu, DestroyWindow, EVENT_OBJECT_SHOW, EnumWindows,
-                GA_ROOT, GWLP_USERDATA, GetAncestor, GetClassNameW, GetCursorPos,
+                GA_ROOT, GWLP_HWNDPARENT, GWLP_USERDATA, GetAncestor, GetClassNameW, GetCursorPos,
                 GetForegroundWindow, GetMenuItemCount, GetMenuItemID, GetMenuStringW, GetSubMenu,
                 GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HHOOK, HMENU,
                 InsertMenuW, IsWindow, IsWindowVisible, MF_BYPOSITION, MF_CHECKED, MF_DISABLED,
@@ -716,7 +716,7 @@ fn show_with_presenter(
         x: request.point.x,
         y: request.point.y,
     };
-    if !request.keyboard_invoked && !matches!(presenter, MenuPresenter::Prepared(_)) {
+    if !request.keyboard_invoked {
         // SAFETY: `popup_point` is valid writable POINT storage for the call.
         let _ = unsafe { GetCursorPos(&raw mut popup_point) };
     }
@@ -729,7 +729,11 @@ fn show_with_presenter(
     }
     let mut owner_state = MenuOwnerState { menu3: None };
     let app_owner = validated_owner_window(request.owner_window);
-    let owner = OwnerWindow::create_owned(&raw mut owner_state, app_owner)?;
+    // Shell handlers are resolved and queried below without pumping messages, for seconds when
+    // their modules are cold. A window owned by the application window would make the system
+    // wait for this thread whenever that window is activated, freezing the application for
+    // the whole query, so ownership is attached only once the menu is ready to show.
+    let owner = OwnerWindow::create(&raw mut owner_state)?;
     let menu = resolve_menu(&request.target, owner.hwnd())?;
     let resolve_elapsed = started.elapsed();
     owner_state.menu3 = menu.cast::<IContextMenu3>().ok();
@@ -968,6 +972,7 @@ fn show_with_presenter(
             );
         }
     }
+    owner.attach_to(app_owner);
     let presentation = PresentationRequest {
         popup: popup.get(),
         owner: owner.hwnd(),
@@ -1121,12 +1126,18 @@ impl MenuPresenter<'_> {
                         )
                     });
                 let point = wait_for_show()?;
+                let mut popup_point = POINT {
+                    x: point.x,
+                    y: point.y,
+                };
+                // A prepared menu is always pointer-invoked. The application reports the release
+                // in its own logical window coordinates, which land away from the pointer on a
+                // scaled display; the cursor itself is the physical point, as on the local path.
+                // SAFETY: `popup_point` is valid writable POINT storage for the call.
+                let _ = unsafe { GetCursorPos(&raw mut popup_point) };
                 Some(present_locally(
                     &PresentationRequest {
-                        popup_point: POINT {
-                            x: point.x,
-                            y: point.y,
-                        },
+                        popup_point,
                         ..*request
                     },
                     cache,
@@ -3608,6 +3619,16 @@ impl OwnerWindow {
     }
     const fn hwnd(&self) -> HWND {
         self.0
+    }
+
+    /// Makes the application window the owner, so the menu stays above it and returns
+    /// activation to it. From here on this thread must keep pumping messages.
+    fn attach_to(&self, app_owner: Option<HWND>) {
+        if let Some(app_owner) = app_owner {
+            // SAFETY: both handles were validated; this only rewrites the owner of a window
+            // created by this thread.
+            unsafe { SetWindowLongPtrW(self.0, GWLP_HWNDPARENT, app_owner.0 as isize) };
+        }
     }
 }
 
