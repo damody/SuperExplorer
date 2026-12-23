@@ -1103,3 +1103,14 @@
 - 證據：`target/keyboard-evidence/20260727-headful-v7`，含 14 張逐步 `PrintWindow` 截圖、11 個相異 frame hash、`report.json`、fixture diagnostics 與 clean lifecycle log。light command-bar ring、dark address ring 已人工檢視清楚可辨。
 - 執行時 production trace 對每步回報正確的 `handled_surface`，所有 action outcome 均為 `Handled`，Alt+F4 走 `CloseWindow` 並 exit 0；未觀察到焦點遺失或 binding 衝突。
 - 此測試也找到並修正先前 root 無 GPUI focus owner、原生按鍵無法進入 dispatch tree 的真實缺陷；artifact finalizer 改用 staging PE 寫入 manifest，以避免新連結 binary 的短暫共享鎖。
+
+# SuperDesktop 工作列未讀標記（2026-12-23）
+
+- 來源：`ITaskbarList3::SetOverlayIcon`（task band 訊息 WM_USER+79 圖示、+85 說明）與封裝應用程式徽章（使用者通知資料庫，唯讀）。遵守 Windows 的 `TaskbarBadges` 設定與個別程式的徽章設定。
+- 基準為本機原生工作列（ExplorerPatcher 的 Windows 10 樣式，125%）：圖示 24 DIP、標記 16 DIP、左上偏移 10 DIP 向下取整；放大使用 `CopyImage`，縮小使用 WIC Fant。
+- 九種測試圖示（16／32／48 像素、半透明圓點、漸層）與原生畫面逐像素比對，最大差異 1/255。其他縮放比例只有單元測試。
+- 接管前已執行、只建立一次 `ITaskbarList` 的程式會持續把訊息送給 Explorer。`taskbar_band_hook.dll` 以 `WH_CALLWNDPROC` 將這四種訊息複製給 SuperDesktop；結束後已確認從 Explorer 卸載，Explorer 未重啟。
+- 實機確認：清除標記、狀態主機被終止後自動恢復、主程式被強制終止後還原、右鍵「恢復 Windows 工作列」。
+- 本機原生工作列不顯示封裝應用程式徽章，因此該樣式依 Windows 11 規格製作，沒有逐像素基準。
+- 未驗證：Explorer 重啟後重新掛鉤、多螢幕、登入自動啟動、安裝程式實際安裝。
+- 限制：接管前就存在的標記，要等程式下次更新或重新送出才會出現。

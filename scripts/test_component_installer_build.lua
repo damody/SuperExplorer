@@ -290,6 +290,7 @@ assert_contains(desktop_include, '-PayloadDirectory "$PLUGINSDIR\\superdesktop-p
 for _, executable in ipairs({
     "superdesktop-app.exe", "superdesktop-guardian.exe", "shell-installer.exe",
     "shell-provider-host.exe", "notification-area-host.exe", "taskbar-state-host.exe",
+    "taskbar_band_hook.dll",
 }) do
     assert_contains(desktop_include, executable, "desktop shared file set")
 end

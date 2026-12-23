@@ -428,6 +428,7 @@ local function main()
             SD_NOTIFICATION_EXE = path(release, "notification-area-host.exe"),
             SD_STATUS_EXE = path(release, "system-status-host.exe"),
             SD_TASKBAR_STATE_EXE = path(release, "taskbar-state-host.exe"),
+            SD_TASKBAR_BAND_HOOK_DLL = path(release, "taskbar_band_hook.dll"),
         }
         if options.component == "superdesktop" then
             superdesktop_inputs.SD_INDEXED_SEARCH_EXE = path(root, "target", "release", "superexplorer-indexed-search.exe")

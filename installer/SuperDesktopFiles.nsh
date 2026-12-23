@@ -125,6 +125,7 @@
     File /oname=notification-area-host.exe "${SD_NOTIFICATION_EXE}"
     File /oname=system-status-host.exe "${SD_STATUS_EXE}"
     File /oname=taskbar-state-host.exe "${SD_TASKBAR_STATE_EXE}"
+    File /oname=taskbar_band_hook.dll "${SD_TASKBAR_BAND_HOOK_DLL}"
     !if "${OWNER}" == "SuperDesktop"
         File /oname=superdesktop-indexed-search.exe "${SD_INDEXED_SEARCH_EXE}"
     !endif
@@ -200,6 +201,7 @@
     Delete "${TARGET}\notification-area-host.exe"
     Delete "${TARGET}\system-status-host.exe"
     Delete "${TARGET}\taskbar-state-host.exe"
+    Delete "${TARGET}\taskbar_band_hook.dll"
     Delete "${TARGET}\superdesktop-indexed-search.exe"
     Delete "${TARGET}\SuperDesktop.WindowsShell.msix"
     Delete "${TARGET}\SuperDesktop.WindowsShell.cer"
