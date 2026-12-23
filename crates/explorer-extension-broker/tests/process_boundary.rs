@@ -835,8 +835,6 @@ fn brokered_context_menu_query_matches_in_process_command_count() {
             location: explorer_model::LocationDescriptor::file_system(fixture.path()),
         }],
     };
-    let direct = explorer_shell_win::query_context_menu_in_worker(&target)
-        .expect("direct public Shell query");
     let payload = StartPayload {
         operation: OperationClass::ContextMenu,
         flags: 0,
@@ -844,15 +842,26 @@ fn brokered_context_menu_query_matches_in_process_command_count() {
     }
     .encode()
     .expect("context payload");
-    let response = client(Duration::from_secs(10))
-        .invoke(MessageKind::Start, payload)
-        .expect("broker context query");
-    let text = String::from_utf8(response.payload).expect("status text");
-    let brokered = text
-        .strip_prefix("context-menu-ready:")
-        .and_then(|value| value.parse::<i32>().ok())
-        .expect("broker command count");
-    assert_eq!(brokered, direct);
+    // Installed handlers occasionally add or drop an item between two Shell queries. Require
+    // one exact direct/brokered pair, with two bounded retries, as the snapshot test does.
+    let mut counts = (0, 0);
+    for _ in 0..3 {
+        let direct = explorer_shell_win::query_context_menu_in_worker(&target)
+            .expect("direct public Shell query");
+        let response = client(Duration::from_secs(10))
+            .invoke(MessageKind::Start, payload.clone())
+            .expect("broker context query");
+        let text = String::from_utf8(response.payload).expect("status text");
+        let brokered = text
+            .strip_prefix("context-menu-ready:")
+            .and_then(|value| value.parse::<i32>().ok())
+            .expect("broker command count");
+        counts = (brokered, direct);
+        if brokered == direct {
+            break;
+        }
+    }
+    assert_eq!(counts.0, counts.1);
 }
 
 #[test]

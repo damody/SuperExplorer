@@ -2802,6 +2802,9 @@ pub fn prewarm_context_menu_handlers(
 /// Completed once per process by [`ensure_handler_catalog_loaded`].
 static HANDLER_CATALOG_LOADED: std::sync::Once = std::sync::Once::new();
 
+/// Upper bound on the throwaway queries [`ensure_handler_catalog_loaded`] runs.
+const MAXIMUM_CATALOG_QUERIES: usize = 4;
+
 /// Makes sure this process has completed one `QueryContextMenu` before the caller's own.
 ///
 /// The first `QueryContextMenu` in a process returns an incomplete menu: a group of handlers
@@ -2818,22 +2821,45 @@ fn ensure_handler_catalog_loaded(target: &ShellContextMenuTarget) {
             ShellContextMenuTarget::Background { parent }
             | ShellContextMenuTarget::Items { parent, .. } => parent.clone(),
         };
-        let loaded = (|| {
+        let query = || -> Result<i32, ExplorerError> {
             let mut owner_state = MenuOwnerState { menu3: None };
             let owner = OwnerWindow::create(&raw mut owner_state)?;
-            let menu = resolve_menu(&ShellContextMenuTarget::Background { parent }, owner.hwnd())?;
+            let menu = resolve_menu(
+                &ShellContextMenuTarget::Background {
+                    parent: parent.clone(),
+                },
+                owner.hwnd(),
+            )?;
             let popup = OwnedMenu::create()?;
             query_menu(
                 &menu,
                 popup.get(),
                 false,
                 ContextMenuInvocationProfile::Explorer,
-            )
-        })();
+            )?;
+            // SAFETY: counts the items of the live menu owned by this closure.
+            Ok(unsafe { GetMenuItemCount(Some(popup.get())) })
+        };
+        // One throwaway query is usually enough, but the packaged handlers occasionally arrive
+        // one query later. Repeat (warm queries cost a few milliseconds) until two consecutive
+        // queries agree, so the first menu the user sees is already complete.
+        let mut previous = query();
+        let mut queries = 1;
+        while queries < MAXIMUM_CATALOG_QUERIES {
+            let current = query();
+            queries += 1;
+            let settled =
+                matches!((&previous, &current), (Ok(before), Ok(after)) if before == after);
+            previous = current;
+            if settled {
+                break;
+            }
+        }
         tracing::info!(
-            loaded = loaded.is_ok(),
+            loaded = previous.is_ok(),
+            queries,
             elapsed_ms = started.elapsed().as_millis(),
-            "Shell context menu handler catalog loaded by a throwaway query"
+            "Shell context menu handler catalog loaded by throwaway queries"
         );
     });
 }
