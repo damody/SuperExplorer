@@ -1,5 +1,14 @@
 # 2026-07-26 checkpoint evidence
 
+## 2026-12-23 只取代 Windows 工作列的執行模式
+
+- `superdesktop-app.exe --taskbar` 會隱藏 Explorer 的工作列並接手工作區、系統匣與開始選單，Explorer 的桌面、檔案視窗與登入 Shell 保持不變。啟動後會登記目前使用者的登入啟動項目，右鍵選單的「恢復 Windows 工作列」會移除登記並結束。
+- 使用者原本的工作列模式會先寫入 `%LOCALAPPDATA%\SuperDesktop\native-taskbar-state.txt`。正常結束與強制終止主程序後，實測都還原可見狀態、模式與工作區。強制終止由守護程序還原。
+- 系統匣視窗排在 Explorer 之前，AppBar 與通知氣泡要求會轉交 Explorer。部分更新會保留未指定的欄位，未呼叫 `NIM_SETVERSION` 的圖示沿用原始滑鼠訊息。
+- Win、Ctrl+Esc、Win+S、Win+A、Win+N 與 Win+數字鍵由 SuperDesktop 處理，其餘組合鍵交給 Windows。實測 Win+R 與 Win+2。
+- 工作列圖示統一為 24 DIP 並裁去透明留白，符號內嵌於執行檔。按鈕上限由 16 個改為 128 個，並維持開啟順序。
+- Explorer 重新啟動後的重新接手、多螢幕與登入啟動尚未實機驗證。參考 [WinRust v0.8.7 工作列](https://github.com/Lemxy/WinRust/tree/v0.8.7/plugins/topbar/src)。
+
 ## 2026-12-20 工作列只在找到 Explorer 候選視窗時驗證其身分
 
 - 私有桌面或其他沒有 Explorer Shell 視窗的桌面可直接回報未找到。找到候選視窗時，仍驗證 Windows 目錄內 `explorer.exe` 的簽章、程序映像路徑和登入工作階段。正式 Shell 使用完整螢幕範圍時省略工作列配置用的 Explorer 查詢。

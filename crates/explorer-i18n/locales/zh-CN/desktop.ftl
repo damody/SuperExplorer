@@ -333,6 +333,7 @@ desktop-performance-sampling = 采样中…
 desktop-performance-unavailable = 无法获取
 desktop-context-search = 搜索：{ $mode }
 desktop-context-return-explorer = 返回默认 Explorer
+desktop-context-restore-taskbar = 恢复 Windows 任务栏
 desktop-context-close-preview = 关闭 SuperDesktop 试用
 
 desktop-start = 开始

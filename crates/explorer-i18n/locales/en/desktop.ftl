@@ -208,6 +208,7 @@ desktop-performance-unavailable = Unavailable
 desktop-context-lock-taskbar = Lock the taskbar
 desktop-context-taskbar-settings = Taskbar settings
 desktop-context-return-explorer = Return to default Explorer
+desktop-context-restore-taskbar = Restore the Windows taskbar
 desktop-context-close-preview = Close SuperDesktop preview
 
 desktop-start = Start
