@@ -413,7 +413,7 @@ mod tests {
             open_file_location: false,
             item_row_index: Some(0),
             item_is_container: false,
-            paths: vec!["/tmp/a.zip".into()],
+            paths: vec!["/tmp/a.zip".into()].into(),
             terminal_directory: Some("/tmp".into()),
             open_with: vec![
                 OpenWithChoice {
@@ -427,6 +427,7 @@ mod tests {
                     is_default: false,
                 },
             ],
+            open_with_loaded: true,
             open_with_expanded: true,
             close_lock_owners: false,
             set_default: false,

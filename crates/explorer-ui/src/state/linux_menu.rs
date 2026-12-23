@@ -1,7 +1,7 @@
 //! State for the GPUI-drawn context menu used for local files on Linux, where there is no Shell
 //! `IContextMenu`. The popup is rendered by `chrome::linux_menu`.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use super::AppViewState;
 
@@ -27,11 +27,15 @@ pub(crate) struct LinuxContextMenuState {
     pub(crate) open_file_location: bool,
     pub(crate) item_row_index: Option<usize>,
     pub(crate) item_is_container: bool,
-    /// Selected local paths (empty for the background menu).
-    pub(crate) paths: Vec<PathBuf>,
+    /// Selected local paths (empty for the background menu). Shared: the menu state is cloned
+    /// for every frame it is drawn, and a selection can hold thousands of paths.
+    pub(crate) paths: Arc<[PathBuf]>,
     /// Folder "Open in Terminal" uses: the folder item itself or the current folder.
     pub(crate) terminal_directory: Option<PathBuf>,
+    /// "Open with" applications, looked up when the flyout is first expanded: typing every
+    /// selected file is too slow to do before the menu appears.
     pub(crate) open_with: Vec<OpenWithChoice>,
+    pub(crate) open_with_loaded: bool,
     pub(crate) open_with_expanded: bool,
     pub(crate) set_default: bool,
     pub(crate) extractable: bool,
@@ -144,11 +148,6 @@ impl AppViewState {
         } else {
             parent_path
         };
-        let open_with = if background || item_is_container || trash {
-            Vec::new()
-        } else {
-            open_with_choices(&paths)
-        };
         self.linux_context_menu = Some(LinuxContextMenuState {
             x: client_x.max(0.0),
             y: client_y.max(0.0),
@@ -159,9 +158,11 @@ impl AppViewState {
             item_is_container,
             extractable: LinuxContextMenuState::archives_only(&paths),
             close_lock_owners,
-            paths,
+            paths: paths.into(),
             terminal_directory,
-            open_with,
+            open_with: Vec::new(),
+            // Nothing to look up for these targets.
+            open_with_loaded: background || item_is_container || trash,
             open_with_expanded: false,
             set_default: false,
             navigation_location: None,
@@ -186,9 +187,10 @@ impl AppViewState {
             open_file_location: false,
             item_row_index: None,
             item_is_container: true,
-            paths: Vec::new(),
+            paths: Arc::from(Vec::new()),
             terminal_directory: Some(path),
             open_with: Vec::new(),
+            open_with_loaded: true,
             open_with_expanded: false,
             set_default: false,
             extractable: false,
@@ -203,6 +205,10 @@ impl AppViewState {
             return false;
         };
         menu.open_with_expanded = !menu.open_with_expanded;
+        if menu.open_with_expanded && !menu.open_with_loaded {
+            menu.open_with = open_with_choices(&menu.paths);
+            menu.open_with_loaded = true;
+        }
         true
     }
 
@@ -219,7 +225,7 @@ impl AppViewState {
         if let Some(menu) = &self.linux_context_menu
             && !menu.paths.is_empty()
         {
-            return menu.paths.clone();
+            return menu.paths.to_vec();
         }
         self.selected_items()
             .iter()
@@ -305,6 +311,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn file_menu_opens_without_typing_the_selection_and_loads_open_with_on_expand() {
+        let folder = std::env::temp_dir();
+        let mut state = AppViewState::with_initial_location(explorer_model::HistoryEntry::new(
+            explorer_model::LocationDescriptor::file_system(&folder),
+            "tmp",
+        ));
+        state.set_in_window_local_context_menus(true);
+        let items = (0..3)
+            .map(|index| {
+                let name = format!("superexplorer-missing-{index}.txt");
+                explorer_model::ItemDescriptor {
+                    id: explorer_model::ShellItemId::from_provider_bytes(name.clone().into_bytes())
+                        .expect("id"),
+                    location: explorer_model::LocationDescriptor::file_system(folder.join(name)),
+                }
+            })
+            .collect::<Vec<_>>();
+        let target = explorer_model::ShellContextMenuTarget::Items {
+            parent: explorer_model::LocationDescriptor::file_system(&folder),
+            items,
+        };
+        assert!(state.open_linux_context_menu(&target, 1.0, 2.0, Some(0)));
+        let menu = state.linux_context_menu().expect("file menu");
+        assert_eq!(menu.paths.len(), 3);
+        assert!(
+            !menu.open_with_loaded && menu.open_with.is_empty(),
+            "applications are looked up when the flyout opens, not before the menu appears"
+        );
+        assert!(state.toggle_linux_open_with());
+        let menu = state.linux_context_menu().expect("file menu");
+        assert!(menu.open_with_expanded && menu.open_with_loaded);
+        // Collapsing and expanding again reuses the loaded list.
+        assert!(state.toggle_linux_open_with());
+        assert!(state.toggle_linux_open_with());
+        assert!(state.linux_context_menu().unwrap().open_with_loaded);
+    }
+
     fn trash_location() -> explorer_model::LocationDescriptor {
         explorer_model::LocationDescriptor::ParsingName("shell:RecycleBinFolder".to_owned())
     }
@@ -371,7 +415,7 @@ mod tests {
         let menu = state.linux_context_menu().expect("trash item menu");
         assert!(menu.trash && !menu.background);
         assert_eq!(
-            menu.paths,
+            *menu.paths,
             [PathBuf::from("/home/u/.local/share/Trash/files/a.txt")]
         );
         assert!(menu.terminal_directory.is_none() && menu.open_with.is_empty());

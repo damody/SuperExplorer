@@ -301,27 +301,38 @@ pub fn open_with_candidates(paths: &[PathBuf]) -> Vec<OpenWithApp> {
     let Some(first) = paths.first() else {
         return Vec::new();
     };
+    let chain = mime_chain(first);
+    // A large selection is mostly a handful of types: resolve each distinct type once.
+    let mut others: Vec<Vec<String>> = Vec::new();
+    for path in &paths[1..] {
+        let other = mime_chain(path);
+        if other != chain && !others.contains(&other) {
+            others.push(other);
+        }
+    }
+    candidates_for_chains(&chain, &others)
+}
+
+fn candidates_for_chains(chain: &[String], others: &[Vec<String>]) -> Vec<OpenWithApp> {
     let apps = installed_applications();
     let associations = Associations::load();
-    let chain = mime_chain(first);
     let default_id = associations
-        .default_app(&chain, &apps)
+        .default_app(chain, &apps)
         .map(|entry| entry.id.clone());
-    let others = paths[1..]
+    let others = others
         .iter()
-        .map(|path| mime_chain(path))
+        .map(|other| {
+            associations
+                .candidates(other, &apps)
+                .into_iter()
+                .map(|candidate| candidate.id.as_str())
+                .collect::<std::collections::HashSet<_>>()
+        })
         .collect::<Vec<_>>();
     associations
-        .candidates(&chain, &apps)
+        .candidates(chain, &apps)
         .into_iter()
-        .filter(|entry| {
-            others.iter().all(|other| {
-                associations
-                    .candidates(other, &apps)
-                    .iter()
-                    .any(|candidate| candidate.id == entry.id)
-            })
-        })
+        .filter(|entry| others.iter().all(|ids| ids.contains(entry.id.as_str())))
         .map(|entry| OpenWithApp {
             desktop_id: entry.id.clone(),
             name: entry.name.clone(),
@@ -417,6 +428,24 @@ mod tests {
 
     fn context() -> RequestContext {
         RequestContext::new(TabId::new(), explorer_model::Generation::new(1))
+    }
+
+    #[test]
+    fn open_with_candidates_agree_for_one_and_many_files_of_a_type() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let paths = (0..50)
+            .map(|index| {
+                let path = dir.path().join(format!("note-{index}.txt"));
+                std::fs::write(&path, b"text").expect("write");
+                path
+            })
+            .collect::<Vec<_>>();
+        // Same type for every file: the selection offers exactly what one file offers.
+        assert_eq!(
+            open_with_candidates(&paths),
+            open_with_candidates(&paths[..1])
+        );
+        assert!(open_with_candidates(&[]).is_empty());
     }
 
     #[test]
