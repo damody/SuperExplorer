@@ -36,24 +36,30 @@
 !define SUPERDESKTOP_UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\SuperDesktop"
 
 !macro SuperDesktopInstallLanguages
-    LangString SuperDesktopPreviewAction ${LANG_ENGLISH} "Try SuperDesktop"
-    LangString SuperDesktopPreviewAction ${LANG_TRADCHINESE} "試用 SuperDesktop"
-    LangString SuperDesktopPreviewAction ${LANG_SIMPCHINESE} "试用 SuperDesktop"
+    LangString SuperDesktopPreviewAction ${LANG_ENGLISH} "Replace the Windows taskbar with SuperDesktop now"
+    LangString SuperDesktopPreviewAction ${LANG_TRADCHINESE} "立即用 SuperDesktop 取代 Windows 工作列"
+    LangString SuperDesktopPreviewAction ${LANG_SIMPCHINESE} "立即用 SuperDesktop 取代 Windows 任务栏"
     LangString SuperDesktopShellDescription ${LANG_ENGLISH} "Use SuperDesktop as the Windows shell"
     LangString SuperDesktopShellDescription ${LANG_TRADCHINESE} "讓 SuperDesktop 接管 Windows 桌面"
     LangString SuperDesktopShellDescription ${LANG_SIMPCHINESE} "让 SuperDesktop 接管 Windows 桌面"
-    LangString SuperDesktopTaskbarShortcut ${LANG_ENGLISH} "SuperDesktop Taskbar"
-    LangString SuperDesktopTaskbarShortcut ${LANG_TRADCHINESE} "SuperDesktop 工作列"
-    LangString SuperDesktopTaskbarShortcut ${LANG_SIMPCHINESE} "SuperDesktop 任务栏"
     LangString SuperDesktopTaskbarDescription ${LANG_ENGLISH} "Replace the Windows taskbar and keep the Windows desktop"
     LangString SuperDesktopTaskbarDescription ${LANG_TRADCHINESE} "取代 Windows 工作列，保留 Windows 桌面"
     LangString SuperDesktopTaskbarDescription ${LANG_SIMPCHINESE} "取代 Windows 任务栏，保留 Windows 桌面"
+    LangString SuperDesktopCloseRunning ${LANG_ENGLISH} "SuperDesktop is running. Close it now and continue? The Windows taskbar returns first."
+    LangString SuperDesktopCloseRunning ${LANG_TRADCHINESE} "SuperDesktop 正在執行。要現在關閉並繼續嗎？會先恢復 Windows 工作列。"
+    LangString SuperDesktopCloseRunning ${LANG_SIMPCHINESE} "SuperDesktop 正在运行。要现在关闭并继续吗？会先恢复 Windows 任务栏。"
     LangString SuperDesktopInstallConflict ${LANG_ENGLISH} "SuperDesktop already belongs to another installation. Use that installer to update it, or uninstall it before selecting a different installation."
     LangString SuperDesktopInstallConflict ${LANG_TRADCHINESE} "SuperDesktop 已屬於另一套安裝。請使用原安裝程式更新，或解除安裝後再選擇其他安裝方式。"
     LangString SuperDesktopInstallConflict ${LANG_SIMPCHINESE} "SuperDesktop 已属于另一套安装。请使用原安装程序更新，或卸载后再选择其他安装方式。"
     LangString SuperDesktopUnregisterFailed ${LANG_ENGLISH} "Could not remove the SuperDesktop notification package. The installation files have been kept."
     LangString SuperDesktopUnregisterFailed ${LANG_TRADCHINESE} "無法移除 SuperDesktop 通知套件，已保留安裝檔案。"
     LangString SuperDesktopUnregisterFailed ${LANG_SIMPCHINESE} "无法移除 SuperDesktop 通知套件，已保留安装文件。"
+!macroend
+
+; The installer is elevated. The running Explorer starts the program with the
+; normal rights of the user.
+!macro StartSuperDesktopTaskbar
+    Exec '"$WINDIR\explorer.exe" "$SMPROGRAMS\SuperDesktop\SuperDesktop.lnk"'
 !macroend
 
 !macro CheckSuperDesktopProcesses TARGET COMMAND
@@ -63,6 +69,17 @@
     nsExec::ExecToStack '"$PLUGINSDIR\superdesktop-process-closer.exe" ${COMMAND} --install-dir "${TARGET}"'
     Pop $0
     Pop $1
+    !if "${COMMAND}" == "quiesce"
+        ${If} $0 == 5
+            ; SuperDesktop restores Explorer and the Windows taskbar when it closes.
+            ${If} ${Cmd} `MessageBox MB_ICONQUESTION|MB_YESNO "$(SuperDesktopCloseRunning)" /SD IDYES IDYES`
+                DetailPrint "Closing the running SuperDesktop."
+                nsExec::ExecToStack '"$PLUGINSDIR\superdesktop-process-closer.exe" quiesce-close --install-dir "${TARGET}"'
+                Pop $0
+                Pop $1
+            ${EndIf}
+        ${EndIf}
+    !endif
     ${If} $0 != 0
         DetailPrint "Unable to close running SuperExplorer/SuperDesktop processes: exit=$0 $1"
         SetErrorLevel 1603
@@ -146,11 +163,14 @@
     SetOutPath "${TARGET}"
 
     CreateDirectory "$SMPROGRAMS\SuperDesktop"
-    CreateShortcut "$SMPROGRAMS\SuperDesktop\SuperDesktop.lnk" "${TARGET}\superdesktop-app.exe" "--preview"
-    CreateShortcut "$DESKTOP\SuperDesktop.lnk" "${TARGET}\superdesktop-app.exe" "--preview"
+    CreateShortcut "$SMPROGRAMS\SuperDesktop\SuperDesktop.lnk" "${TARGET}\superdesktop-app.exe" "--taskbar" "" 0 SW_SHOWNORMAL "" "$(SuperDesktopTaskbarDescription)"
+    CreateShortcut "$DESKTOP\SuperDesktop.lnk" "${TARGET}\superdesktop-app.exe" "--taskbar" "" 0 SW_SHOWNORMAL "" "$(SuperDesktopTaskbarDescription)"
+    CreateShortcut "$SMPROGRAMS\SuperDesktop\SuperDesktop Preview.lnk" "${TARGET}\superdesktop-app.exe" "--preview"
     CreateShortcut "$SMPROGRAMS\SuperDesktop\SuperDesktop Shell.lnk" "${TARGET}\superdesktop-app.exe" "--shell" "" 0 SW_SHOWNORMAL "" "$(SuperDesktopShellDescription)"
-
-    CreateShortcut "$SMPROGRAMS\SuperDesktop\$(SuperDesktopTaskbarShortcut).lnk" "${TARGET}\superdesktop-app.exe" "--taskbar" "" 0 SW_SHOWNORMAL "" "$(SuperDesktopTaskbarDescription)"
+    ; Earlier builds had a second shortcut for the same mode.
+    Delete "$SMPROGRAMS\SuperDesktop\SuperDesktop Taskbar.lnk"
+    Delete "$SMPROGRAMS\SuperDesktop\SuperDesktop 工作列.lnk"
+    Delete "$SMPROGRAMS\SuperDesktop\SuperDesktop 任务栏.lnk"
 
     WriteRegStr HKLM "${SUPERDESKTOP_PRODUCT_KEY}" "InstallDir" "${TARGET}"
     WriteRegStr HKLM "${SUPERDESKTOP_PRODUCT_KEY}" "InstallOwner" "${OWNER}"
@@ -188,6 +208,7 @@
     Delete "$DESKTOP\SuperDesktop.lnk"
     Delete "$SMPROGRAMS\SuperDesktop\SuperDesktop.lnk"
     Delete "$SMPROGRAMS\SuperDesktop\SuperDesktop Shell.lnk"
+    Delete "$SMPROGRAMS\SuperDesktop\SuperDesktop Preview.lnk"
     ; The display language can differ from the one used during installation.
     Delete "$SMPROGRAMS\SuperDesktop\SuperDesktop Taskbar.lnk"
     Delete "$SMPROGRAMS\SuperDesktop\SuperDesktop 工作列.lnk"

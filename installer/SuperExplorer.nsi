@@ -110,7 +110,6 @@ VIAddVersionKey /LANG=1033 "OriginalFilename" "${OUTPUT_BASENAME}"
 !define MUI_FINISHPAGE_RUN_TEXT "執行 SuperExplorer"
 !define MUI_FINISHPAGE_RUN_PARAMETERS "${APP_ARGS}"
 !ifdef INCLUDE_SUPERDESKTOP
-    !define MUI_FINISHPAGE_RUN_NOTCHECKED
     !define MUI_FINISHPAGE_RUN_FUNCTION LaunchSelectedPreview
     !define MUI_PAGE_CUSTOMFUNCTION_SHOW UpdateFinishLaunch
 !endif
@@ -126,7 +125,7 @@ VIAddVersionKey /LANG=1033 "OriginalFilename" "${OUTPUT_BASENAME}"
 !ifdef INCLUDE_SUPERDESKTOP
     !insertmacro SuperDesktopInstallLanguages
     LangString BundledDesktopDescription ${LANG_ENGLISH} "Install the SuperDesktop taskbar and Start menu. Try it before choosing to use it as the Windows shell."
-    LangString BundledDesktopDescription ${LANG_TRADCHINESE} "安裝 SuperDesktop 工作列與開始選單。可先試用，再選擇是否接管 Windows 桌面。"
+    LangString BundledDesktopDescription ${LANG_TRADCHINESE} "安裝 SuperDesktop 工作列與開始選單，用來取代 Windows 工作列。"
     LangString BundledDesktopDescription ${LANG_SIMPCHINESE} "安装 SuperDesktop 任务栏和开始菜单。可先试用，再选择是否接管 Windows 桌面。"
 !endif
 
@@ -386,7 +385,7 @@ FunctionEnd
 
 Function LaunchSelectedPreview
     ${If} $BundledDesktopInstalled == 1
-        Exec '"$INSTDIR\superdesktop-app.exe" --preview'
+        !insertmacro StartSuperDesktopTaskbar
     ${Else}
         Exec '"$INSTDIR\SuperExplorer.exe" ${APP_ARGS}'
     ${EndIf}
