@@ -215,6 +215,9 @@ struct Row {
     top: i32,
     height: i32,
     activation: OwnedPopupActivation,
+    /// The Shell handler paints this row itself (`MFT_OWNERDRAW`); `item_data` is its cookie.
+    owner_draw: bool,
+    item_data: usize,
 }
 
 impl Row {
@@ -572,6 +575,7 @@ fn popup_state(
     dark: bool,
 ) -> Result<Box<PopupState>, PopupUnsupportedReason> {
     let (rows, width, content_height) = materialize(menu, dpi)?;
+    let width = width_with_owner_drawn_rows(menu, command_owner, &rows, width, dpi);
     let height = popup_height(monitor_work_area(point), content_height, dpi);
     let font = create_menu_font(dpi);
     let (font, font_owned) = if font.is_invalid() {
@@ -1291,7 +1295,13 @@ fn materialize(menu: HMENU, dpi: u32) -> Result<(Vec<Row>, i32, i32), PopupUnsup
     let mut top = scale(3, dpi);
     let mut longest = 0usize;
     for position in 0..u32::try_from(count).unwrap_or(0) {
-        let mask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU | MIIM_BITMAP | MIIM_STRING;
+        let mask = MIIM_FTYPE
+            | MIIM_STATE
+            | MIIM_ID
+            | MIIM_SUBMENU
+            | MIIM_BITMAP
+            | MIIM_STRING
+            | windows::Win32::UI::WindowsAndMessaging::MIIM_DATA;
         let mut info = MENUITEMINFOW {
             cbSize: u32::try_from(size_of::<MENUITEMINFOW>()).unwrap_or(u32::MAX),
             fMask: mask,
@@ -1299,17 +1309,23 @@ fn materialize(menu: HMENU, dpi: u32) -> Result<(Vec<Row>, i32, i32), PopupUnsup
         };
         unsafe { GetMenuItemInfoW(menu, position, true, &raw mut info) }
             .map_err(|_| PopupUnsupportedReason::EnumerationFailed)?;
-        if info.fType.0 & MFT_OWNERDRAW.0 != 0
-            || info.hbmpItem == windows::Win32::UI::WindowsAndMessaging::HBMMENU_CALLBACK
-        {
-            return Err(PopupUnsupportedReason::UnsupportedOwnerDraw);
+        // Falling back to the system menu for these rows is not an option in dark mode: one
+        // owner-drawn row makes Windows paint the whole native menu in the classic light style.
+        let owner_draw = info.fType.0 & MFT_OWNERDRAW.0 != 0;
+        if info.hbmpItem == windows::Win32::UI::WindowsAndMessaging::HBMMENU_CALLBACK {
+            // The callback image needs an owner-draw pass of its own; the label stands alone.
+            info.hbmpItem = Default::default();
         }
-        let mut text = vec![0u16; usize::try_from(info.cch).unwrap_or(0).saturating_add(2)];
-        info.dwTypeData = PWSTR(text.as_mut_ptr());
-        info.cch = u32::try_from(text.len()).unwrap_or(u32::MAX);
-        unsafe { GetMenuItemInfoW(menu, position, true, &raw mut info) }
-            .map_err(|_| PopupUnsupportedReason::EnumerationFailed)?;
-        text.truncate(usize::try_from(info.cch).unwrap_or(0));
+        let mut text = Vec::new();
+        if !owner_draw {
+            // An owner-drawn row has no label: its type data is the handler's private cookie.
+            text = vec![0u16; usize::try_from(info.cch).unwrap_or(0).saturating_add(2)];
+            info.dwTypeData = PWSTR(text.as_mut_ptr());
+            info.cch = u32::try_from(text.len()).unwrap_or(u32::MAX);
+            unsafe { GetMenuItemInfoW(menu, position, true, &raw mut info) }
+                .map_err(|_| PopupUnsupportedReason::EnumerationFailed)?;
+            text.truncate(usize::try_from(info.cch).unwrap_or(0));
+        }
         longest = longest.max(text.len());
         let height = scale(
             if info.fType.0 & MFT_SEPARATOR.0 != 0 {
@@ -1329,6 +1345,8 @@ fn materialize(menu: HMENU, dpi: u32) -> Result<(Vec<Row>, i32, i32), PopupUnsup
             top,
             height,
             activation: OwnedPopupActivation::Terminal,
+            owner_draw,
+            item_data: info.dwItemData,
         });
         top = top.saturating_add(height);
     }
@@ -1963,6 +1981,11 @@ fn draw_popup(dc: HDC, dirty: &RECT, state: &PopupState) {
         if state.selected == Some(index) && !row.disabled() {
             fill(dc, &rect, hover(state.dark));
         }
+        if row.owner_draw {
+            draw_owner_drawn_row(dc, &rect, row, state);
+            draw_submenu_arrow(dc, row, state, visible_top);
+            continue;
+        }
         if !row.bitmap.is_invalid() && (row.bitmap.0 as usize) > 11 {
             let icon = scale(i32::from(VISUAL.icon_size), state.dpi);
             draw_menu_bitmap(
@@ -2015,22 +2038,209 @@ fn draw_popup(dc: HDC, dirty: &RECT, state: &PopupState) {
                 windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(0x0000 | 0x0004 | 0x0020 | 0x8000),
             )
         };
-        if !row.submenu.is_invalid() {
-            let x = state.width - scale(17, state.dpi);
-            let y = visible_top + row.height / 2;
-            let points = [
-                POINT { x: x - 3, y: y - 5 },
-                POINT { x: x + 2, y },
-                POINT { x: x - 3, y: y + 5 },
-            ];
-            unsafe {
-                let _ = windows::Win32::Graphics::Gdi::Polyline(dc, &points);
-            }
-        }
+        draw_submenu_arrow(dc, row, state, visible_top);
     }
     unsafe {
         let _ = SelectObject(dc, old_font);
     }
+}
+
+fn draw_submenu_arrow(dc: HDC, row: &Row, state: &PopupState, visible_top: i32) {
+    if row.submenu.is_invalid() {
+        return;
+    }
+    let x = state.width - scale(17, state.dpi);
+    let y = visible_top + row.height / 2;
+    let points = [
+        POINT { x: x - 3, y: y - 5 },
+        POINT { x: x + 2, y },
+        POINT { x: x - 3, y: y + 5 },
+    ];
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::Polyline(dc, &points);
+    }
+}
+
+/// `ODT_MENU`: the control type of menu owner-draw messages.
+const OWNER_DRAW_MENU: u32 = 1;
+
+/// Widens the popup for rows whose handler measures them, up to the usual maximum.
+fn width_with_owner_drawn_rows(
+    menu: HMENU,
+    command_owner: HWND,
+    rows: &[Row],
+    width: i32,
+    dpi: u32,
+) -> i32 {
+    let mut widest = width;
+    for row in rows.iter().filter(|row| row.owner_draw) {
+        let mut measure = windows::Win32::UI::Controls::MEASUREITEMSTRUCT {
+            CtlType: windows::Win32::UI::Controls::DRAWITEMSTRUCT_CTL_TYPE(OWNER_DRAW_MENU),
+            itemID: row.id,
+            itemData: row.item_data,
+            ..Default::default()
+        };
+        // SAFETY: the structure outlives the synchronous send; the owner forwards it to the
+        // Shell handler that added this row to `menu`.
+        unsafe {
+            SendMessageW(
+                command_owner,
+                windows::Win32::UI::WindowsAndMessaging::WM_MEASUREITEM,
+                Some(WPARAM(0)),
+                Some(LPARAM((&raw mut measure) as isize)),
+            );
+        }
+        let _ = menu;
+        let measured = i32::try_from(measure.itemWidth).unwrap_or(0);
+        widest = widest.max(measured.saturating_add(scale(RIGHT_INSET, dpi)));
+    }
+    widest.min(scale(MAX_WIDTH, dpi).max(width))
+}
+
+/// Lets the Shell handler paint its row, then recolors it for this popup.
+///
+/// A handler paints with the classic light menu colors. It draws into an off-screen surface in
+/// those colors; near-gray pixels are then treated as label coverage over that background and
+/// redrawn in the popup's own text color over its own row color, while colored pixels (the
+/// handler's icon) are kept.
+fn draw_owner_drawn_row(dc: HDC, rect: &RECT, row: &Row, state: &PopupState) {
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateDIBSection, DIB_RGB_COLORS, SRCCOPY,
+    };
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap_or(0),
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut::<c_void>();
+    // SAFETY: the header describes a top-down 32-bit surface and `bits` receives its pixels.
+    let Ok(bitmap) = (unsafe {
+        CreateDIBSection(
+            Some(dc),
+            &raw const info,
+            DIB_RGB_COLORS,
+            &raw mut bits,
+            None,
+            0,
+        )
+    }) else {
+        return;
+    };
+    let memory = unsafe { CreateCompatibleDC(Some(dc)) };
+    if memory.is_invalid() || bits.is_null() {
+        let _ = unsafe { DeleteObject(HGDIOBJ(bitmap.0)) };
+        return;
+    }
+    const CLASSIC_BACKGROUND: u32 = 0x00F0_F0F0;
+    let pixel_count = usize::try_from(width).unwrap_or(0) * usize::try_from(height).unwrap_or(0);
+    // SAFETY: the DIB section owns `pixel_count` 32-bit pixels at `bits` until it is deleted.
+    let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u32>(), pixel_count) };
+    pixels.fill(CLASSIC_BACKGROUND);
+    let previous_bitmap = unsafe { SelectObject(memory, HGDIOBJ(bitmap.0)) };
+    let previous_font = unsafe { SelectObject(memory, state.font) };
+    let _ = unsafe { SetBkMode(memory, TRANSPARENT) };
+    let _ = unsafe { SetTextColor(memory, COLORREF(0)) };
+    let draw = windows::Win32::UI::Controls::DRAWITEMSTRUCT {
+        CtlType: windows::Win32::UI::Controls::DRAWITEMSTRUCT_CTL_TYPE(OWNER_DRAW_MENU),
+        itemID: row.id,
+        itemAction: windows::Win32::UI::Controls::ODA_DRAWENTIRE,
+        itemState: if row.disabled() {
+            windows::Win32::UI::Controls::ODS_GRAYED
+        } else {
+            windows::Win32::UI::Controls::ODS_DEFAULT
+        },
+        hwndItem: HWND(state.menu.0),
+        hDC: memory,
+        rcItem: RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        },
+        itemData: row.item_data,
+        ..Default::default()
+    };
+    // SAFETY: the structure and its device context outlive the synchronous send.
+    unsafe {
+        SendMessageW(
+            state.owner,
+            windows::Win32::UI::WindowsAndMessaging::WM_DRAWITEM,
+            Some(WPARAM(0)),
+            Some(LPARAM((&raw const draw) as isize)),
+        );
+        let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+    }
+    let selected = state
+        .rows
+        .iter()
+        .position(|candidate| std::ptr::eq(candidate, row))
+        .is_some_and(|index| state.selected == Some(index))
+        && !row.disabled();
+    let base = if selected {
+        hover(state.dark)
+    } else {
+        surface(state.dark)
+    };
+    let label = if row.disabled() {
+        disabled_text(state.dark)
+    } else {
+        text_color(state.dark)
+    };
+    for pixel in pixels.iter_mut() {
+        *pixel = recolor_owner_drawn_pixel(*pixel, base.0, label.0);
+    }
+    // SAFETY: both device contexts are live; the surface is released right after the copy.
+    unsafe {
+        let _ = BitBlt(
+            dc,
+            rect.left,
+            rect.top,
+            width,
+            height,
+            Some(memory),
+            0,
+            0,
+            SRCCOPY,
+        );
+        let _ = SelectObject(memory, previous_font);
+        let _ = SelectObject(memory, previous_bitmap);
+        let _ = DeleteDC(memory);
+        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+    }
+}
+
+/// Maps one pixel a handler drew over the classic light background (`0x00RRGGBB` DIB order)
+/// onto this popup's colors (`COLORREF`, `0x00BBGGRR`). Returns DIB order.
+fn recolor_owner_drawn_pixel(pixel: u32, base: u32, label: u32) -> u32 {
+    let channel = |value: u32, shift: u32| (value >> shift) & 0xFF;
+    let (red, green, blue) = (channel(pixel, 16), channel(pixel, 8), channel(pixel, 0));
+    let brightest = red.max(green).max(blue);
+    let darkest = red.min(green).min(blue);
+    if brightest - darkest > 40 {
+        // A colored pixel belongs to the handler's own image.
+        return pixel & 0x00FF_FFFF;
+    }
+    // Gray: how strongly the label covers the light background here, 0..=240.
+    let coverage = 240_u32.saturating_sub((red + green + blue) / 3).min(240);
+    let mix = |background: u32, foreground: u32| {
+        (background * (240 - coverage) + foreground * coverage + 120) / 240
+    };
+    let out_red = mix(channel(base, 0), channel(label, 0));
+    let out_green = mix(channel(base, 8), channel(label, 8));
+    let out_blue = mix(channel(base, 16), channel(label, 16));
+    (out_red << 16) | (out_green << 8) | out_blue
 }
 
 fn draw_menu_bitmap(
@@ -2257,7 +2467,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_empty_and_owner_draw_menus_fail_before_window_creation() {
+    fn invalid_and_empty_menus_fail_and_owner_draw_rows_are_kept() {
         assert!(matches!(
             materialize(Default::default(), 96),
             Err(PopupUnsupportedReason::EnumerationFailed)
@@ -2268,11 +2478,122 @@ mod tests {
             Err(PopupUnsupportedReason::EmptyMenu)
         ));
         unsafe { AppendMenuW(empty, MF_OWNERDRAW, 9, w!("opaque")) }.expect("owner draw row");
-        assert!(matches!(
-            materialize(empty, 96),
-            Err(PopupUnsupportedReason::UnsupportedOwnerDraw)
-        ));
+        let (rows, _, _) = materialize(empty, 96).expect("owner-draw rows are rendered");
+        assert!(rows[0].owner_draw);
+        assert!(rows[0].text.is_empty());
         assert!(unsafe { DestroyMenu(empty) }.is_ok());
+    }
+
+    unsafe extern "system" fn owner_draw_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT};
+        match message {
+            windows::Win32::UI::WindowsAndMessaging::WM_MEASUREITEM => {
+                let measure = lparam.0 as *mut MEASUREITEMSTRUCT;
+                unsafe {
+                    (*measure).itemWidth = 400;
+                    (*measure).itemHeight = 20;
+                }
+                LRESULT(1)
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_DRAWITEM => {
+                // A typical handler: classic light background, black label, colored icon.
+                let draw = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+                let brush = |color: u32| unsafe {
+                    windows::Win32::Graphics::Gdi::CreateSolidBrush(COLORREF(color))
+                };
+                let paint = |rect: RECT, color: u32| unsafe {
+                    let brush = brush(color);
+                    windows::Win32::Graphics::Gdi::FillRect(draw.hDC, &raw const rect, brush);
+                    let _ = DeleteObject(HGDIOBJ(brush.0));
+                };
+                paint(draw.rcItem, 0x00F0_F0F0);
+                paint(
+                    RECT {
+                        left: 4,
+                        top: 4,
+                        right: 14,
+                        bottom: 14,
+                    },
+                    0x0000_00FF,
+                );
+                paint(
+                    RECT {
+                        left: 50,
+                        top: 4,
+                        right: 60,
+                        bottom: 14,
+                    },
+                    0,
+                );
+                LRESULT(1)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+        }
+    }
+
+    #[test]
+    fn owner_drawn_rows_are_painted_by_their_handler_in_the_popup_colors() {
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(owner_draw_proc),
+            lpszClassName: w!("SuperExplorer.Test.OwnerDrawOwner"),
+            ..Default::default()
+        };
+        unsafe { RegisterClassW(&raw const class) };
+        let owner = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                class.lpszClassName,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("owner");
+        let menu = unsafe { CreatePopupMenu() }.expect("popup");
+        unsafe { AppendMenuW(menu, MF_OWNERDRAW, 9, PCWSTR::null()) }.expect("owner-draw row");
+        let state = popup_state(menu, owner, POINT { x: 20, y: 20 }, 96, true).expect("state");
+        assert!(state.width >= 400, "the handler's measured width is used");
+        let screen = unsafe { GetDC(None) };
+        let buffer = BackBuffer::new(screen, state.width, state.height).expect("buffer");
+        let _ = unsafe { ReleaseDC(None, screen) };
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: state.width,
+            bottom: state.height,
+        };
+        draw_popup(buffer.dc, &bounds, &state);
+        let top = state.rows[0].top;
+        let pixel = |x: i32, y: i32| unsafe {
+            windows::Win32::Graphics::Gdi::GetPixel(buffer.dc, x, top + y)
+        };
+        assert_eq!(
+            pixel(200, 9),
+            surface(true),
+            "light background becomes ours"
+        );
+        assert_eq!(pixel(55, 9), text_color(true), "black label becomes ours");
+        assert_eq!(
+            pixel(9, 9),
+            COLORREF(0x0000_00FF),
+            "the handler's image is kept"
+        );
+        drop(buffer);
+        drop(state);
+        assert!(unsafe { DestroyMenu(menu) }.is_ok());
+        assert!(unsafe { DestroyWindow(owner) }.is_ok());
     }
 
     #[test]
@@ -2288,6 +2609,8 @@ mod tests {
                 top: 0,
                 height: 9,
                 activation: OwnedPopupActivation::Terminal,
+                owner_draw: false,
+                item_data: 0,
             },
             Row {
                 id: 2,
@@ -2299,6 +2622,8 @@ mod tests {
                 top: 9,
                 height: 28,
                 activation: OwnedPopupActivation::PersistentToggle,
+                owner_draw: false,
+                item_data: 0,
             },
             Row {
                 id: 3,
@@ -2310,6 +2635,8 @@ mod tests {
                 top: 37,
                 height: 28,
                 activation: OwnedPopupActivation::Terminal,
+                owner_draw: false,
+                item_data: 0,
             },
         ];
         let mut state = test_popup_state(rows);
@@ -2339,6 +2666,8 @@ mod tests {
             top: 0,
             height: ROW_HEIGHT,
             activation: OwnedPopupActivation::Terminal,
+            owner_draw: false,
+            item_data: 0,
         };
         let rows = vec![
             row(1, 0, "&Open"),
@@ -2365,6 +2694,8 @@ mod tests {
             top: 0,
             height: ROW_HEIGHT,
             activation: OwnedPopupActivation::Terminal,
+            owner_draw: false,
+            item_data: 0,
         };
         clear_queued_mnemonics();
         // Quick rows: New (W) is only a placeholder submenu and F matches nothing yet, so
@@ -2469,6 +2800,8 @@ mod tests {
                 ROW_HEIGHT
             },
             activation,
+            owner_draw: false,
+            item_data: 0,
         }
     }
 
@@ -3100,14 +3433,6 @@ mod tests {
         let menu = unsafe { CreatePopupMenu() }.expect("controlled popup");
         unsafe { AppendMenuW(menu, MF_STRING, 1, w!("&Open")) }.expect("controlled row");
 
-        let unsupported = unsafe { CreatePopupMenu() }.expect("unsupported popup");
-        unsafe { AppendMenuW(unsupported, MF_OWNERDRAW, 9, w!("opaque")) }.expect("owner-draw row");
-        assert!(matches!(
-            materialize(unsupported, 96),
-            Err(PopupUnsupportedReason::UnsupportedOwnerDraw)
-        ));
-        assert!(unsafe { DestroyMenu(unsupported) }.is_ok());
-
         for (fault, expected) in [
             (
                 PopupTestFault::Apply,
@@ -3373,8 +3698,8 @@ mod tests {
         )
         .expect("fallback outcome");
         producer.join().expect("producer");
-        assert_eq!(outcome.unrenderable_menu, Some((full, owner)));
-        assert_eq!(outcome.command, 0xC000);
+        // The owner-drawn menu is rendered by this popup now, so nothing is handed back.
+        assert!(outcome.unrenderable_menu.is_none());
         assert!(unsafe { DestroyMenu(quick) }.is_ok());
         assert!(unsafe { DestroyMenu(full) }.is_ok());
         assert!(unsafe { DestroyWindow(owner) }.is_ok());
