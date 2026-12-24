@@ -248,3 +248,6 @@ chrome-tab-strip-vscroll = Svislý posuvník řádku karet
 chrome-new-bookmark-toolbar-folder = Nová složka lišty záložek
 nav-file-system = Systém souborů
 nav-eject = Vysunout
+
+# Not translated yet: English text.
+chrome-link-here = Create shortcuts here

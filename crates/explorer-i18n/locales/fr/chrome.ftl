@@ -248,3 +248,6 @@ chrome-tab-strip-vscroll = Barre de défilement verticale de la barre d’onglet
 chrome-new-bookmark-toolbar-folder = Nouveau dossier de la barre d’outils des favoris
 nav-file-system = Système de fichiers
 nav-eject = Éjecter
+
+# Not translated yet: English text.
+chrome-link-here = Create shortcuts here

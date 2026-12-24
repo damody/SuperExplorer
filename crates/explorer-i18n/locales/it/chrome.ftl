@@ -248,3 +248,6 @@ chrome-tab-strip-vscroll = Barra di scorrimento verticale della barra delle sche
 chrome-new-bookmark-toolbar-folder = Nuova cartella della barra dei preferiti
 nav-file-system = File system
 nav-eject = Espelli
+
+# Not translated yet: English text.
+chrome-link-here = Create shortcuts here

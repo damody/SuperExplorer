@@ -248,3 +248,6 @@ chrome-tab-strip-vscroll = แถบเลื่อนแนวตั้งข�
 chrome-new-bookmark-toolbar-folder = โฟลเดอร์แถบเครื่องมือบุ๊กมาร์กใหม่
 nav-file-system = ระบบไฟล์
 nav-eject = นำออก
+
+# Not translated yet: English text.
+chrome-link-here = Create shortcuts here

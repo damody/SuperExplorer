@@ -163,6 +163,11 @@ fn sample_args() -> FluentArgs<'static> {
     args.set("operation", "copy");
     args.set("status", "failed");
     args.set("native", "");
+    args.set("group", 0);
+    args.set("available", 1);
+    args.set("desktop", 1);
+    args.set("drive", 1);
+    args.set("index", 1);
     args
 }
 

@@ -248,3 +248,6 @@ chrome-tab-strip-vscroll = Вертикальная полоса прокрут�
 chrome-new-bookmark-toolbar-folder = Новая папка панели закладок
 nav-file-system = Файловая система
 nav-eject = Извлечь
+
+# Not translated yet: English text.
+chrome-link-here = Create shortcuts here

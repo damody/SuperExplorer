@@ -248,3 +248,6 @@ chrome-tab-strip-vscroll = Lapsáv függőleges görgetősávja
 chrome-new-bookmark-toolbar-folder = Új könyvjelzősáv-mappa
 nav-file-system = Fájlrendszer
 nav-eject = Kiadás
+
+# Not translated yet: English text.
+chrome-link-here = Create shortcuts here

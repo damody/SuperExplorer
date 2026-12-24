@@ -248,3 +248,6 @@ chrome-tab-strip-vscroll = Barra de deslocamento vertical da barra de separadore
 chrome-new-bookmark-toolbar-folder = Nova pasta da barra de marcadores
 nav-file-system = Sistema de ficheiros
 nav-eject = Ejetar
+
+# Not translated yet: English text.
+chrome-link-here = Create shortcuts here

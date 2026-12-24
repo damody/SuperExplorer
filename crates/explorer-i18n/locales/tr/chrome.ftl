@@ -248,3 +248,6 @@ chrome-tab-strip-vscroll = Sekme çubuğu dikey kaydırma çubuğu
 chrome-new-bookmark-toolbar-folder = Yeni yer işareti araç çubuğu klasörü
 nav-file-system = Dosya Sistemi
 nav-eject = Çıkar
+
+# Not translated yet: English text.
+chrome-link-here = Create shortcuts here

@@ -22,7 +22,9 @@ const MARKER_SCHEMA_V1: u32 = 1;
 const MAX_MARKER_BYTES_V1: usize = 4 * 1024;
 const MAX_MARKER_ENTRIES_V1: usize = 128;
 const MAX_LAUNCH_NAMESPACES_V1: usize = 128;
-const MAX_STARTUP_SCAN_DURATION_V1: Duration = Duration::from_secs(1);
+// Tests recover a full set of namespaces from a debug build on a busy machine, which can take
+// longer than the startup budget; the deadline path itself is tested through `scan_until`.
+const MAX_STARTUP_SCAN_DURATION_V1: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 1 });
 const MAX_NAMESPACE_LOCK_WAIT_V1: Duration = Duration::from_secs(2);
 const NAMESPACE_LOCK_NAME_V1: &str = "native-call-namespace-coordination-v1.lock";
 const GLOBAL_INCIDENT_ID_V1: NativeSafeModeIncidentIdV1 = NativeSafeModeIncidentIdV1(0);

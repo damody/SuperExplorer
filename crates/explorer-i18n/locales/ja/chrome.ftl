@@ -248,3 +248,6 @@ chrome-tab-strip-vscroll = タブ バーの垂直スクロール バー
 chrome-new-bookmark-toolbar-folder = 新しいブックマーク ツールバー フォルダー
 nav-file-system = ファイルシステム
 nav-eject = 取り出し
+
+# Not translated yet: English text.
+chrome-link-here = Create shortcuts here

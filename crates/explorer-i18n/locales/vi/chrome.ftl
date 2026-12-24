@@ -248,3 +248,6 @@ chrome-tab-strip-vscroll = Thanh cuộn dọc dải tab
 chrome-new-bookmark-toolbar-folder = Thư mục thanh dấu trang mới
 nav-file-system = Hệ thống tệp
 nav-eject = Đẩy ra
+
+# Not translated yet: English text.
+chrome-link-here = Create shortcuts here

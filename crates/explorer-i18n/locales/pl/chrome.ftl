@@ -248,3 +248,6 @@ chrome-tab-strip-vscroll = Pionowy pasek przewijania paska kart
 chrome-new-bookmark-toolbar-folder = Nowy folder paska zakładek
 nav-file-system = System plików
 nav-eject = Wysuń
+
+# Not translated yet: English text.
+chrome-link-here = Create shortcuts here

@@ -248,3 +248,6 @@ chrome-tab-strip-vscroll = 탭 표시줄 세로 스크롤 막대
 chrome-new-bookmark-toolbar-folder = 새 책갈피 도구 모음 폴더
 nav-file-system = 파일 시스템
 nav-eject = 꺼내기
+
+# Not translated yet: English text.
+chrome-link-here = Create shortcuts here

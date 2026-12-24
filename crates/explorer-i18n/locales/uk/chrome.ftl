@@ -248,3 +248,6 @@ chrome-tab-strip-vscroll = Вертикальна смуга прокручув�
 chrome-new-bookmark-toolbar-folder = Нова папка панелі закладок
 nav-file-system = Файлова система
 nav-eject = Вийняти
+
+# Not translated yet: English text.
+chrome-link-here = Create shortcuts here
