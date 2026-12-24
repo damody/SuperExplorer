@@ -304,6 +304,10 @@ desktop-context-taskbar-settings = การตั้งค่าแถบงา
 desktop-context-task-view = แสดงปุ่มมุมมองงาน
 desktop-context-show-desktop = แสดงเดสก์ท็อป
 desktop-context-task-manager = ตัวจัดการงาน
+desktop-context-cascade-windows = เรียงหน้าต่างซ้อนกัน
+desktop-context-stack-windows = แสดงหน้าต่างแบบเรียงซ้อน
+desktop-context-side-by-side-windows = แสดงหน้าต่างแบบเคียงข้างกัน
+desktop-start-context-administrator = (ผู้ดูแลระบบ)
 desktop-context-search = ค้นหา: { $mode }
 desktop-context-return-explorer = กลับไปยัง Explorer เริ่มต้น
 

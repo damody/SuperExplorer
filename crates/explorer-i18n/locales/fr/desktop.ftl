@@ -304,6 +304,10 @@ desktop-context-taskbar-settings = Paramètres de la barre des tâches
 desktop-context-task-view = Afficher le bouton Affichage des tâches
 desktop-context-show-desktop = Afficher le bureau
 desktop-context-task-manager = Gestionnaire des tâches
+desktop-context-cascade-windows = Cascade
+desktop-context-stack-windows = Afficher les fenêtres empilées
+desktop-context-side-by-side-windows = Afficher les fenêtres côte à côte
+desktop-start-context-administrator = (admin)
 desktop-context-search = Recherche : { $mode }
 desktop-context-return-explorer = Revenir à l’Explorateur par défaut
 

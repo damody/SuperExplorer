@@ -304,6 +304,10 @@ desktop-context-taskbar-settings = Nastavení hlavního panelu
 desktop-context-task-view = Zobrazit tlačítko Zobrazení úkolů
 desktop-context-show-desktop = Zobrazit plochu
 desktop-context-task-manager = Správce úloh
+desktop-context-cascade-windows = Okna na sebe
+desktop-context-stack-windows = Zobrazit okna nad sebou
+desktop-context-side-by-side-windows = Zobrazit okna vedle sebe
+desktop-start-context-administrator = (správce)
 desktop-context-search = Hledání: { $mode }
 desktop-context-return-explorer = Vrátit výchozí Průzkumník
 

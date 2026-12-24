@@ -304,6 +304,10 @@ desktop-context-taskbar-settings = タスク バーの設定
 desktop-context-task-view = タスク ビュー ボタンを表示
 desktop-context-show-desktop = デスクトップを表示
 desktop-context-task-manager = タスク マネージャー
+desktop-context-cascade-windows = 重ねて表示
+desktop-context-stack-windows = ウィンドウを上下に並べて表示
+desktop-context-side-by-side-windows = ウィンドウを左右に並べて表示
+desktop-start-context-administrator = (管理者)
 desktop-context-search = 検索: { $mode }
 desktop-context-return-explorer = 既定の Explorer に戻る
 

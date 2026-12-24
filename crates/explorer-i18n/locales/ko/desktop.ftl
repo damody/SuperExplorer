@@ -304,6 +304,10 @@ desktop-context-taskbar-settings = 작업 표시줄 설정
 desktop-context-task-view = 작업 보기 단추 표시
 desktop-context-show-desktop = 바탕 화면 표시
 desktop-context-task-manager = 작업 관리자
+desktop-context-cascade-windows = 계단식 창 배열
+desktop-context-stack-windows = 창 가로 정렬 보기
+desktop-context-side-by-side-windows = 창 세로 정렬 보기
+desktop-start-context-administrator = (관리자)
 desktop-context-search = 검색: { $mode }
 desktop-context-return-explorer = 기본 Explorer로 돌아가기
 

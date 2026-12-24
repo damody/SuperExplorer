@@ -304,6 +304,10 @@ desktop-context-taskbar-settings = Impostazioni barra delle applicazioni
 desktop-context-task-view = Mostra il pulsante Visualizzazione attività
 desktop-context-show-desktop = Mostra il desktop
 desktop-context-task-manager = Gestione attività
+desktop-context-cascade-windows = Sovrapponi le finestre
+desktop-context-stack-windows = Mostra le finestre in pila
+desktop-context-side-by-side-windows = Mostra le finestre affiancate
+desktop-start-context-administrator = (amministratore)
 desktop-context-search = Ricerca: { $mode }
 desktop-context-return-explorer = Torna a Esplora file predefinito
 

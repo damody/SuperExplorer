@@ -304,6 +304,10 @@ desktop-context-taskbar-settings = Параметри панелі завдан�
 desktop-context-task-view = Показати кнопку подання завдань
 desktop-context-show-desktop = Показати робочий стіл
 desktop-context-task-manager = Диспетчер завдань
+desktop-context-cascade-windows = Розташувати вікна каскадом
+desktop-context-stack-windows = Показати вікна стосом
+desktop-context-side-by-side-windows = Показати вікна поруч
+desktop-start-context-administrator = (адміністратор)
 desktop-context-search = Пошук: { $mode }
 desktop-context-return-explorer = Повернутися до стандартного Explorer
 

@@ -304,6 +304,10 @@ desktop-context-taskbar-settings = Tálca beállításai
 desktop-context-task-view = Feladatnézet gomb megjelenítése
 desktop-context-show-desktop = Asztal megjelenítése
 desktop-context-task-manager = Feladatkezelő
+desktop-context-cascade-windows = Lépcsőzetes elrendezés
+desktop-context-stack-windows = Ablakok megjelenítése egymás fölött
+desktop-context-side-by-side-windows = Ablakok megjelenítése egymás mellett
+desktop-start-context-administrator = (rendszergazda)
 desktop-context-search = Keresés: { $mode }
 desktop-context-return-explorer = Vissza az alapértelmezett Explorerhez
 

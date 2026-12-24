@@ -304,6 +304,10 @@ desktop-context-taskbar-settings = Görev çubuğu ayarları
 desktop-context-task-view = Görev Görünümü düğmesini göster
 desktop-context-show-desktop = Masaüstünü göster
 desktop-context-task-manager = Görev Yöneticisi
+desktop-context-cascade-windows = Pencereleri basamakla
+desktop-context-stack-windows = Pencereleri yığılmış olarak göster
+desktop-context-side-by-side-windows = Pencereleri yan yana göster
+desktop-start-context-administrator = (Yönetici)
 desktop-context-search = Arama: { $mode }
 desktop-context-return-explorer = Varsayılan Explorer’a dön
 

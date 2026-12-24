@@ -304,6 +304,10 @@ desktop-context-taskbar-settings = Taskleisteneinstellungen
 desktop-context-task-view = Schaltfläche Aufgabenansicht anzeigen
 desktop-context-show-desktop = Desktop anzeigen
 desktop-context-task-manager = Task-Manager
+desktop-context-cascade-windows = Überlappend
+desktop-context-stack-windows = Fenster gestapelt anzeigen
+desktop-context-side-by-side-windows = Fenster nebeneinander anzeigen
+desktop-start-context-administrator = (Administrator)
 desktop-context-search = Suche: { $mode }
 desktop-context-return-explorer = Zum Standard-Explorer zurückkehren
 

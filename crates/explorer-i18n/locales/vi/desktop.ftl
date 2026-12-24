@@ -304,6 +304,10 @@ desktop-context-taskbar-settings = Cài đặt thanh tác vụ
 desktop-context-task-view = Hiện nút Chế độ xem tác vụ
 desktop-context-show-desktop = Hiện màn hình nền
 desktop-context-task-manager = Trình quản lý tác vụ
+desktop-context-cascade-windows = Xếp tầng cửa sổ
+desktop-context-stack-windows = Hiển thị cửa sổ xếp chồng
+desktop-context-side-by-side-windows = Hiển thị cửa sổ cạnh nhau
+desktop-start-context-administrator = (Quản trị viên)
 desktop-context-search = Tìm kiếm: { $mode }
 desktop-context-return-explorer = Quay lại Explorer mặc định
 

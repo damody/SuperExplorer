@@ -304,6 +304,10 @@ desktop-context-taskbar-settings = Ustawienia paska zadań
 desktop-context-task-view = Pokaż przycisk Widok zadań
 desktop-context-show-desktop = Pokaż pulpit
 desktop-context-task-manager = Menedżer zadań
+desktop-context-cascade-windows = Okna kaskadowo
+desktop-context-stack-windows = Pokaż okna jedno nad drugim
+desktop-context-side-by-side-windows = Pokaż okna obok siebie
+desktop-start-context-administrator = (Administrator)
 desktop-context-search = Wyszukiwanie: { $mode }
 desktop-context-return-explorer = Wróć do domyślnego Eksploratora
 
