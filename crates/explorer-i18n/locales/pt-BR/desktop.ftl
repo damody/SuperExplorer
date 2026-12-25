@@ -127,6 +127,8 @@ desktop-raise-volume = Aumentar o volume
 desktop-unmute = Ativar som
 
 desktop-mute = Silenciar
+desktop-audio-output = Dispositivo de saída
+desktop-audio-input = Dispositivo de entrada
 
 desktop-weekday-mon = seg
 

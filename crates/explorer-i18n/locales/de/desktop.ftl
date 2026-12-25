@@ -127,6 +127,8 @@ desktop-raise-volume = Lautstärke erhöhen
 desktop-unmute = Stummschaltung aufheben
 
 desktop-mute = Stummschalten
+desktop-audio-output = Ausgabegerät
+desktop-audio-input = Eingabegerät
 
 desktop-weekday-mon = Mo
 

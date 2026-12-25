@@ -127,6 +127,8 @@ desktop-raise-volume = Zwiększ głośność
 desktop-unmute = Wyłącz wyciszenie
 
 desktop-mute = Wycisz
+desktop-audio-output = Urządzenie wyjściowe
+desktop-audio-input = Urządzenie wejściowe
 
 desktop-weekday-mon = pon.
 

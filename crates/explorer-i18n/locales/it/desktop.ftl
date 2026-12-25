@@ -127,6 +127,8 @@ desktop-raise-volume = Alza volume
 desktop-unmute = Riattiva audio
 
 desktop-mute = Disattiva audio
+desktop-audio-output = Dispositivo di output
+desktop-audio-input = Dispositivo di input
 
 desktop-weekday-mon = lun
 

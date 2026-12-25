@@ -127,6 +127,8 @@ desktop-raise-volume = Tăng âm lượng
 desktop-unmute = Bật tiếng
 
 desktop-mute = Tắt tiếng
+desktop-audio-output = Thiết bị đầu ra
+desktop-audio-input = Thiết bị đầu vào
 
 desktop-weekday-mon = T2
 

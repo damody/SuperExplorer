@@ -127,6 +127,8 @@ desktop-raise-volume = Збільшити гучність
 desktop-unmute = Увімкнути звук
 
 desktop-mute = Вимкнути звук
+desktop-audio-output = Пристрій виведення
+desktop-audio-input = Пристрій введення
 
 desktop-weekday-mon = пн
 

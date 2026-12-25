@@ -127,6 +127,8 @@ desktop-raise-volume = 볼륨 높이기
 desktop-unmute = 음소거 해제
 
 desktop-mute = 음소거
+desktop-audio-output = 출력 장치
+desktop-audio-input = 입력 장치
 
 desktop-weekday-mon = 월
 

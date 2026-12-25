@@ -127,6 +127,8 @@ desktop-raise-volume = Hangerő növelése
 desktop-unmute = Némítás feloldása
 
 desktop-mute = Némítás
+desktop-audio-output = Kimeneti eszköz
+desktop-audio-input = Bemeneti eszköz
 
 desktop-weekday-mon = H
 

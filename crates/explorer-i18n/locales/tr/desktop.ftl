@@ -127,6 +127,8 @@ desktop-raise-volume = Sesi artır
 desktop-unmute = Sesi aç
 
 desktop-mute = Sessiz
+desktop-audio-output = Çıkış cihazı
+desktop-audio-input = Giriş cihazı
 
 desktop-weekday-mon = Pzt
 

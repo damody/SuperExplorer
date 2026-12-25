@@ -127,6 +127,8 @@ desktop-raise-volume = 提高音量
 desktop-unmute = 取消静音
 
 desktop-mute = 静音
+desktop-audio-output = 输出设备
+desktop-audio-input = 输入设备
 
 desktop-weekday-mon = 一
 

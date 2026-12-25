@@ -127,6 +127,8 @@ desktop-raise-volume = Augmenter le volume
 desktop-unmute = Activer le son
 
 desktop-mute = Muet
+desktop-audio-output = Périphérique de sortie
+desktop-audio-input = Périphérique d’entrée
 
 desktop-weekday-mon = lun.
 

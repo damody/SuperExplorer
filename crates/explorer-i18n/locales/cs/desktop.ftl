@@ -127,6 +127,8 @@ desktop-raise-volume = Zvýšit hlasitost
 desktop-unmute = Zapnout zvuk
 
 desktop-mute = Ztlumit
+desktop-audio-output = Výstupní zařízení
+desktop-audio-input = Vstupní zařízení
 
 desktop-weekday-mon = po
 

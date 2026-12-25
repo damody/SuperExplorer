@@ -127,6 +127,8 @@ desktop-raise-volume = 音量を上げる
 desktop-unmute = ミュート解除
 
 desktop-mute = ミュート
+desktop-audio-output = 出力デバイス
+desktop-audio-input = 入力デバイス
 
 desktop-weekday-mon = 月
 

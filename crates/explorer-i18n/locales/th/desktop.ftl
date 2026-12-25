@@ -127,6 +127,8 @@ desktop-raise-volume = เพิ่มระดับเสียง
 desktop-unmute = เปิดเสียง
 
 desktop-mute = ปิดเสียง
+desktop-audio-output = อุปกรณ์เอาต์พุต
+desktop-audio-input = อุปกรณ์อินพุต
 
 desktop-weekday-mon = จ.
 
