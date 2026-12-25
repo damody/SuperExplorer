@@ -16,6 +16,9 @@ serde_json.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+explorer-model = { path = "../explorer-model" }
+rusqlite = { workspace = true, features = ["hooks", "limits"] }
+tracing.workspace = true
 windows.workspace = true
 
 [lints]
