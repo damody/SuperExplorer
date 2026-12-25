@@ -2160,8 +2160,6 @@ dependencies = [
 name = "explorer-extension-protocol"
 version = "0.1.0"
 dependencies = [
- "abi_stable",
- "explorer-common",
  "rustix",
  "tempfile",
  "thiserror 2.0.19",
@@ -2239,12 +2237,9 @@ dependencies = [
 name = "explorer-mft"
 version = "0.1.0"
 dependencies = [
- "explorer-model",
- "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
- "tracing",
  "windows 0.61.3",
 ]
 
