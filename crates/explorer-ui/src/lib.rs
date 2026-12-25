@@ -4028,8 +4028,11 @@ impl ExplorerRoot {
             }
             self.folder_size_context =
                 Some(explorer_model::RequestContext::new(tab_id, generation));
-            self.folder_size_location = location;
         }
+        // A cached listing is drawn before its location resolves, so the location can change
+        // within one generation. The service pump always uses the current one; keeping an older
+        // one here would make the two switch it back and forth and repaint on every tick.
+        self.folder_size_location = location;
         let Some(request_context) = self.folder_size_context.clone() else {
             tracing::error!("folder-size context missing after initialization");
             return;
@@ -13818,6 +13821,42 @@ mod tests {
         root.folder_size_requested.clear();
         root.submit_folder_size_requests();
         assert_eq!(runtime.requests.lock().unwrap().len(), first.len());
+    }
+
+    /// A cached listing is shown before its location resolves. The renderer and the service pump
+    /// must then agree on the location, or each switches it back and every tick repaints.
+    #[test]
+    fn late_location_resolution_does_not_repaint_forever() {
+        let runtime = Arc::new(RecordingDirectoryFactsRuntimeV1::default());
+        let mut root = ExplorerRoot::default();
+        root.attach_directory_facts_runtime(runtime);
+        root.state
+            .toggle_details_column(explorer_model::ColumnId::FileCount);
+        let context = seed_loading_visual_tab(&mut root, "Before");
+        root.submit_folder_size_requests();
+        assert!(root.folder_size_location.is_some());
+
+        root.state
+            .apply_service_event(explorer_model::ExplorerEvent::LocationResolved {
+                context: context.clone(),
+                metadata: explorer_model::LocationMetadata {
+                    descriptor: explorer_model::LocationDescriptor::file_system(r"C:\Resolved"),
+                    display_title: "Resolved".to_owned(),
+                    can_go_up: true,
+                    can_write: true,
+                },
+            });
+        assert_eq!(
+            root.state.tabs().active_tab().generation,
+            context.generation
+        );
+
+        root.pump_visual_column_runtime();
+        root.submit_folder_size_requests();
+        for _ in 0..3 {
+            assert!(!root.pump_visual_column_runtime());
+            root.submit_folder_size_requests();
+        }
     }
 
     /// Seeds the visual fixture as a listing that is still loading, so later batches append.
