@@ -3002,7 +3002,17 @@ impl TabState {
             return Err(RequestRejection::RequestId);
         };
         request.validate_event(event)?;
-        for entry in entries {
+        for mut entry in entries {
+            // Search backends match names without querying Shell attributes. A real filesystem hit
+            // is renamable like its listed counterpart; the file operation reports denied access.
+            if matches!(entry.location, LocationDescriptor::FileSystem(_))
+                && entry.metadata.namespace_capabilities.bits() == 0
+            {
+                entry.metadata.namespace_capabilities =
+                    crate::NamespaceCapabilities::from_public_bits(
+                        crate::NamespaceCapabilities::RENAME,
+                    );
+            }
             let sources = self.search_attribution.entry(entry.id.clone()).or_default();
             if !sources.contains(&source) {
                 sources.push(source);

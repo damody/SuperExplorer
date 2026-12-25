@@ -144,6 +144,87 @@ pub fn locations_identify_same_child(
     }
 }
 
+/// The location an item has after a rename, when it stays addressable without a new listing.
+/// Archive entries return `None`: rewriting the archive invalidates every listed entry.
+fn renamed_location(location: &LocationDescriptor, new_name: &str) -> Option<LocationDescriptor> {
+    match location {
+        LocationDescriptor::FileSystem(path) => Some(LocationDescriptor::file_system(
+            path.parent()?.join(new_name),
+        )),
+        LocationDescriptor::Virtual(remote)
+            if explorer_model::is_remote_provider_id(&remote.provider_id) =>
+        {
+            let mut renamed = remote.clone();
+            new_name.clone_into(renamed.components.last_mut()?);
+            renamed.entry_id = None;
+            Some(LocationDescriptor::Virtual(renamed))
+        }
+        _ => None,
+    }
+}
+
+fn location_parent(location: &LocationDescriptor) -> Option<LocationDescriptor> {
+    location.virtual_parent().or_else(|| {
+        location
+            .path()?
+            .parent()
+            .map(|parent| LocationDescriptor::file_system(parent.to_path_buf()))
+    })
+}
+
+/// Renames the matching row in place, keeping its identity so selection survives, and moves
+/// rows found below a renamed folder.
+fn rename_snapshot_entries(
+    snapshot: &mut explorer_model::DirectorySnapshot,
+    old: &LocationDescriptor,
+    new: &LocationDescriptor,
+    new_name: &str,
+) {
+    let updated = snapshot
+        .entries()
+        .iter()
+        .filter_map(|entry| {
+            let mut entry = entry.clone();
+            if locations_identify_same_child(&entry.location, old) {
+                let extension = |name: &str| {
+                    std::path::Path::new(name)
+                        .extension()
+                        .map(std::ffi::OsStr::to_ascii_lowercase)
+                };
+                if !entry.is_container && extension(&entry.display_name) != extension(new_name) {
+                    entry.metadata.type_display = None;
+                }
+                new_name.clone_into(&mut entry.display_name);
+                entry.location = new.clone();
+                return Some(entry);
+            }
+            match (&mut entry.location, old, new) {
+                (
+                    LocationDescriptor::FileSystem(path),
+                    LocationDescriptor::FileSystem(old),
+                    LocationDescriptor::FileSystem(new),
+                ) => {
+                    *path = new.join(path.strip_prefix(old).ok()?);
+                }
+                (
+                    LocationDescriptor::Virtual(path),
+                    LocationDescriptor::Virtual(old),
+                    LocationDescriptor::Virtual(new),
+                ) if path.provider_id == old.provider_id
+                    && path.public_authority == old.public_authority
+                    && path.container_identity == old.container_identity
+                    && path.components.starts_with(&old.components) =>
+                {
+                    path.components[..new.components.len()].clone_from_slice(&new.components);
+                }
+                _ => return None,
+            }
+            Some(entry)
+        })
+        .collect::<Vec<_>>();
+    snapshot.upsert_batch(updated);
+}
+
 /// Linux: recents stored before namespace roots were labelled carry their raw parsing name
 /// (`shell:MyComputerFolder`); show the localized root name instead. Other platforms keep the
 /// stored name.
@@ -7461,6 +7542,14 @@ impl AppViewState {
                 };
             let operation_applied = self.operation_center.apply_event(&event);
             if operation_applied
+                && let ExplorerEvent::OperationFinished {
+                    context,
+                    outcome: OperationTerminal::Finished,
+                } = &event
+            {
+                self.apply_rename_to_search_results(context);
+            }
+            if operation_applied
                 && let ExplorerEvent::OperationFinished { context, outcome } = &event
             {
                 self.finish_created_selection(
@@ -9322,18 +9411,14 @@ impl AppViewState {
         row_index: usize,
         command: explorer_model::NamespaceCommand,
     ) -> bool {
-        self.tabs
-            .active_tab()
-            .visible_directory_state()
-            .snapshot()
-            .and_then(|snapshot| snapshot.entries().get(row_index))
-            .is_some_and(|entry| {
-                explorer_model::namespace_command_enabled(
-                    &explorer_model::NamespaceAvailability::Available,
-                    entry.metadata.namespace_capabilities,
-                    command,
-                )
-            })
+        // `row_index` counts sorted and filtered rows, not snapshot order.
+        self.presentation_entry(row_index).is_some_and(|entry| {
+            explorer_model::namespace_command_enabled(
+                &explorer_model::NamespaceAvailability::Available,
+                entry.metadata.namespace_capabilities,
+                command,
+            )
+        })
     }
 
     pub(crate) fn item_namespace_command_enabled(
@@ -10197,6 +10282,57 @@ impl AppViewState {
         Some(ExplorerCommand::Refresh { context, location })
     }
 
+    /// The rename behind `context`, when its tab shows search results that can be updated in place.
+    fn search_rename_target(
+        &self,
+        context: &RequestContext,
+    ) -> Option<(LocationDescriptor, LocationDescriptor, String)> {
+        self.tabs
+            .tabs()
+            .iter()
+            .find(|tab| tab.id == context.tab_id)?
+            .search_results()?;
+        let FileOperationKind::Rename { item, new_name } =
+            &self.operation_center.get(context.request_id)?.request.kind
+        else {
+            return None;
+        };
+        let renamed = renamed_location(&item.location, new_name)?;
+        Some((item.location.clone(), renamed, new_name.clone()))
+    }
+
+    fn apply_rename_to_search_results(&mut self, context: &RequestContext) {
+        let Some((old, new, new_name)) = self.search_rename_target(context) else {
+            return;
+        };
+        let Some(tab) = self.tabs.tab_mut(context.tab_id) else {
+            return;
+        };
+        match &mut tab.search {
+            explorer_model::TabSearchState::Loading { results, .. }
+            | explorer_model::TabSearchState::Ready { results, .. }
+            | explorer_model::TabSearchState::Partial { results, .. }
+            | explorer_model::TabSearchState::Cancelled { results, .. }
+            | explorer_model::TabSearchState::Error { results, .. } => {
+                rename_snapshot_entries(results, &old, &new, &new_name);
+            }
+            explorer_model::TabSearchState::Idle | explorer_model::TabSearchState::Editing(_) => {}
+        }
+        // Leaving search restores this listing without reading the folder again.
+        match &mut tab.directory {
+            DirectoryState::Loading { snapshot, .. }
+            | DirectoryState::Ready(snapshot)
+            | DirectoryState::Error {
+                previous: snapshot, ..
+            } => rename_snapshot_entries(snapshot, &old, &new, &new_name),
+            DirectoryState::Idle => {}
+        }
+        self.presentation_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     /// A completed Shell mutation refreshes the active view even when the filesystem watcher is
     /// delayed. A watcher-driven refresh can advance the tab generation while the mutation is still
     /// in flight, so the successful terminal must not be skipped on a generation mismatch: that
@@ -10212,10 +10348,12 @@ impl AppViewState {
         }
         match event {
             ExplorerEvent::OperationFinished { context, outcome } => {
+                // Refreshing leaves search, so a rename there updates the listed rows instead.
                 matches!(
                     outcome,
                     OperationTerminal::Finished | OperationTerminal::Partial { .. }
                 ) && self.operation_center.get(context.request_id).is_some()
+                    && self.search_rename_target(context).is_none()
             }
             ExplorerEvent::ContextMenuFinished {
                 context,
@@ -11926,12 +12064,32 @@ impl AppViewState {
                 });
             }
         }
+        // Search results mix folders; only a sibling of the edited item can collide with it.
+        let edited = self
+            .rename_editor
+            .as_ref()
+            .filter(|_| {
+                self.pending_new_folder_rename.is_none()
+                    && self.tabs.active_tab().search_results().is_some()
+            })
+            .map(|editor| &editor.item.location);
+        let edited_parent = edited.and_then(location_parent);
         self.tabs
             .active_tab()
             .visible_snapshot()
             .is_some_and(|snapshot| {
                 snapshot.entries().iter().any(|entry| {
-                    &entry.id != edited_id && entry.display_name.eq_ignore_ascii_case(edited_name)
+                    &entry.id != edited_id
+                        && entry.display_name.eq_ignore_ascii_case(edited_name)
+                        && edited.is_none_or(|edited| {
+                            !locations_identify_same_child(&entry.location, edited)
+                                && match (location_parent(&entry.location), &edited_parent) {
+                                    (Some(parent), Some(edited_parent)) => {
+                                        locations_identify_same_child(&parent, edited_parent)
+                                    }
+                                    _ => false,
+                                }
+                        })
                 })
             })
     }
@@ -18128,6 +18286,83 @@ mod tests {
             assert_eq!(state.focused_surface(), FocusSurface::FileView);
             assert!(state.take_leave_selection_reveal().is_some());
         }
+    }
+
+    #[test]
+    fn f2_renames_a_search_hit_and_keeps_the_results_open() {
+        use explorer_model::*;
+        let root = LocationDescriptor::file_system(r"C:\chara");
+        let mut state =
+            AppViewState::with_initial_location(HistoryEntry::new(root.clone(), "chara"));
+        let load = state.begin_active_location_load().unwrap();
+        state.apply_service_event(ExplorerEvent::LocationResolved {
+            context: load.context().unwrap().clone(),
+            metadata: LocationMetadata {
+                descriptor: root,
+                display_title: "chara".to_owned(),
+                can_go_up: true,
+                can_write: true,
+            },
+        });
+        let search = state.begin_active_search("KK".to_owned()).unwrap();
+        let context = search.context().unwrap().clone();
+        let hit = |id: u8, name: &str, path: &str| FileEntry {
+            id: ShellItemId::from_provider_bytes([id]).unwrap(),
+            display_name: name.to_owned(),
+            location: LocationDescriptor::file_system(path),
+            is_container: false,
+            metadata: FileEntryMetadata::default(),
+        };
+        state.apply_service_event(ExplorerEvent::SearchBatch {
+            context: context.clone(),
+            source: SearchBackend::Mft,
+            entries: vec![
+                hit(1, "KK_2.png", r"C:\chara\a\KK_2.png"),
+                hit(2, "KK_1.png", r"C:\chara\a\KK_1.png"),
+                hit(3, "KK_3.png", r"C:\chara\b\KK_3.png"),
+            ],
+        });
+        state.apply_service_event(ExplorerEvent::SearchFinished {
+            context,
+            outcome: SearchTerminal::Finished,
+        });
+        assert!(state.select_location(&LocationDescriptor::file_system(r"C:\chara\a\KK_1.png")));
+        crate::actions::dispatch_action(
+            &mut state,
+            crate::actions::ExplorerAction::BeginRenameFocused,
+            crate::actions::ActionSource::Keyboard,
+        );
+        assert!(state.update_inline_rename("KK_2.png".to_owned()));
+        assert!(
+            state
+                .commit_inline_rename(RenameCommitTrigger::Enter)
+                .is_err(),
+            "a sibling already owns this name"
+        );
+        assert!(state.update_inline_rename("KK_3.png".to_owned()));
+        let request = state
+            .commit_inline_rename(RenameCommitTrigger::Enter)
+            .expect("the same name in another folder is free")
+            .expect("rename request");
+        let command = state.begin_file_operation(request);
+        let event = ExplorerEvent::OperationFinished {
+            context: command.context().unwrap().clone(),
+            outcome: OperationTerminal::Finished,
+        };
+        assert!(!state.service_event_requires_active_refresh(&event));
+        assert_eq!(
+            state.apply_service_event(event),
+            WindowEventOutcome::Applied
+        );
+        assert!(matches!(
+            state.tabs().active_tab().search,
+            TabSearchState::Ready { .. }
+        ));
+        assert_eq!(focused_display_name(&state).as_deref(), Some("KK_3.png"));
+        assert_eq!(
+            state.selected_items()[0].location,
+            LocationDescriptor::file_system(r"C:\chara\a\KK_3.png")
+        );
     }
 
     #[test]
