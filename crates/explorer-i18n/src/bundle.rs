@@ -1,6 +1,6 @@
 //! Embedded Fluent catalogs and lookup helpers.
 
-use std::{borrow::Cow, collections::HashMap};
+use std::{borrow::Cow, cell::RefCell, collections::HashMap};
 
 use fluent_bundle::{FluentArgs, FluentValue};
 use fluent_templates::Loader;
@@ -19,6 +19,15 @@ fluent_templates::static_loader! {
             }
         },
     };
+}
+
+type Messages = HashMap<Box<str>, Box<str>>;
+
+thread_local! {
+    /// Resolved argument-free messages. The catalogs are embedded and immutable, so a message
+    /// never changes once resolved, while every frame asks for the same few hundred again.
+    static RESOLVED: RefCell<HashMap<AppLocale, Messages>> =
+        RefCell::new(HashMap::new());
 }
 
 /// Thin wrapper around the embedded Fluent loader for one active locale.
@@ -49,26 +58,36 @@ impl Catalog {
     /// Looks up `key` for the active locale, then English, then returns `key`.
     #[must_use]
     pub fn t(self, key: &str) -> String {
-        self.resolve(key, None)
+        let cached = RESOLVED.with_borrow(|resolved| {
+            resolved
+                .get(&self.locale)
+                .and_then(|messages| messages.get(key))
+                .map(ToString::to_string)
+        });
+        if let Some(message) = cached {
+            return message;
+        }
+        let Some(message) = LOCALES.try_lookup(&language_id(self.locale), key) else {
+            return self.missing(key);
+        };
+        RESOLVED.with_borrow_mut(|resolved| {
+            resolved
+                .entry(self.locale)
+                .or_default()
+                .insert(key.into(), message.as_str().into());
+        });
+        message
     }
 
     /// Looks up `key` with Fluent arguments, using the same fallback chain as [`Self::t`].
     #[must_use]
     pub fn t_args(self, key: &str, args: &FluentArgs<'_>) -> String {
-        self.resolve(key, Some(args))
+        LOCALES
+            .try_lookup_with_args(&language_id(self.locale), key, &fluent_args_to_map(args))
+            .unwrap_or_else(|| self.missing(key))
     }
 
-    fn resolve(self, key: &str, args: Option<&FluentArgs<'_>>) -> String {
-        let lang = language_id(self.locale);
-        let owned_args = args.map(fluent_args_to_map);
-        let found = match owned_args.as_ref() {
-            Some(map) => LOCALES.try_lookup_with_args(&lang, key, map),
-            None => LOCALES.try_lookup(&lang, key),
-        };
-        if let Some(value) = found {
-            return value;
-        }
-
+    fn missing(self, key: &str) -> String {
         tracing::warn!(
             key,
             locale = self.locale.bcp47(),
@@ -142,6 +161,16 @@ mod tests {
         let mut args = FluentArgs::new();
         args.set("folder", "Downloads");
         assert_eq!(catalog.t_args("search-in", &args), "搜索 Downloads");
+    }
+
+    #[test]
+    fn repeated_lookups_stay_separate_per_locale() {
+        let key = "chrome-back";
+        let english = Catalog::new(AppLocale::En).t(key);
+        let chinese = Catalog::new(AppLocale::ZhTw).t(key);
+        assert_ne!(english, chinese);
+        assert_eq!(Catalog::new(AppLocale::En).t(key), english);
+        assert_eq!(Catalog::new(AppLocale::ZhTw).t(key), chinese);
     }
 
     #[test]

@@ -1238,7 +1238,10 @@ pub struct AppViewState {
     thumbnail_cache_notice: Option<String>,
     thumbnail_quota_notice: Option<String>,
     quick_access: QuickAccessPins,
-    bookmarks: explorer_model::Bookmarks,
+    bookmarks: Arc<explorer_model::Bookmarks>,
+    /// Result of [`Self::bookmark_shell_locations`], which every frame reads. Dropped whenever
+    /// the bookmarks change.
+    bookmark_shell_locations: std::sync::OnceLock<Arc<[LocationDescriptor]>>,
     recent_items: Arc<RecentItems>,
     run_log: Arc<Vec<RunRecord>>,
     quick_access_notice: Option<String>,
@@ -1320,7 +1323,7 @@ pub struct AppViewState {
     view_theme_submenu_open: bool,
     /// Host-owned descriptor snapshot. Extension-host contribution validation will replace
     /// package descriptors in task 5.2; UI only reads this registry.
-    column_registry: explorer_model::ColumnRegistry,
+    column_registry: Arc<explorer_model::ColumnRegistry>,
     details_column_resize: Option<DetailsColumnResizeSession>,
     details_column_drag: Option<DetailsColumnDragPreviewSession>,
     details_column_menu: Option<explorer_model::ColumnId>,
@@ -1880,7 +1883,8 @@ impl AppViewState {
             thumbnail_cache_notice: None,
             thumbnail_quota_notice: None,
             quick_access: QuickAccessPins::default(),
-            bookmarks: explorer_model::Bookmarks::default(),
+            bookmarks: Arc::default(),
+            bookmark_shell_locations: std::sync::OnceLock::new(),
             recent_items: Arc::new(load_recent_visits()),
             run_log: Arc::new(load_run_log()),
             quick_access_notice: None,
@@ -1963,7 +1967,7 @@ impl AppViewState {
             restore_previous_session: true,
             view_show_submenu_open: false,
             view_theme_submenu_open: false,
-            column_registry: explorer_model::ColumnRegistry::built_ins(),
+            column_registry: Arc::new(explorer_model::ColumnRegistry::built_ins()),
             details_column_resize: None,
             details_column_drag: None,
             details_column_menu: None,
@@ -2014,6 +2018,10 @@ impl AppViewState {
         &self.column_registry
     }
 
+    pub(crate) fn shared_column_registry(&self) -> Arc<explorer_model::ColumnRegistry> {
+        Arc::clone(&self.column_registry)
+    }
+
     /// Installs the one UI-owned runtime column without giving the UI a
     /// general extension-host dependency. The current tab receives an entry
     /// once; subsequent runtime refreshes preserve its width and visibility.
@@ -2024,8 +2032,7 @@ impl AppViewState {
         if !crate::folder_size_column::is_supported_folder_size_descriptor(&descriptor) {
             return false;
         }
-        if self
-            .column_registry
+        if Arc::make_mut(&mut self.column_registry)
             .replace_package(
                 crate::folder_size_column::FOLDER_SIZE_COLUMN_PACKAGE_ID,
                 [descriptor.clone()],
@@ -2052,8 +2059,7 @@ impl AppViewState {
         let explorer_model::ColumnId::Extension { package_id, .. } = &descriptor.id else {
             return false;
         };
-        if self
-            .column_registry
+        if Arc::make_mut(&mut self.column_registry)
             .replace_package(package_id, [descriptor.clone()])
             .is_err()
         {
@@ -2149,12 +2155,12 @@ impl AppViewState {
     }
 
     pub(crate) fn configure_bookmarks(&mut self, bookmarks: explorer_model::Bookmarks) {
-        self.bookmarks = bookmarks;
+        *self.bookmarks_mut() = bookmarks;
     }
 
     pub(crate) fn push_bookmark_undo(&mut self) {
         let undo = Arc::make_mut(&mut self.bookmark_undo);
-        undo.push(self.bookmarks.clone());
+        undo.push(explorer_model::Bookmarks::clone(&self.bookmarks));
         Arc::make_mut(&mut self.bookmark_redo).clear();
         if undo.len() > 50 {
             undo.remove(0);
@@ -2165,8 +2171,9 @@ impl AppViewState {
         let Some(previous) = Arc::make_mut(&mut self.bookmark_undo).pop() else {
             return false;
         };
-        Arc::make_mut(&mut self.bookmark_redo).push(self.bookmarks.clone());
-        self.bookmarks = previous;
+        Arc::make_mut(&mut self.bookmark_redo)
+            .push(explorer_model::Bookmarks::clone(&self.bookmarks));
+        *self.bookmarks_mut() = previous;
         true
     }
 
@@ -2174,8 +2181,9 @@ impl AppViewState {
         let Some(next) = Arc::make_mut(&mut self.bookmark_redo).pop() else {
             return false;
         };
-        Arc::make_mut(&mut self.bookmark_undo).push(self.bookmarks.clone());
-        self.bookmarks = next;
+        Arc::make_mut(&mut self.bookmark_undo)
+            .push(explorer_model::Bookmarks::clone(&self.bookmarks));
+        *self.bookmarks_mut() = next;
         true
     }
 
@@ -2206,7 +2214,7 @@ impl AppViewState {
         };
         self.push_bookmark_undo();
         for bookmark in copied.entries() {
-            let _ = self.bookmarks.begin_add_to(
+            let _ = self.bookmarks_mut().begin_add_to(
                 bookmark.name.clone(),
                 bookmark.target.clone(),
                 parent_id,
@@ -2215,19 +2223,27 @@ impl AppViewState {
         true
     }
 
-    pub(crate) const fn bookmarks(&self) -> &explorer_model::Bookmarks {
+    pub(crate) fn bookmarks(&self) -> &explorer_model::Bookmarks {
         &self.bookmarks
     }
 
     /// Filesystem locations whose Windows shell icon should appear on a bookmark.
-    pub(crate) fn bookmark_shell_locations(&self) -> Vec<LocationDescriptor> {
-        let mut seen = HashSet::new();
-        self.bookmarks
-            .entries()
-            .iter()
-            .filter_map(|bookmark| bookmark_target_shell_location(&bookmark.target))
-            .filter(|location| seen.insert(location.clone()))
-            .collect()
+    pub(crate) fn bookmark_shell_locations(&self) -> Arc<[LocationDescriptor]> {
+        Arc::clone(self.bookmark_shell_locations.get_or_init(|| {
+            let mut seen = HashSet::new();
+            self.bookmarks
+                .entries()
+                .iter()
+                .filter_map(|bookmark| bookmark_target_shell_location(&bookmark.target))
+                .filter(|location| seen.insert(location.clone()))
+                .collect()
+        }))
+    }
+
+    /// The only way to change the bookmarks: values derived from them are discarded with it.
+    fn bookmarks_mut(&mut self) -> &mut explorer_model::Bookmarks {
+        self.bookmark_shell_locations = std::sync::OnceLock::new();
+        Arc::make_mut(&mut self.bookmarks)
     }
 
     pub(crate) fn add_bookmark_folder(
@@ -2235,21 +2251,21 @@ impl AppViewState {
         name: String,
         parent_id: Option<explorer_model::BookmarkFolderId>,
     ) -> explorer_model::BookmarkMutation {
-        self.bookmarks.begin_add_folder(name, parent_id)
+        self.bookmarks_mut().begin_add_folder(name, parent_id)
     }
 
     pub(crate) fn add_bookmark_separator(
         &mut self,
         parent_id: Option<explorer_model::BookmarkFolderId>,
     ) -> explorer_model::BookmarkMutation {
-        self.bookmarks.begin_add_separator(parent_id)
+        self.bookmarks_mut().begin_add_separator(parent_id)
     }
 
     pub(crate) fn bookmarks_record_visit(
         &mut self,
         id: explorer_model::BookmarkId,
     ) -> explorer_model::BookmarkMutation {
-        self.bookmarks.record_visit(id)
+        self.bookmarks_mut().record_visit(id)
     }
 
     pub(crate) fn remove_bookmark_folder(
@@ -2257,14 +2273,14 @@ impl AppViewState {
         id: explorer_model::BookmarkFolderId,
         allow_non_empty: bool,
     ) -> explorer_model::BookmarkMutation {
-        self.bookmarks.begin_remove_folder(id, allow_non_empty)
+        self.bookmarks_mut().begin_remove_folder(id, allow_non_empty)
     }
 
     pub(crate) fn remove_bookmark(
         &mut self,
         id: explorer_model::BookmarkId,
     ) -> explorer_model::BookmarkMutation {
-        self.bookmarks.begin_remove(id)
+        self.bookmarks_mut().begin_remove(id)
     }
 
     pub(crate) fn reorder_bookmark(
@@ -2272,7 +2288,7 @@ impl AppViewState {
         id: explorer_model::BookmarkId,
         destination: usize,
     ) -> explorer_model::BookmarkMutation {
-        self.bookmarks.begin_reorder(id, destination)
+        self.bookmarks_mut().begin_reorder(id, destination)
     }
 
     pub(crate) fn move_bookmark_to_folder(
@@ -2280,7 +2296,7 @@ impl AppViewState {
         id: explorer_model::BookmarkId,
         parent_id: Option<explorer_model::BookmarkFolderId>,
     ) -> explorer_model::BookmarkMutation {
-        self.bookmarks.begin_move_to_folder(id, parent_id)
+        self.bookmarks_mut().begin_move_to_folder(id, parent_id)
     }
 
     pub(crate) fn place_bookmark(
@@ -2289,7 +2305,7 @@ impl AppViewState {
         parent_id: Option<explorer_model::BookmarkFolderId>,
         destination: usize,
     ) -> explorer_model::BookmarkMutation {
-        self.bookmarks.begin_place(id, parent_id, destination)
+        self.bookmarks_mut().begin_place(id, parent_id, destination)
     }
 
     pub(crate) fn commit_bookmark_drop(
@@ -2312,30 +2328,38 @@ impl AppViewState {
                         .map(|item| item.id)
                         .collect::<Vec<_>>();
                     let destination = bookmark_place_index(&siblings, id, target_id, before);
-                    self.bookmarks.begin_place_folder(id, None, destination)
+                    self.bookmarks_mut().begin_place_folder(id, None, destination)
                 }
                 Some(BookmarkDropCue::IntoFolder { folder_id }) => {
                     let destination = self.bookmarks.child_folders(Some(folder_id)).count();
-                    self.bookmarks
-                        .begin_place_folder(id, Some(folder_id), destination)
+                    self.bookmarks_mut().begin_place_folder(
+                        id,
+                        Some(folder_id),
+                        destination,
+                    )
                 }
                 Some(BookmarkDropCue::FolderMenuInsert { folder_id, .. }) => {
                     let destination = self.bookmarks.child_folders(Some(folder_id)).count();
-                    self.bookmarks
-                        .begin_place_folder(id, Some(folder_id), destination)
+                    self.bookmarks_mut().begin_place_folder(
+                        id,
+                        Some(folder_id),
+                        destination,
+                    )
                 }
                 Some(BookmarkDropCue::ToolbarInsert { .. }) => {
                     let destination = self.bookmarks.child_folders(None).count();
-                    self.bookmarks.begin_place_folder(id, None, destination)
+                    self.bookmarks_mut().begin_place_folder(id, None, destination)
                 }
-                None => self
-                    .bookmarks
-                    .begin_place_folder(id, current_parent, current_index),
+                None => self.bookmarks_mut().begin_place_folder(
+                    id,
+                    current_parent,
+                    current_index,
+                ),
             };
         }
         match cue {
             Some(BookmarkDropCue::ToolbarFolderInsert { .. }) => {
-                self.bookmarks.begin_move_to_folder(id, None)
+                self.bookmarks_mut().begin_move_to_folder(id, None)
             }
             Some(BookmarkDropCue::ToolbarInsert { target_id, before }) => {
                 let siblings = self
@@ -2344,7 +2368,7 @@ impl AppViewState {
                     .map(|item| item.id)
                     .collect::<Vec<_>>();
                 let destination = bookmark_place_index(&siblings, id, target_id, before);
-                self.bookmarks.begin_place(id, None, destination)
+                self.bookmarks_mut().begin_place(id, None, destination)
             }
             Some(BookmarkDropCue::FolderMenuInsert {
                 folder_id,
@@ -2357,17 +2381,17 @@ impl AppViewState {
                     .map(|item| item.id)
                     .collect::<Vec<_>>();
                 let destination = bookmark_place_index(&siblings, id, target_id, before);
-                self.bookmarks.begin_place(id, Some(folder_id), destination)
+                self.bookmarks_mut().begin_place(id, Some(folder_id), destination)
             }
             Some(BookmarkDropCue::IntoFolder { folder_id }) => {
-                self.bookmarks.begin_move_to_folder(id, Some(folder_id))
+                self.bookmarks_mut().begin_move_to_folder(id, Some(folder_id))
             }
-            None => self.bookmarks.begin_move_to_folder(id, None),
+            None => self.bookmarks_mut().begin_move_to_folder(id, None),
         }
     }
 
     pub(crate) fn rollback_bookmark(&mut self, mutation: explorer_model::BookmarkMutation) {
-        self.bookmarks.rollback(mutation);
+        self.bookmarks_mut().rollback(mutation);
     }
 
     pub(crate) fn quick_access_navigation_pins(&self) -> Vec<(String, LocationDescriptor)> {
@@ -3983,7 +4007,7 @@ impl AppViewState {
         let explorer_model::ColumnId::Extension { package_id, .. } = &descriptor.id else {
             return false;
         };
-        let removed = self.column_registry.unregister_package(package_id) != 0;
+        let removed = Arc::make_mut(&mut self.column_registry).unregister_package(package_id) != 0;
         if removed {
             Arc::make_mut(&mut self.code_lines_sort_values).remove(&descriptor.id);
             self.invalidate_directory_projections();
@@ -4105,14 +4129,14 @@ impl AppViewState {
                 extension.enabled = enabled;
             }
             if !self.extension_enabled("rust-lock-owner-column") {
-                self.column_registry.unregister_package("rust-lock-owner");
+                Arc::make_mut(&mut self.column_registry).unregister_package("rust-lock-owner");
                 Arc::make_mut(&mut self.code_lines_sort_values).retain(|column_id, _| {
                     !matches!(column_id, explorer_model::ColumnId::Extension { package_id, .. } if package_id == "rust-lock-owner")
                 });
                 self.invalidate_directory_projections();
             }
             if !self.extension_enabled("rust-folder-size-visual-column") {
-                self.column_registry
+                Arc::make_mut(&mut self.column_registry)
                     .unregister_package(crate::folder_size_column::FOLDER_SIZE_COLUMN_PACKAGE_ID);
             }
             if !self.extensions.iter().any(|extension| {
@@ -6272,7 +6296,7 @@ impl AppViewState {
             return None;
         }
         Some(match editor.id {
-            Some(id) => self.bookmarks.begin_rename_folder(id, editor.name),
+            Some(id) => self.bookmarks_mut().begin_rename_folder(id, editor.name),
             None => self.add_bookmark_folder(editor.name, editor.parent_id),
         })
     }
@@ -6303,23 +6327,25 @@ impl AppViewState {
         }
         Some(match editor.id {
             Some(id) => {
-                let mutation = self.bookmarks.begin_update_in(
+                let mutation = self.bookmarks_mut().begin_update_in(
                     id,
                     editor.name,
                     editor.target,
                     editor.parent_id,
                 );
-                let _ = self.bookmarks.set_entry_tags(id, editor.tags);
+                let _ = self.bookmarks_mut().set_entry_tags(id, editor.tags);
                 mutation
             }
             None => {
-                let mutation =
-                    self.bookmarks
-                        .begin_add_to(editor.name, editor.target, editor.parent_id);
+                let mutation = self.bookmarks_mut().begin_add_to(
+                    editor.name,
+                    editor.target,
+                    editor.parent_id,
+                );
                 if mutation.changed()
                     && let Some(id) = self.bookmarks.entries().last().map(|entry| entry.id)
                 {
-                    let _ = self.bookmarks.set_entry_tags(id, editor.tags);
+                    let _ = self.bookmarks_mut().set_entry_tags(id, editor.tags);
                 }
                 mutation
             }
@@ -14332,21 +14358,54 @@ mod tests {
     }
 
     #[test]
+    fn bookmark_shell_locations_follow_every_bookmark_change() {
+        let folder = |name: &str| {
+            explorer_model::LocationDescriptor::file_system(format!(r"C:\{name}"))
+        };
+        let mut state = AppViewState::default();
+        state.configure_bookmarks(explorer_model::Bookmarks::default());
+        assert!(state.bookmark_shell_locations().is_empty());
+        state.push_bookmark_undo();
+        state.bookmarks_mut().begin_add(
+            "One".into(),
+            explorer_model::BookmarkTarget::Folder {
+                location: folder("one"),
+            },
+        );
+        assert_eq!(*state.bookmark_shell_locations(), [folder("one")]);
+
+        let mut other = state.clone();
+        other.bookmarks_mut().begin_add(
+            "Two".into(),
+            explorer_model::BookmarkTarget::Folder {
+                location: folder("two"),
+            },
+        );
+        assert_eq!(
+            *other.bookmark_shell_locations(),
+            [folder("one"), folder("two")]
+        );
+        assert_eq!(*state.bookmark_shell_locations(), [folder("one")]);
+        assert!(state.undo_bookmarks());
+        assert!(state.bookmark_shell_locations().is_empty());
+    }
+
+    #[test]
     fn bookmark_manager_edits_reorders_deletes_and_restores_typed_entries() {
         let mut state = AppViewState::default();
-        state.bookmarks.begin_add(
+        state.bookmarks_mut().begin_add(
             "Folder".into(),
             explorer_model::BookmarkTarget::Folder {
                 location: explorer_model::LocationDescriptor::file_system(r"C:\folder"),
             },
         );
-        state.bookmarks.begin_add(
+        state.bookmarks_mut().begin_add(
             "File".into(),
             explorer_model::BookmarkTarget::File {
                 location: explorer_model::LocationDescriptor::file_system(r"C:\folder\file.txt"),
             },
         );
-        state.bookmarks.begin_add(
+        state.bookmarks_mut().begin_add(
             "Command".into(),
             explorer_model::BookmarkTarget::LuaScript {
                 source: "assert(current_folder)".into(),
@@ -15252,19 +15311,19 @@ mod tests {
     #[test]
     fn commit_bookmark_drop_places_at_the_insert_cue_instead_of_appending() {
         let mut state = AppViewState::default();
-        state.bookmarks.begin_add(
+        state.bookmarks_mut().begin_add(
             "A".into(),
             explorer_model::BookmarkTarget::LuaScript {
                 source: "return 1".into(),
             },
         );
-        state.bookmarks.begin_add(
+        state.bookmarks_mut().begin_add(
             "B".into(),
             explorer_model::BookmarkTarget::LuaScript {
                 source: "return 2".into(),
             },
         );
-        state.bookmarks.begin_add(
+        state.bookmarks_mut().begin_add(
             "C".into(),
             explorer_model::BookmarkTarget::LuaScript {
                 source: "return 3".into(),
@@ -15372,7 +15431,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["B", "C", "A"]
         );
-        state.bookmarks.rollback(reorder);
+        state.bookmarks_mut().rollback(reorder);
         assert_eq!(
             state
                 .bookmarks()

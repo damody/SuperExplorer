@@ -12,7 +12,7 @@ use std::{
 };
 
 use explorer_common::{RequestDeadline, RequestId, log_isolated_panic};
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use uuid::Uuid;
 
 /// Stable identity of one tab for the lifetime of an application session.
@@ -65,14 +65,32 @@ impl Generation {
 }
 
 /// Provider-defined stable identity for a Shell item.
-#[derive(Clone, Eq, Hash, PartialEq, Serialize, Deserialize)]
-pub struct ShellItemId(Vec<u8>);
+///
+/// The bytes are shared: identities are cloned into cache keys, selections and event handlers
+/// for every visible row of every frame, so a clone must not copy them.
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub struct ShellItemId(Arc<[u8]>);
+
+impl Serialize for ShellItemId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_newtype_struct("ShellItemId", &*self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for ShellItemId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "ShellItemId")]
+        struct Owned(Vec<u8>);
+        Owned::deserialize(deserializer).map(|owned| Self(owned.0.into()))
+    }
+}
 
 impl ShellItemId {
     /// Creates an identity from non-empty opaque provider bytes.
     pub fn from_provider_bytes(bytes: impl Into<Vec<u8>>) -> Option<Self> {
         let bytes = bytes.into();
-        (!bytes.is_empty()).then_some(Self(bytes))
+        (!bytes.is_empty()).then(|| Self(bytes.into()))
     }
 
     /// Returns opaque bytes for the owning provider boundary.
@@ -188,6 +206,9 @@ pub fn is_wsl_unc_path(path: &Path) -> bool {
 /// Host-only paths (`\\server` / `\\server\`) yield a single component. Device
 /// paths (`\\.\`, `\\?\` except `\\?\UNC\`) and empty `\\` return `None`.
 pub fn network_unc_parts(path: &Path) -> Option<Vec<String>> {
+    if !has_unc_prefix(path) {
+        return None;
+    }
     let value = path.to_string_lossy().replace('/', r"\");
     let rest = if let Some(rest) = value.strip_prefix(r"\\?\UNC\") {
         rest
@@ -207,7 +228,19 @@ pub fn network_unc_parts(path: &Path) -> Option<Vec<String>> {
     (!parts.is_empty()).then_some(parts)
 }
 
+/// Whether `path` starts with two separators, the shape every UNC path has. Asked for each
+/// visible row of each frame, so ordinary drive paths are turned away without copying them.
+fn has_unc_prefix(path: &Path) -> bool {
+    matches!(
+        path.as_os_str().as_encoded_bytes(),
+        [b'\\' | b'/', b'\\' | b'/', ..]
+    )
+}
+
 fn parse_wsl_unc(path: &Path) -> Option<(String, bool)> {
+    if !has_unc_prefix(path) {
+        return None;
+    }
     let value = path.to_string_lossy().replace('/', r"\");
     let rest = value.strip_prefix(r"\\")?;
     let parts = rest

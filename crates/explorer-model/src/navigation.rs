@@ -334,13 +334,12 @@ pub struct FileEntrySortKeys {
 impl FileEntrySortKeys {
     fn for_entry(entry: &FileEntry) -> Self {
         Self {
-            display_name: Arc::from(entry.display_name.to_lowercase()),
+            display_name: shared_lowercase(&entry.display_name),
             type_display: entry
                 .metadata
                 .type_display
                 .as_deref()
-                .map(str::to_lowercase)
-                .map(Arc::from),
+                .map(shared_type_key),
         }
     }
 
@@ -348,9 +347,51 @@ impl FileEntrySortKeys {
         &self.display_name
     }
 
+    /// The same key for consumers that outlive the snapshot.
+    pub fn shared_display_name(&self) -> Arc<str> {
+        Arc::clone(&self.display_name)
+    }
+
     pub fn type_display(&self) -> Option<&str> {
         self.type_display.as_deref()
     }
+}
+
+/// Lowercases into one shared allocation instead of a temporary `String` plus a copy.
+fn shared_lowercase(text: &str) -> Arc<str> {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+    if !text.is_ascii() {
+        return Arc::from(text.to_lowercase());
+    }
+    SCRATCH.with_borrow_mut(|scratch| {
+        scratch.clear();
+        scratch.push_str(text);
+        scratch.make_ascii_lowercase();
+        Arc::from(scratch.as_str())
+    })
+}
+
+/// Sort key of a type description. A folder repeats a handful of descriptions across all its
+/// rows, so rows with the same description share one key.
+fn shared_type_key(text: &str) -> Arc<str> {
+    const MAXIMUM_REMEMBERED_TYPES: usize = 512;
+    thread_local! {
+        static KEYS: std::cell::RefCell<HashMap<Box<str>, Arc<str>>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    KEYS.with_borrow_mut(|keys| {
+        if let Some(key) = keys.get(text) {
+            return Arc::clone(key);
+        }
+        if keys.len() >= MAXIMUM_REMEMBERED_TYPES {
+            keys.clear();
+        }
+        let key = shared_lowercase(text);
+        keys.insert(text.into(), Arc::clone(&key));
+        key
+    })
 }
 
 /// Stable-ID mutation applied to a directory presentation store.
@@ -551,20 +592,15 @@ impl DirectorySnapshot {
     }
 
     /// Retains rows accepted by a complete refresh oracle.
-    pub fn retain(&mut self, mut predicate: impl FnMut(&FileEntry) -> bool) {
-        let retained = self
-            .entries
-            .iter()
-            .zip(self.sort_keys.iter())
-            .filter(|(entry, _)| predicate(entry))
-            .map(|(entry, keys)| (entry.clone(), keys.clone()))
-            .collect::<Vec<_>>();
-        if retained.len() == self.entries.len() {
+    pub fn retain(&mut self, predicate: impl FnMut(&FileEntry) -> bool) {
+        // Every completed load asks this, and nearly always keeps everything: decide first, so
+        // that case copies no rows.
+        let keep = self.entries.iter().map(predicate).collect::<Vec<_>>();
+        if keep.iter().all(|keep| *keep) {
             return;
         }
-        let (entries, sort_keys): (Vec<_>, Vec<_>) = retained.into_iter().unzip();
-        self.entries = Arc::new(entries);
-        self.sort_keys = Arc::new(sort_keys);
+        retain_flagged(&mut self.entries, &keep);
+        retain_flagged(&mut self.sort_keys, &keep);
         self.rewrite_revision = self.rewrite_revision.saturating_add(1);
         self.rebuild_indices();
         self.advance_revision();
@@ -583,6 +619,22 @@ impl DirectorySnapshot {
 
     fn advance_revision(&mut self) {
         self.revision = self.revision.saturating_add(1);
+    }
+}
+
+/// Keeps the flagged rows, in place unless another holder still needs the full list.
+fn retain_flagged<T: Clone>(rows: &mut Arc<Vec<T>>, keep: &[bool]) {
+    if let Some(rows) = Arc::get_mut(rows) {
+        let mut flags = keep.iter().copied();
+        rows.retain(|_| flags.next().unwrap_or(false));
+    } else {
+        *rows = Arc::new(
+            rows.iter()
+                .zip(keep)
+                .filter(|(_, keep)| **keep)
+                .map(|(row, _)| row.clone())
+                .collect(),
+        );
     }
 }
 
@@ -824,13 +876,11 @@ impl DirectoryState {
             return Err(RequestRejection::RequestId);
         };
         request.validate_event(event)?;
-        let entries = entries
-            .into_iter()
-            .inspect(|entry| {
+        Ok(
+            snapshot.upsert_batch(entries.into_iter().inspect(|entry| {
                 seen.insert(entry.id.clone());
-            })
-            .collect::<Vec<_>>();
-        Ok(snapshot.upsert_batch(entries))
+            })),
+        )
     }
 
     /// Finishes the current request and publishes its snapshot.
@@ -1053,23 +1103,28 @@ impl ColumnId {
     /// Returns the one canonical durable representation. Never persist `Debug` or a Rust enum
     /// discriminant: those are implementation details and cannot name extension columns.
     pub fn stable_id(&self) -> String {
-        match self {
-            Self::Name => "builtin:name".to_owned(),
-            Self::DateModified => "builtin:date_modified".to_owned(),
-            Self::Type => "builtin:type".to_owned(),
-            Self::Size => "builtin:size".to_owned(),
-            Self::DateCreated => "builtin:date_created".to_owned(),
-            Self::Authors => "builtin:authors".to_owned(),
-            Self::Tags => "builtin:tags".to_owned(),
-            Self::Title => "builtin:title".to_owned(),
-            Self::FileCount => "builtin:file_count".to_owned(),
-            Self::FolderCount => "builtin:folder_count".to_owned(),
-            Self::Permissions => "builtin:permissions".to_owned(),
+        self.stable_id_text().into_owned()
+    }
+
+    /// [`Self::stable_id`] without allocating for built-in columns.
+    pub fn stable_id_text(&self) -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed(match self {
+            Self::Name => "builtin:name",
+            Self::DateModified => "builtin:date_modified",
+            Self::Type => "builtin:type",
+            Self::Size => "builtin:size",
+            Self::DateCreated => "builtin:date_created",
+            Self::Authors => "builtin:authors",
+            Self::Tags => "builtin:tags",
+            Self::Title => "builtin:title",
+            Self::FileCount => "builtin:file_count",
+            Self::FolderCount => "builtin:folder_count",
+            Self::Permissions => "builtin:permissions",
             Self::Extension {
                 package_id,
                 column_id,
-            } => format!("{package_id}:{column_id}"),
-        }
+            } => return format!("{package_id}:{column_id}").into(),
+        })
     }
 
     /// Reconstructs a built-in or extension ID from its durable stable representation.
@@ -3172,7 +3227,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows path/platform semantics; Linux port tracked in docs/linux"
+    )]
     fn filesystem_breadcrumbs_distinguish_drive_folder_and_archive_icons() {
         let address = AddressBarState::for_entry(&HistoryEntry::new(
             LocationDescriptor::file_system(r"D:\fixture\bundle.zip"),
@@ -3300,7 +3358,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows path/platform semantics; Linux port tracked in docs/linux")]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows path/platform semantics; Linux port tracked in docs/linux"
+    )]
     fn breadcrumb_roving_focus_menu_pages_and_typeahead_are_tab_local_state() {
         let initial = HistoryEntry::new(location("Current"), "Current");
         let mut address = AddressBarState::for_entry(&initial);
@@ -3479,6 +3540,37 @@ mod tests {
         assert_eq!(snapshot.remove(&id(1)), PresentationChange::Removed(id(1)));
         selection.reconcile(&snapshot);
         assert!(selection.is_empty());
+    }
+
+    #[test]
+    fn retain_leaves_other_holders_untouched_and_copies_nothing_when_all_rows_stay() {
+        let mut snapshot = DirectorySnapshot::default();
+        snapshot.upsert_batch([entry(1, "A"), entry(2, "B"), entry(3, "C")]);
+        let shared = snapshot.shared_entries();
+        let revision = snapshot.revision();
+        snapshot.retain(|_| true);
+        assert!(Arc::ptr_eq(&shared, &snapshot.shared_entries()));
+        assert_eq!(snapshot.revision(), revision);
+
+        // Shared rows are copied, exclusively owned rows are dropped in place.
+        snapshot.retain(|entry| entry.id != id(1));
+        assert_eq!(shared.len(), 3);
+        snapshot.retain(|entry| entry.id != id(2));
+        assert_eq!(snapshot.entries(), &shared[2..]);
+        assert_eq!(snapshot.get(&id(3)), Some(&shared[2]));
+        assert_eq!(
+            snapshot.sort_keys(0).map(FileEntrySortKeys::display_name),
+            Some("c")
+        );
+    }
+
+    #[test]
+    fn shared_sort_keys_match_unicode_lowercasing() {
+        for text in ["README.TXT", "資料夾 ABC", "ΟΔΟΣ", "Straße", ""] {
+            assert_eq!(&*shared_lowercase(text), text.to_lowercase());
+            assert_eq!(&*shared_type_key(text), text.to_lowercase());
+            assert_eq!(&*shared_type_key(text), text.to_lowercase());
+        }
     }
 
     #[test]

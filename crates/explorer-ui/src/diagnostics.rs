@@ -1,10 +1,17 @@
 //! Actual post-layout region diagnostics for Explorer visual parity.
 
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    fmt::Display,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use gpui::{
-    App, Bounds, Global, InteractiveElement, IntoElement, ParentElement, Pixels, Styled, Window,
-    canvas, div,
+    AnyElement, App, Bounds, Empty, Global, InteractiveElement, IntoElement, ParentElement, Pixels,
+    Styled, Window, canvas, div,
 };
 use serde::{Deserialize, Serialize};
 
@@ -117,9 +124,22 @@ impl ExplorerRegionDiagnostics {
     }
 }
 
-#[derive(Debug, Default)]
+/// Set once the first recorder exists. Only visual fixtures create one; everywhere else the
+/// probes would build hundreds of elements per frame for nobody.
+static PROBES_ENABLED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug)]
 pub struct RegionDiagnosticsRecorder {
     regions: Mutex<BTreeMap<String, RegionObservation>>,
+}
+
+impl Default for RegionDiagnosticsRecorder {
+    fn default() -> Self {
+        PROBES_ENABLED.store(true, Ordering::Relaxed);
+        Self {
+            regions: Mutex::default(),
+        }
+    }
 }
 
 impl Global for RegionDiagnosticsRecorder {}
@@ -215,49 +235,74 @@ impl RegionDiagnosticsRecorder {
 
 /// Adds a non-interactive absolute overlay that records its parent's actual bounds.
 pub fn region_probe(
-    id: impl Into<String>,
+    id: impl Display,
     parent: Option<&'static str>,
     state: &'static str,
-) -> impl IntoElement {
-    let id = id.into();
+) -> AnyElement {
+    if !PROBES_ENABLED.load(Ordering::Relaxed) {
+        return Empty.into_any_element();
+    }
+    let id = id.to_string();
     let probe_id = format!("{id}-region-probe");
-    div().id(probe_id).absolute().inset_0().child(canvas(
-        move |bounds, window: &mut Window, cx: &mut App| {
-            if let Some(recorder) = cx.try_global::<RegionDiagnosticsRecorder>() {
-                recorder.record(&id, parent, state, bounds, window.scale_factor());
-            }
-        },
-        |_, (), _, _| {},
-    ))
+    div()
+        .id(probe_id)
+        .absolute()
+        .inset_0()
+        .child(canvas(
+            move |bounds, window: &mut Window, cx: &mut App| {
+                if let Some(recorder) = cx.try_global::<RegionDiagnosticsRecorder>() {
+                    recorder.record(&id, parent, state, bounds, window.scale_factor());
+                }
+            },
+            |_, (), _, _| {},
+        ))
+        .into_any_element()
 }
 
-pub fn icon_probe(region_id: impl Into<String>) -> impl IntoElement {
-    let region_id = region_id.into();
+pub fn icon_probe(region_id: impl Display) -> AnyElement {
+    if !PROBES_ENABLED.load(Ordering::Relaxed) {
+        return Empty.into_any_element();
+    }
+    let region_id = region_id.to_string();
     let probe_id = format!("{region_id}-icon-probe");
-    div().id(probe_id).absolute().inset_0().child(canvas(
-        move |bounds, window: &mut Window, cx: &mut App| {
-            if let Some(recorder) = cx.try_global::<RegionDiagnosticsRecorder>() {
-                recorder.record_icon(&region_id, bounds, window.scale_factor());
-            }
-        },
-        |_, (), _, _| {},
-    ))
+    div()
+        .id(probe_id)
+        .absolute()
+        .inset_0()
+        .child(canvas(
+            move |bounds, window: &mut Window, cx: &mut App| {
+                if let Some(recorder) = cx.try_global::<RegionDiagnosticsRecorder>() {
+                    recorder.record_icon(&region_id, bounds, window.scale_factor());
+                }
+            },
+            |_, (), _, _| {},
+        ))
+        .into_any_element()
 }
 
 pub fn typography_probe(
-    region_id: impl Into<String>,
-    typography: TypographyObservation,
-) -> impl IntoElement {
-    let region_id = region_id.into();
+    region_id: impl Display,
+    typography: impl FnOnce() -> TypographyObservation,
+) -> AnyElement {
+    if !PROBES_ENABLED.load(Ordering::Relaxed) {
+        return Empty.into_any_element();
+    }
+    let region_id = region_id.to_string();
+    let typography = typography();
     let probe_id = format!("{region_id}-typography-probe");
-    div().id(probe_id).absolute().inset_0().child(canvas(
-        move |_, _, cx: &mut App| {
-            if let Some(recorder) = cx.try_global::<RegionDiagnosticsRecorder>() {
-                recorder.record_typography(&region_id, typography.clone());
-            }
-        },
-        |_, (), _, _| {},
-    ))
+    div()
+        .id(probe_id)
+        .absolute()
+        .inset_0()
+        .child(canvas(
+            move |_, _, cx: &mut App| {
+                if let Some(recorder) = cx.try_global::<RegionDiagnosticsRecorder>() {
+                    recorder.record_typography(&region_id, typography.clone());
+                }
+            },
+            |_, (), _, _| {},
+        ))
+        .into_any_element()
 }
 
 #[cfg(test)]

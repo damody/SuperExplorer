@@ -264,7 +264,7 @@ pub struct DirectoryPresentation {
     sort: SortDescriptor,
     filters: DetailsFilters,
     entries: Arc<Vec<FileEntry>>,
-    lower_names: Arc<Vec<Box<str>>>,
+    lower_names: Arc<Vec<Arc<str>>>,
     ordered_indices: Arc<Vec<usize>>,
     visible_positions: Arc<OnceLock<HashMap<explorer_model::ShellItemId, usize>>>,
 }
@@ -290,8 +290,8 @@ impl DirectoryPresentation {
             (0..entries.len())
                 .map(|index| {
                     snapshot.sort_keys(index).map_or_else(
-                        || entries[index].display_name.to_lowercase().into_boxed_str(),
-                        |keys| keys.display_name().into(),
+                        || entries[index].display_name.to_lowercase().into(),
+                        |keys| keys.shared_display_name(),
                     )
                 })
                 .collect::<Vec<_>>(),

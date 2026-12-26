@@ -319,7 +319,7 @@ pub fn chrome_icon(
         .w(px(size))
         .h(px(size))
         .flex_none()
-        .child(icon_probe(region_id.clone()))
+        .child(icon_probe(&region_id))
         .child(
             svg()
                 .path(icon.asset_path())
@@ -343,12 +343,11 @@ pub(crate) fn navigation_history_icon_color(enabled: bool, tokens: UiTokens) -> 
 }
 
 pub fn navigation_history_icon(
-    region_id: impl Into<String>,
+    region_id: impl std::fmt::Display,
     icon: ExplorerIcon,
     enabled: bool,
     tokens: UiTokens,
 ) -> impl IntoElement {
-    let region_id = region_id.into();
     let size = tokens.layout.maximum_visible_glyph.value().min(16.0);
     let color = navigation_history_icon_color(enabled, tokens).to_gpui();
     let glyph = move || svg().path(icon.asset_path()).size_full().text_color(color);

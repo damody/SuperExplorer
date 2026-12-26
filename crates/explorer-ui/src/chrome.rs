@@ -94,8 +94,11 @@ use crate::{
     typography::TypographyStyle,
 };
 
-fn typography_diagnostic(tokens: UiTokens, style: TypographyStyle) -> TypographyObservation {
-    TypographyObservation {
+fn typography_diagnostic(
+    tokens: UiTokens,
+    style: TypographyStyle,
+) -> impl FnOnce() -> TypographyObservation {
+    move || TypographyObservation {
         profile: tokens.typography.reference_profile.to_owned(),
         family: tokens.typography.family.primary.to_owned(),
         size: style.size.value(),
@@ -805,10 +808,10 @@ pub struct ExplorerWindow {
 }
 
 impl ExplorerWindow {
-    pub fn new(tokens: UiTokens, state: AppViewState) -> Self {
+    pub fn new(tokens: UiTokens, state: impl Into<Arc<AppViewState>>) -> Self {
         Self {
             tokens,
-            state: Arc::new(state),
+            state: state.into(),
             on_action: None,
             navigation_scroll: None,
             file_scroll: None,
@@ -1008,7 +1011,7 @@ impl RenderOnce for ExplorerWindow {
         let navigation_icons = Arc::clone(&self.shell_icons);
         let tab_icons = Arc::clone(&self.shell_icons);
         let view_settings = self.state.view_settings();
-        let column_registry = self.state.column_registry().clone();
+        let column_registry = self.state.shared_column_registry();
         let size_map_menu_view = self
             .size_map_runtime
             .as_ref()
@@ -1292,8 +1295,8 @@ impl RenderOnce for ExplorerWindow {
                                         |element| {
                                             element.child(explorer_horizontal_scrollbar(
                                                 &handle,
-                                                view_settings.clone(),
-                                                column_registry.clone(),
+                                                &view_settings,
+                                                &column_registry,
                                                 file_viewport_width,
                                                 self.tokens,
                                                 self.state.catalog(),
@@ -13451,7 +13454,7 @@ pub struct FileViewHost {
     file_origin_x: f32,
     file_origin_y: f32,
     view_settings: explorer_model::ViewSettings,
-    column_registry: explorer_model::ColumnRegistry,
+    column_registry: Arc<explorer_model::ColumnRegistry>,
     viewport_width: f32,
     scroll_handle: Option<gpui::ScrollHandle>,
     shell_icons: SharedShellIcons,
@@ -13500,7 +13503,7 @@ impl FileViewHost {
         file_origin_x: f32,
         file_origin_y: f32,
         view_settings: explorer_model::ViewSettings,
-        column_registry: explorer_model::ColumnRegistry,
+        column_registry: Arc<explorer_model::ColumnRegistry>,
         viewport_width: f32,
         scroll_handle: Option<gpui::ScrollHandle>,
         shell_icons: SharedShellIcons,
@@ -13950,7 +13953,6 @@ impl RenderOnce for FileViewHost {
         let cell_request_generation = self.active_request_context.generation.value();
         let row_folder_size_visuals = folder_size_visuals.clone();
         let row_visual_column_runtime = visual_column_runtime.clone();
-        let row_code_lines_columns = code_lines_columns;
         let background_drop = on_action.clone();
         let background_menu_action = on_action.clone();
         let zoom_action = on_action.clone();
@@ -14135,14 +14137,13 @@ impl RenderOnce for FileViewHost {
                 if visible_index == presentation_len {
                     provisional_new_folder
                         .as_ref()
-                        .cloned()
                         .map(|entry| (visible_index, usize::MAX, entry))
                 } else {
                     presentation.as_ref().and_then(|presentation| {
                         presentation
                             .entry(visible_index)
                             .map(|(snapshot_index, entry)| {
-                                (visible_index, snapshot_index, entry.clone())
+                                (visible_index, snapshot_index, entry)
                             })
                     })
                 }
@@ -14195,6 +14196,11 @@ impl RenderOnce for FileViewHost {
         let scroll_performance = performance.clone();
         let row_settings = Arc::new(view_settings.clone());
         let row_column_registry = column_registry.clone();
+        let row_details_columns = if details_mode && !drive_view {
+            visible_details_column_ids(&view_settings, &column_registry)
+        } else {
+            Vec::new()
+        };
         let size_map_action = on_action.clone();
         let scroll_content = div()
             .id(FILE_VIEW_HOST_ID)
@@ -14438,8 +14444,6 @@ impl RenderOnce for FileViewHost {
                     &entry.id,
                     &entry.location,
                 );
-                let code_lines_columns = row_code_lines_columns.clone();
-                let row_column_registry = row_column_registry.clone();
                 // Built-in File Count and Folder Count consume the same
                 // host-owned directory facts even when the optional Folder
                 // Size extension column is not registered. Keep those facts
@@ -14463,7 +14467,7 @@ impl RenderOnce for FileViewHost {
                         ..
                     } if items.iter().any(|item| item.id == entry.id)
                 );
-                let row_id = format!("shell-row-{:02x?}", entry.id.provider_bytes());
+                let row_id = shell_row_id(&entry.id);
                 let display_name = file_display_name(&entry, &view_settings);
                 let selected = selection.contains(&entry.id) || editor.is_some();
                 // Visual selection includes the rename editor. Drag preservation must use the
@@ -14500,10 +14504,8 @@ impl RenderOnce for FileViewHost {
                 let mut ordered_detail_cells = Vec::new();
                 if view_settings.mode == explorer_model::ViewMode::Details && !drive_view {
                     let mut deletion_status_shown = false;
-                    for column_id in
-                        visible_details_column_ids(&view_settings, &row_column_registry)
-                    {
-                        if column_id == explorer_model::ColumnId::Name {
+                    for column_id in &row_details_columns {
+                        if *column_id == explorer_model::ColumnId::Name {
                             continue;
                         }
                         if deleting {
@@ -14515,13 +14517,13 @@ impl RenderOnce for FileViewHost {
                             deletion_status_shown = true;
                             ordered_detail_cells.push(
                                 div()
-                                    .id(details_column_selector(
-                                        &format!("{row_id}-details-cell"), &column_id,
+                                    .id(details_cell_id(
+                                        &row_id, column_id,
                                     ))
                                     .role(Role::Cell)
                                     .aria_label(text.clone())
                                     .w(px(f32::from(
-                                        view_settings.details_column_width(&column_id),
+                                        view_settings.details_column_width(column_id),
                                     )))
                                     .flex_none()
                                     .text_color(colors.text_secondary.to_gpui())
@@ -14530,7 +14532,7 @@ impl RenderOnce for FileViewHost {
                             );
                             continue;
                         }
-                        let builtin_text = match &column_id {
+                        let builtin_text = match column_id {
                             explorer_model::ColumnId::DateModified => {
                                 Some(entry.metadata.modified_display.clone().unwrap_or_default())
                             }
@@ -14578,22 +14580,21 @@ impl RenderOnce for FileViewHost {
                             _ => None,
                         };
                         if let Some(text) = builtin_text {
-                            let cell_label = row_column_registry
-                                .get(&column_id)
-                                .map_or_else(|| column_id.stable_id(), |descriptor| {
-                                    descriptor.display_name.clone()
-                                });
-                            let accessible_value = format!("{cell_label}: {text}");
+                            let cell_label = row_column_registry.get(column_id).map_or_else(
+                                || column_id.stable_id_text(),
+                                |descriptor| descriptor.display_name.as_str().into(),
+                            );
+                            let accessible_value = [&*cell_label, ": ", &text].concat();
                             ordered_detail_cells.push(
                                 div()
-                                    .id(details_column_selector(
-                                        &format!("{row_id}-details-cell"),
-                                        &column_id,
+                                    .id(details_cell_id(
+                                        &row_id,
+                                        column_id,
                                     ))
                                     .role(Role::Cell)
                                     .aria_label(accessible_value)
                                     .w(px(f32::from(
-                                        view_settings.details_column_width(&column_id),
+                                        view_settings.details_column_width(column_id),
                                     )))
                                     .flex_none()
                                     .child(text)
@@ -14603,7 +14604,7 @@ impl RenderOnce for FileViewHost {
                         }
                         if folder_size_visuals
                             .as_ref()
-                            .is_some_and(|visuals| visuals.config.descriptor.id == column_id)
+                            .is_some_and(|visuals| visuals.config.descriptor.id == *column_id)
                         {
                             let is_file_system_directory =
                                 crate::folder_size_column::applies_to_shell_entry(
@@ -14614,7 +14615,7 @@ impl RenderOnce for FileViewHost {
                                 ordered_detail_cells.push(
                                     div()
                                         .w(px(f32::from(
-                                            view_settings.details_column_width(&column_id),
+                                            view_settings.details_column_width(column_id),
                                         )))
                                         .h_full()
                                         .flex_none()
@@ -14660,7 +14661,7 @@ impl RenderOnce for FileViewHost {
                         }
                         if let Some(column) = code_lines_columns
                             .iter()
-                            .find(|column| column.id() == &column_id)
+                            .find(|column| column.id() == column_id)
                             .cloned()
                         {
                             ordered_detail_cells.push(code_lines_detail_column_cell(
@@ -14677,7 +14678,7 @@ impl RenderOnce for FileViewHost {
                                 colors,
                                 catalog,
                             ));
-                        } else if let Some(descriptor) = row_column_registry.get(&column_id) {
+                        } else if let Some(descriptor) = row_column_registry.get(column_id) {
                             ordered_detail_cells.push(unavailable_detail_cell(
                                 descriptor,
                                 &view_settings,
@@ -14738,7 +14739,8 @@ impl RenderOnce for FileViewHost {
                 let executable_drop = !entry.metadata.archive_member
                     && explorer_model::is_executable_drop_target(&entry.location, entry.is_container);
                 let can_accept_drop = entry.is_container || executable_drop;
-                let row_drop_destination = entry.location.clone();
+                let row_drop_destination =
+                    can_accept_drop.then(|| Rc::new(entry.location.clone()));
                 let row_drop_cue = drop_target_row == Some(visible_index);
                 let activate = on_action.clone();
                 let row_pointer_scroll = row_pointer_scroll.clone();
@@ -14765,7 +14767,6 @@ impl RenderOnce for FileViewHost {
                 let right_out_outside_name = right_press_outside_name.clone();
                 let hover_outside_name = right_press_outside_name.clone();
                 let accessibility_activate = on_action.clone();
-                let row_region_id = format!("file-row-{visible_index}");
                 let row_visual = file_row_visual(colors, selected, selection_active);
                 let file_icon_key = crate::navigation_pane::file_icon_key_for_size(
                     &entry,
@@ -14849,16 +14850,15 @@ impl RenderOnce for FileViewHost {
                         let right_hover_item_id = context_item_id.clone();
                         let drop_callback = callback.clone();
                         let drag_move_callback = callback.clone();
-                        let can_drop_destination = row_drop_destination.clone();
-                        let drop_destination = row_drop_destination.clone();
-                        let move_destination = row_drop_destination.clone();
                         element
                             // Ordinary file rows remain transparent to external drops so the file-view
                             // background can accept them into the current directory. Registering a
                             // rejecting child drop target here makes a full Details viewport
                             // impossible to drop onto, which is especially visible in populated
                             // remote directories such as adb://.../Download.
-                            .when(can_accept_drop, |element| {
+                            .when_some(row_drop_destination, |element, drop_destination| {
+                                let can_drop_destination = Rc::clone(&drop_destination);
+                                let move_destination = Rc::clone(&drop_destination);
                                 element
                                     .can_drop(move |value, _, _| {
                                         value
@@ -15149,12 +15149,12 @@ impl RenderOnce for FileViewHost {
                             })
                     })
                     .child(region_probe(
-                        row_region_id,
+                        format_args!("file-row-{visible_index}"),
                         Some(FILE_VIEW_HOST_ID),
                         if selected { "selected" } else { "normal" },
                     ))
                     .child(typography_probe(
-                        format!("file-row-{visible_index}"),
+                        format_args!("file-row-{visible_index}"),
                         typography_diagnostic(self.tokens, self.tokens.typography.file_row),
                     ))
                     .child(
@@ -16443,8 +16443,8 @@ fn explorer_vertical_scrollbar(
 
 fn explorer_horizontal_scrollbar(
     handle: &gpui::ScrollHandle,
-    settings: explorer_model::ViewSettings,
-    registry: explorer_model::ColumnRegistry,
+    settings: &explorer_model::ViewSettings,
+    registry: &explorer_model::ColumnRegistry,
     viewport_width: f32,
     tokens: UiTokens,
     catalog: Catalog,
@@ -16452,7 +16452,7 @@ fn explorer_horizontal_scrollbar(
 ) -> impl IntoElement {
     let colors = tokens.theme.colors;
     let viewport = viewport_width.max(0.0);
-    let maximum = details_horizontal_maximum_with_registry(&settings, &registry, viewport_width);
+    let maximum = details_horizontal_maximum_with_registry(settings, registry, viewport_width);
     let current = (-f32::from(handle.offset().x)).clamp(0.0, maximum);
     let minimum_thumb = tokens.layout.minimum_hit_target.value();
     let track_height = tokens.layout.content_spacing.value() * 1.5;
@@ -16488,9 +16488,6 @@ fn explorer_horizontal_scrollbar(
         })
         .when_some(begin_callback, move |element, callback| {
             element.on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                let maximum =
-                    details_horizontal_maximum_with_registry(&settings, &registry, viewport_width);
-                let viewport = viewport_width.max(0.0);
                 if maximum <= 0.0 || viewport <= 0.0 {
                     return;
                 }
@@ -17412,7 +17409,38 @@ fn column_menu_row(
 }
 
 fn details_column_selector(prefix: &str, column: &explorer_model::ColumnId) -> String {
-    format!("{prefix}-{}", column.stable_id().replace(':', "-"))
+    let mut selector = String::with_capacity(prefix.len() + 32);
+    selector.push_str(prefix);
+    push_column_suffix(&mut selector, column);
+    selector
+}
+
+fn details_cell_id(row_id: &str, column: &explorer_model::ColumnId) -> String {
+    const CELL: &str = "-details-cell";
+    let mut id = String::with_capacity(row_id.len() + CELL.len() + 32);
+    id.push_str(row_id);
+    id.push_str(CELL);
+    push_column_suffix(&mut id, column);
+    id
+}
+
+fn push_column_suffix(target: &mut String, column: &explorer_model::ColumnId) {
+    target.push('-');
+    target.extend(
+        column
+            .stable_id_text()
+            .chars()
+            .map(|character| if character == ':' { '-' } else { character }),
+    );
+}
+
+/// `shell-row-[55, 4c, ..]`, written into one exactly sized buffer.
+fn shell_row_id(id: &explorer_model::ShellItemId) -> String {
+    use std::fmt::Write as _;
+    let bytes = id.provider_bytes();
+    let mut row_id = String::with_capacity("shell-row-[]".len() + bytes.len() * 4);
+    let _ = write!(row_id, "shell-row-{bytes:02x?}");
+    row_id
 }
 
 #[allow(

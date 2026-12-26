@@ -60,8 +60,8 @@ const ENTRY_COUNT: usize = 10_000;
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone)]
-struct Fixture {
-    state: AppViewState,
+pub(crate) struct Fixture {
+    pub(crate) state: AppViewState,
     parent: LocationDescriptor,
     big: LocationDescriptor,
     folder: FileEntry,
@@ -95,7 +95,7 @@ fn capabilities(container: bool) -> NamespaceCapabilities {
     NamespaceCapabilities::from_public_bits(bits)
 }
 
-fn fixture_entry(parent: &str, index: usize) -> FileEntry {
+pub(crate) fn fixture_entry(parent: &str, index: usize) -> FileEntry {
     let container = index % 10 == 0;
     let extension = ["txt", "jpg", "rs", "pdf", "zip"][index % 5];
     let display_name = if container {
@@ -131,7 +131,7 @@ fn fixture_entry(parent: &str, index: usize) -> FileEntry {
     }
 }
 
-fn complete_load(
+pub(crate) fn complete_load(
     state: &mut AppViewState,
     command: &explorer_model::ExplorerCommand,
     location: &LocationDescriptor,
@@ -192,7 +192,7 @@ fn bookmark_tree() -> explorer_model::Bookmarks {
     bookmarks
 }
 
-fn build_fixture() -> Fixture {
+pub(crate) fn build_fixture() -> Fixture {
     let parent = LocationDescriptor::file_system(r"C:\fixture");
     let big = LocationDescriptor::file_system(r"C:\fixture\big");
     let mut state =
@@ -1595,7 +1595,7 @@ fn ui_latency_reducer_sequential_session_every_action_under_budget() {
 // Layer 2: full window handler (`ExplorerRoot::handle_action`) in a GPUI test window
 // ---------------------------------------------------------------------------------------------
 
-fn open_root(
+pub(crate) fn open_root(
     cx: &mut gpui::TestAppContext,
     state: &AppViewState,
 ) -> gpui::WindowHandle<crate::ExplorerRoot> {

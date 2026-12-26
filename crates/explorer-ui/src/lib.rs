@@ -60,6 +60,8 @@ pub mod qos;
 mod recently_closed;
 mod tab_transfer;
 pub use tab_transfer::{TabTransferEvent, TabTransferPort};
+#[cfg(test)]
+mod allocation_tests;
 pub mod remote_properties_window;
 pub mod remote_symlink_window;
 pub mod state;
@@ -1002,12 +1004,13 @@ impl VisibleItemIconCache {
         theme: explorer_model::ShellIconTheme,
         dpi: u16,
     ) -> Option<(explorer_model::ShellIconKey, Arc<RenderImage>)> {
+        // Every cached key is indexed by location; most lookups end here, before a key is built.
+        let indexed = self.by_location.get(location)?;
         let exact = navigation_pane::shell_icon_key(location, theme, dpi);
         let key = if self.entries.contains_key(&exact) {
             exact
         } else {
-            self.by_location
-                .get(location)?
+            indexed
                 .iter()
                 .filter(|key| {
                     self.entries.contains_key(*key) && key.theme == theme && key.dpi == dpi
@@ -1031,12 +1034,13 @@ impl VisibleItemIconCache {
         theme: explorer_model::ShellIconTheme,
         dpi: u16,
     ) -> Option<(explorer_model::ShellIconKey, Arc<RenderImage>)> {
+        // Every cached key is indexed by location; most lookups end here, before a key is built.
+        let indexed = self.by_location.get(location)?;
         let exact = navigation_pane::shell_icon_key(location, theme, dpi);
         let key = if self.entries.contains_key(&exact) {
             exact
         } else {
-            self.by_location
-                .get(location)?
+            indexed
                 .iter()
                 .filter(|key| {
                     self.entries.contains_key(*key) && key.theme == theme && key.dpi == dpi
@@ -4345,7 +4349,15 @@ impl ExplorerRoot {
         self.state.set_context_lock_owner_items(items);
     }
 
+    #[cfg(test)]
     fn submit_code_lines_requests(&mut self, realized_entries: &[explorer_model::FileEntry]) {
+        self.submit_listed_code_lines_requests(&realized_entries.iter().collect::<Vec<_>>());
+    }
+
+    fn submit_listed_code_lines_requests(
+        &mut self,
+        realized_entries: &[&explorer_model::FileEntry],
+    ) {
         if self.code_lines_runtimes.is_empty() {
             return;
         }
@@ -4435,7 +4447,7 @@ impl ExplorerRoot {
             let folder_admission = config.folder_admission;
             let mut requests = Vec::new();
             let requested_entries = if runtime.visible_entries_only() {
-                realized_entries.iter().collect::<Vec<_>>()
+                realized_entries.to_vec()
             } else {
                 listing_walk.clone()
             };
@@ -6765,6 +6777,7 @@ impl ExplorerRoot {
             .iter()
             .filter(|location| {
                 retry_failures
+                    || self.negative_icon_keys.is_empty()
                     || !self
                         .negative_icon_keys
                         .contains(&navigation_pane::shell_icon_key(
@@ -6785,9 +6798,9 @@ impl ExplorerRoot {
             ThemeMode::Dark => explorer_model::ShellIconTheme::Dark,
         };
         let mut textures = HashMap::new();
-        for location in self.state.bookmark_shell_locations() {
+        for location in self.state.bookmark_shell_locations().iter() {
             if let Some((key, texture)) = self.shell_icons.peek_compatible_navigation_icon(
-                &location,
+                location,
                 theme,
                 self.shell_icon_dpi,
             ) {
@@ -6807,6 +6820,14 @@ impl ExplorerRoot {
         &mut self,
         directory_context: &explorer_model::RequestContext,
         entries: &[explorer_model::FileEntry],
+    ) {
+        self.submit_listed_icon_loads(directory_context, &entries.iter().collect::<Vec<_>>());
+    }
+
+    fn submit_listed_icon_loads(
+        &mut self,
+        directory_context: &explorer_model::RequestContext,
+        entries: &[&explorer_model::FileEntry],
     ) {
         let view_settings = self
             .state
@@ -7220,7 +7241,7 @@ impl ExplorerRoot {
 
     fn publish_thumbnail_quota_notice(
         &mut self,
-        entries: &[explorer_model::FileEntry],
+        entries: &[&explorer_model::FileEntry],
         physical_size: u16,
         byte_budget: usize,
         withheld: bool,
@@ -7253,7 +7274,7 @@ impl ExplorerRoot {
     fn admit_visible_thumbnails_ahead_of_overscan(
         &mut self,
         directory_context: &explorer_model::RequestContext,
-        entries: &[explorer_model::FileEntry],
+        entries: &[&explorer_model::FileEntry],
         desired: &HashSet<explorer_model::ThumbnailRequestKey>,
         admission_cap: usize,
     ) {
@@ -7743,9 +7764,17 @@ impl ExplorerRoot {
         }
     }
 
+    #[cfg(test)]
     fn navigation_icon_snapshot(
         &mut self,
         file_entries: &[explorer_model::FileEntry],
+    ) -> FileIconSnapshot {
+        self.listed_icon_snapshot(&file_entries.iter().collect::<Vec<_>>())
+    }
+
+    fn listed_icon_snapshot(
+        &mut self,
+        file_entries: &[&explorer_model::FileEntry],
     ) -> FileIconSnapshot {
         let theme = match self.tokens.theme.mode {
             ThemeMode::Light => explorer_model::ShellIconTheme::Light,
@@ -7894,9 +7923,9 @@ impl ExplorerRoot {
                 }
             }
         }
-        for location in self.state.bookmark_shell_locations() {
+        for location in self.state.bookmark_shell_locations().iter() {
             if let Some((key, texture)) = self.shell_icons.get_compatible_navigation_icon(
-                &location,
+                location,
                 theme,
                 self.shell_icon_dpi,
             ) {
@@ -12485,6 +12514,14 @@ impl Render for ExplorerRoot {
             self.file_performance
                 .record_directory_revision(presentation.revision());
         }
+        // Borrow the rows of this frame's listing; the icon passes below only read them.
+        let listing = file_presentation
+            .as_ref()
+            .map(|presentation| Arc::clone(presentation.entries()));
+        let listed = |presentation: &file_view::DirectoryPresentation, ordinal: usize| {
+            let index = *presentation.ordered_indices().get(ordinal)?;
+            listing.as_ref()?.get(index)
+        };
         let (realized_entries, visible_entries) = file_presentation
             .as_ref()
             .map(|presentation| {
@@ -12562,16 +12599,14 @@ impl Render for ExplorerRoot {
                 };
                 let visible_entries = visible
                     .clone()
-                    .filter_map(|ordinal| {
-                        presentation.entry(ordinal).map(|(_, entry)| entry.clone())
-                    })
+                    .filter_map(|ordinal| listed(presentation, ordinal))
                     .collect::<Vec<_>>();
                 let realized_entries = file_view::visible_first_ordinals(
                     prime_top_icon_range(presentation.len(), scroll_offset, range, prime_cap),
                     visible,
                 )
                 .into_iter()
-                .filter_map(|ordinal| presentation.entry(ordinal).map(|(_, entry)| entry.clone()))
+                .filter_map(|ordinal| listed(presentation, ordinal))
                 .collect::<Vec<_>>();
                 (realized_entries, visible_entries)
             })
@@ -12587,7 +12622,7 @@ impl Render for ExplorerRoot {
         let icon_entries = if column_icon_entries.is_empty() {
             realized_entries.clone()
         } else {
-            column_icon_entries
+            column_icon_entries.iter().collect()
         };
         let theme = match self.tokens.theme.mode {
             ThemeMode::Light => explorer_model::ShellIconTheme::Light,
@@ -12629,7 +12664,7 @@ impl Render for ExplorerRoot {
         if !icon_entries.is_empty() {
             let tab = self.state.tabs().active_tab();
             let context = explorer_model::RequestContext::new(tab.id, tab.generation);
-            self.submit_file_icon_loads(&context, &icon_entries);
+            self.submit_listed_icon_loads(&context, &icon_entries);
         }
         if self.service.is_some() {
             self.submit_bookmark_icon_loads(false);
@@ -12646,7 +12681,7 @@ impl Render for ExplorerRoot {
         self.synchronize_preview_content(preview_entry.as_ref());
         let ((), measurement) = measure_callback("SubmitDetailsColumns", || {
             self.submit_folder_size_requests();
-            self.submit_code_lines_requests(&realized_entries);
+            self.submit_listed_code_lines_requests(&realized_entries);
             self.submit_size_map_requests();
         });
         measurement.record();
@@ -12657,7 +12692,7 @@ impl Render for ExplorerRoot {
                 .filter(|context| context.tab_id == tab.id && context.generation == tab.generation)
                 .cloned()
         };
-        let file_icons = self.navigation_icon_snapshot(&icon_entries);
+        let file_icons = self.listed_icon_snapshot(&icon_entries);
         let safe_mode_offer = self.safe_mode_offers.first().cloned();
         let safe_mode_error = self.safe_mode_confirmation_error.clone();
         let content = chrome::ExplorerWindow::new(self.tokens, self.state.clone())
